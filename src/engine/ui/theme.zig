@@ -20,9 +20,9 @@
 //!    `radius_sm/md` rather than 6, 8, 10 and 12 scattered through the widgets.
 //!    An editor that pads one side of one card by 3px is an editor that looks
 //!    broken in a way nobody can name.
-//! 3. **The palette is a copy of a real one.** These are GitHub Primer's
-//!    dark "dimmed" hues, which are the colours a hundred tools already ship,
-//!    so the editor looks familiar before the user has read a word of it.
+//! 3. **The palette is neutral near-black.** Surfaces run from #080808 to
+//!    #111111 and the accent is a light grey, never a hue: a writing tool's
+//!    chrome should disappear behind the work, not tint it blue.
 
 const std = @import("std");
 const cimgui = @import("cimgui.zig");
@@ -30,7 +30,11 @@ const Rgba = cimgui.Rgba;
 
 // ── Colour ───────────────────────────────────────────────────────────────
 
-/// The palette. Dark only, on purpose: this is a tool that runs for hours next
+/// The palette: neutral near-black, 0x080808 through 0x111111, the way a
+/// writing tool looks. No blue tint anywhere in the chrome — an accent is a
+/// light grey, never a hue — because a hue in a tool you stare at for hours
+/// stops being information and starts being decoration.
+/// Dark only, on purpose: this is a tool that runs for hours next
 /// to a game window, and a light chrome next to a dark viewport is the highest-
 /// contrast pairing a display can produce. A light theme is a second palette
 /// here when it is needed, not a branch inside the widgets.
@@ -38,35 +42,35 @@ pub const Palette = struct {
     // Surfaces, darkest to lightest. Each step is a real elevation: a card on
     // a panel has to be findable without a heavy border, and the only way to
     // get that right on a dark background is to make lightness do the work.
-    bg: Rgba = Rgba.hex(0x0D1117, 1.0),
-    surface: Rgba = Rgba.hex(0x14181F, 1.0),
-    surface_hi: Rgba = Rgba.hex(0x1B2029, 1.0),
-    surface_hi2: Rgba = Rgba.hex(0x232936, 1.0),
+    bg: Rgba = Rgba.hex(0x080808, 1.0),
+    surface: Rgba = Rgba.hex(0x0B0B0B, 1.0),
+    surface_hi: Rgba = Rgba.hex(0x0E0E0E, 1.0),
+    surface_hi2: Rgba = Rgba.hex(0x111111, 1.0),
     /// A floating thing: tooltips, dropdowns, the menu bar.
-    overlay: Rgba = Rgba.hex(0x1C222C, 1.0),
+    overlay: Rgba = Rgba.hex(0x111111, 1.0),
 
     // Lines. Three weights, because "the border" is not one idea: a hairline
     // separates, a border contains, and a focus ring is neither.
-    border: Rgba = Rgba.hex(0x2A313D, 1.0),
-    border_strong: Rgba = Rgba.hex(0x3A4351, 1.0),
-    border_focus: Rgba = Rgba.hex(0x2F81F7, 1.0),
+    border: Rgba = Rgba.hex(0x181818, 1.0),
+    border_strong: Rgba = Rgba.hex(0x262626, 1.0),
+    border_focus: Rgba = Rgba.hex(0xEDEDED, 1.0),
 
     // Text. Four levels is the most a screen can carry without the lightest
     // becoming unreadable: normal, dim (metadata), faint (disabled), and
     // inverse (text ON an accent fill).
-    text: Rgba = Rgba.hex(0xE6EDF3, 1.0),
-    text_dim: Rgba = Rgba.hex(0x8B949E, 1.0),
-    text_faint: Rgba = Rgba.hex(0x57606A, 1.0),
-    text_on_accent: Rgba = Rgba.hex(0xFFFFFF, 1.0),
+    text: Rgba = Rgba.hex(0xF5F5F5, 1.0),
+    text_dim: Rgba = Rgba.hex(0xA1A1A1, 1.0),
+    text_faint: Rgba = Rgba.hex(0x666666, 1.0),
+    text_on_accent: Rgba = Rgba.hex(0x080808, 1.0),
 
     // Accent. One hue, five states. This is the whole "brand" of the editor
     // and it is why there is a Theme struct at all: an accent is a decision,
     // and a decision belongs somewhere you can change it.
-    accent: Rgba = Rgba.hex(0x2F81F7, 1.0),
-    accent_hover: Rgba = Rgba.hex(0x4493F8, 1.0),
-    accent_active: Rgba = Rgba.hex(0x1F6FEB, 1.0),
-    accent_soft: Rgba = Rgba.hex(0x1F6FEB, 0.16),
-    accent_text: Rgba = Rgba.hex(0x6CB6FF, 1.0),
+    accent: Rgba = Rgba.hex(0xEDEDED, 1.0),
+    accent_hover: Rgba = Rgba.hex(0xFFFFFF, 1.0),
+    accent_active: Rgba = Rgba.hex(0xD4D4D4, 1.0),
+    accent_soft: Rgba = Rgba.hex(0xD4D4D4, 0.16),
+    accent_text: Rgba = Rgba.hex(0x080808, 1.0),
 
     // Status. Semantic, never decorative: green means "this works", red means
     // "this does not", and an editor that uses red for a heading is a tool
@@ -87,6 +91,141 @@ pub const Palette = struct {
     shadow: Rgba = Rgba.hex(0x000000, 0.45),
     scrim: Rgba = Rgba.hex(0x000000, 0.55),
 };
+
+// ── Palette presets ──────────────────────────────────────────────────────
+//
+// A preset is a named set of tokens. The neutral mono palette is the default
+// (a writing tool's chrome should disappear behind the scene), and the two
+// accented presets are there for people who want the editor to have a
+// personality. Both keep the SEMANTIC colours — success, warning, danger,
+// play, stop — identical: a theme changes the chrome, never the meaning of a
+// signal. Only the surfaces, borders, text levels and the accent change.
+
+/// The selectable chrome schemes. `Theme.usePreset` swaps the palette; the
+/// editor's View ▸ Theme menu is the one place a user picks one.
+pub const Preset = enum {
+    /// The editor's default: the familiar mid-grey editor chrome, blue
+    /// selection and light panel headers of a DCC tool (Unity's dark skin).
+    unity,
+    mono,
+    ember,
+    ice,
+
+    pub fn label(self: Preset) []const u8 {
+        return switch (self) {
+            .unity => "Unity (dark)",
+            .mono => "Mono (classic)",
+            .ember => "Ember (warm)",
+            .ice => "Ice (cool)",
+        };
+    }
+
+    /// The stable on-disk token. `@tagName` so the file format and the enum
+    /// cannot drift apart when a preset is added.
+    pub fn token(self: Preset) []const u8 {
+        return @tagName(self);
+    }
+
+    /// Parses the token written by `token`. Unknown names return null so an
+    /// older or future layout file degrades to the default instead of failing
+    /// to open the editor.
+    pub fn fromString(name: []const u8) ?Preset {
+        inline for ([_]Preset{ .unity, .mono, .ember, .ice }) |p| {
+            if (std.mem.eql(u8, name, p.token())) return p;
+        }
+        return null;
+    }
+};
+
+/// A DCC-style dark skin: mid-grey panels, darker viewport, thin light rules,
+/// and one blue selection colour. This is the editor's default because an
+/// editor chrome this dense needs value separation between panels; the near-
+/// black mono scheme is kept for people who prefer it.
+pub fn unityPalette() Palette {
+    return .{
+        .bg = Rgba.hex(0x1B1B1B, 1.0),
+        .surface = Rgba.hex(0x282828, 1.0),
+        .surface_hi = Rgba.hex(0x333333, 1.0),
+        .surface_hi2 = Rgba.hex(0x3C3C3C, 1.0),
+        .overlay = Rgba.hex(0x383838, 1.0),
+
+        .border = Rgba.hex(0x1F1F1F, 1.0),
+        .border_strong = Rgba.hex(0x4A4A4A, 1.0),
+        .border_focus = Rgba.hex(0x6FA8DC, 1.0),
+
+        .text = Rgba.hex(0xE6E6E6, 1.0),
+        .text_dim = Rgba.hex(0xB0B0B0, 1.0),
+        .text_faint = Rgba.hex(0x7A7A7A, 1.0),
+        .text_on_accent = Rgba.hex(0xFFFFFF, 1.0),
+
+        .accent = Rgba.hex(0x3F7FBF, 1.0),
+        .accent_hover = Rgba.hex(0x5294D4, 1.0),
+        .accent_active = Rgba.hex(0x336A9F, 1.0),
+        .accent_soft = Rgba.hex(0x3F7FBF, 0.28),
+        .accent_text = Rgba.hex(0xFFFFFF, 1.0),
+    };
+}
+
+pub fn monoPalette() Palette {
+    // The literal defaults on Palette ARE the mono scheme; naming it makes the
+    // switch read the same way as the other two.
+    return .{};
+}
+
+/// A warm, ember-orange scheme — the engine's own accent. Dark warm greys
+/// instead of neutral greys, and an orange accent that reads as "heat". The
+/// status colours are left alone so green still means "works".
+pub fn emberPalette() Palette {
+    return .{
+        .bg = Rgba.hex(0x0C0907, 1.0),
+        .surface = Rgba.hex(0x130E0A, 1.0),
+        .surface_hi = Rgba.hex(0x1B140E, 1.0),
+        .surface_hi2 = Rgba.hex(0x241A12, 1.0),
+        .overlay = Rgba.hex(0x241A12, 1.0),
+
+        .border = Rgba.hex(0x33261A, 1.0),
+        .border_strong = Rgba.hex(0x513B27, 1.0),
+        .border_focus = Rgba.hex(0xFFB45C, 1.0),
+
+        .text = Rgba.hex(0xFFF3E6, 1.0),
+        .text_dim = Rgba.hex(0xCDAF90, 1.0),
+        .text_faint = Rgba.hex(0x8A6F55, 1.0),
+        .text_on_accent = Rgba.hex(0x1A0E04, 1.0),
+
+        .accent = Rgba.hex(0xFF8C2B, 1.0),
+        .accent_hover = Rgba.hex(0xFFA64F, 1.0),
+        .accent_active = Rgba.hex(0xDE6E12, 1.0),
+        .accent_soft = Rgba.hex(0xFF8C2B, 0.18),
+        .accent_text = Rgba.hex(0x1A0E04, 1.0),
+    };
+}
+
+/// A cool, cyan scheme. The counterpoint to Ember: dark blue-greys and an
+/// electric cyan accent. Same rule — semantic colours stay put.
+pub fn icePalette() Palette {
+    return .{
+        .bg = Rgba.hex(0x060A0D, 1.0),
+        .surface = Rgba.hex(0x0A1116, 1.0),
+        .surface_hi = Rgba.hex(0x101B23, 1.0),
+        .surface_hi2 = Rgba.hex(0x162633, 1.0),
+        .overlay = Rgba.hex(0x162633, 1.0),
+
+        .border = Rgba.hex(0x1B2C38, 1.0),
+        .border_strong = Rgba.hex(0x2A536D, 1.0),
+        .border_focus = Rgba.hex(0x6BDBFF, 1.0),
+
+        .text = Rgba.hex(0xE7F6FF, 1.0),
+        .text_dim = Rgba.hex(0x96B7CA, 1.0),
+        .text_faint = Rgba.hex(0x59798D, 1.0),
+        .text_on_accent = Rgba.hex(0x03121A, 1.0),
+
+        .accent = Rgba.hex(0x38C6F2, 1.0),
+        .accent_hover = Rgba.hex(0x6BDBFF, 1.0),
+        .accent_active = Rgba.hex(0x1FA2CC, 1.0),
+        .accent_soft = Rgba.hex(0x38C6F2, 0.18),
+        .accent_text = Rgba.hex(0x03121A, 1.0),
+    };
+}
 
 // ── Metrics ──────────────────────────────────────────────────────────────
 
@@ -208,6 +347,9 @@ pub const Typography = struct {
 pub const Theme = struct {
     colors: Palette = .{},
     metrics: Metrics = .{},
+    /// Which chrome scheme is active. Keys the theme menu's checkmarks, and
+    /// lets the chosen preset survive a serialize/deserialize of the palette.
+    preset: Preset = .mono,
     /// Base UI size. 13.5 rather than 13 or 14: it is the size at which
     /// Inter's x-height still reads at 96 DPI, and the editor is read, not
     /// glanced at.
@@ -220,6 +362,19 @@ pub const Theme = struct {
     /// console while a modal is up" case. Not a Theme variant: a variant
     /// invites a second set of numbers.
     alpha: f32 = 1.0,
+
+    /// Swaps the chrome palette, then (via `Context.applyTheme`) repaints the
+    /// whole editor from the new tokens. Semantic colours are identical in
+    /// every preset, so a switch cannot change what "red" means.
+    pub fn usePreset(self: *Theme, preset: Preset) void {
+        self.preset = preset;
+        self.colors = switch (preset) {
+            .unity => unityPalette(),
+            .mono => monoPalette(),
+            .ember => emberPalette(),
+            .ice => icePalette(),
+        };
+    }
 
     /// Writes every token into ImGui's style.
     ///
@@ -414,14 +569,15 @@ test "ui theme: the packing survives a round trip through the byte helper" {
     // a screenshot until you notice every colour is slightly wrong.
     const c: Palette = .{};
     try testing.expectEqual(@as(u32, 0xFF), c.text.pack() >> 24); // alpha
-    // 0xE6EDF3 is a light grey; in ImGui's 0xAABBGGRR the RED byte is last.
-    try testing.expectEqual(@as(u32, 0xE6), c.text.pack() & 0xFF);
-    try testing.expectEqual(@as(u32, 0xED), (c.text.pack() >> 8) & 0xFF);
-    try testing.expectEqual(@as(u32, 0xF3), (c.text.pack() >> 16) & 0xFF);
+    // 0xF5F5F5 is a neutral light grey; in ImGui's 0xAABBGGRR the RED byte
+    // is last. No channel may drift from another: that would tint the chrome.
+    try testing.expectEqual(@as(u32, 0xF5), c.text.pack() & 0xFF);
+    try testing.expectEqual(@as(u32, 0xF5), (c.text.pack() >> 8) & 0xFF);
+    try testing.expectEqual(@as(u32, 0xF5), (c.text.pack() >> 16) & 0xFF);
 }
 
 test "ui theme: alpha in the palette multiplies into the packed form" {
-    const soft = Rgba.hex(0x2F81F7, 0.16);
+    const soft = Rgba.hex(0xEDEDED, 0.16);
     try testing.expectEqual(@as(u32, 0x29), soft.pack() >> 24);
 }
 
@@ -448,4 +604,49 @@ test "ui theme: every control fits the same heights" {
     // content does not fit its own row is the visual bug the claim is about.
     const text_h: f32 = 16.0;
     try testing.expect(m.pad_y() * 2 + text_h <= m.row_h());
+}
+
+test "ui theme: presets change the chrome but keep the semantic colours" {
+    var t: Theme = .{};
+    const semantic_before = t.colors.success.pack();
+    const danger_before = t.colors.danger.pack();
+    const play_before = t.colors.play.pack();
+
+    for ([_]Preset{ .unity, .ember, .ice, .mono }) |p| {
+        t.usePreset(p);
+        try testing.expectEqual(p, t.preset);
+        // The signals must not drift with the fashion: green/red/play are the
+        // same bytes in every preset, or a theme switch becomes a lying UI.
+        try testing.expectEqual(semantic_before, t.colors.success.pack());
+        try testing.expectEqual(danger_before, t.colors.danger.pack());
+        try testing.expectEqual(play_before, t.colors.play.pack());
+    }
+}
+
+test "ui theme: the accented presets really are distinct from mono" {
+    const mono = monoPalette();
+    const ember = emberPalette();
+    const ice = icePalette();
+    try testing.expect(ember.accent.pack() != mono.accent.pack());
+    try testing.expect(ice.accent.pack() != mono.accent.pack());
+    try testing.expect(ember.accent.pack() != ice.accent.pack());
+    // The chrome is tinted too, not just a one-colour badge on a grey shell.
+    try testing.expect(ember.bg.pack() != mono.bg.pack());
+    try testing.expect(ice.bg.pack() != mono.bg.pack());
+    try testing.expect(ember.text.pack() != ice.text.pack());
+}
+
+test "ui theme: preset labels are stable and non-empty for the menu" {
+    inline for ([_]Preset{ .unity, .mono, .ember, .ice }) |p| {
+        try testing.expect(p.label().len > 0);
+    }
+}
+
+test "ui theme: preset tokens round-trip through the layout format" {
+    inline for ([_]Preset{ .unity, .mono, .ember, .ice }) |p| {
+        const parsed = Preset.fromString(p.token()) orelse return error.TokenDidNotParse;
+        try testing.expectEqual(p, parsed);
+    }
+    try testing.expect(Preset.fromString("no-such-theme") == null);
+    try testing.expect(Preset.fromString("") == null);
 }

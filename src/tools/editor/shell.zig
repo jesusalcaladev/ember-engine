@@ -1,19 +1,19 @@
 //! The editor shell — one window, fixed docks, one central workspace.
 //!
-//! ## The composition (ROADMAP M5.7)
+//! ## The composition (Unity-style layout)
 //!
 //! ```text
 //! +--------------------------------------------------------------+
-//! | File  Edit  View  Play                         (menu, 30px)  |
+//! | File  Edit  View  Theme  Play                    (menu, 28px)|
 //! +--------------------------------------------------------------+
-//! | [ Scene ] [ Script ]                       ▶ ⏭ ⏹  (tabs, 34)|
-//! +-----------+------------------------------+-------------------+
-//! | Hierarchy |                              |                   |
-//! |           |   the active workspace       |   Inspector       |
-//! |-----------|   (Scene = the live viewport)|                   |
-//! | Assets    |                              |                   |
-//! +-----------+------------------------------+-------------------+
-//! | Console                                            (console) |
+//! | move rotate scale · grid · 2D        ▶  ⏭  ⏹   (tools, 34px)|
+//! +-----------+-----------------------------------+--------------+
+//! | Hierarchy | [ Scene ][ Game ][ Script ]       |  Inspector   |
+//! |           +-----------------------------------+  [Lighting]  |
+//! |           |        the active viewport        |              |
+//! |           |                                   |              |
+//! +-----------+-----------------------------------+--------------+
+//! | [ Project ][ Console ]  — one bottom dock, tabs to switch    |
 //! +--------------------------------------------------------------+
 //! | scene.zson · 25 entities · 60 fps · 16.6 ms       (status)   |
 //! +--------------------------------------------------------------+
@@ -21,11 +21,11 @@
 //!
 //! Three rules decide everything else:
 //!
-//! 1. **The docks never move.** Hierarchy/assets left, inspector right, console
-//!    at the bottom. Switching a tab swaps ONLY the centre.
-//! 2. **Play is chrome, not a tab.** The transport sits in the tab bar row, so
-//!    it is visible from every workspace, and stopping the simulation is never
-//!    "switch tabs first".
+//! 1. **The docks never move.** Hierarchy left, Inspector right, Project /
+//!    Console in ONE bottom dock. Switching a tab swaps ONLY the centre.
+//! 2. **Play is chrome, not a tab.** The transport sits in the main toolbar,
+//!    so it is visible from every workspace, and stopping the simulation is
+//!    never "switch tabs first".
 //! 3. **Every seam is draggable.** The widths live on the editor (`Layout`),
 //!    not in ImGui's memory, so "Reset Layout" is one assignment and a window
 //!    resize cannot leave a dock at 20% of the screen.
@@ -57,6 +57,7 @@ const inspector_mod = @import("inspector.zig");
 const console_mod = @import("console.zig");
 const tilemap_panel_mod = @import("tilemap_panel.zig");
 const viewport_mod = @import("viewport.zig");
+const sprite_editor_mod = @import("sprite_editor.zig");
 const engine = @import("engine");
 const ecs = engine.ecs;
 
@@ -64,6 +65,11 @@ const ecs = engine.ecs;
 //
 // One place, so the panels line up by construction and a change to the console
 // height moves the two columns above it instead of leaving a gap.
+
+/// The sprite editor panel, owned by `main` and lent to the dock's body
+/// callback (a `fn(ctx)` has no userdata, exactly like `ed_mod.active`). The
+/// panel is a workspace, not a floating tool, so it gets a whole dock.
+pub var active_sprite: ?*sprite_editor_mod.Panel = null;
 
 /// The floating TileMap tool: where the shell last put it, and whether the
 /// user has moved it since.
@@ -78,16 +84,22 @@ var tool_moved: bool = false;
 const tool_flags: u32 = cimgui.WindowFlags.NoSavedSettings |
     cimgui.WindowFlags.NoBringToFrontOnFocus;
 
-const top_h: f32 = 30;
-const tabs_h: f32 = 34;
+const top_h: f32 = 28;
+/// The full-width main toolbar (transform tools, gizmos, centred transport).
+const toolbar_h: f32 = 34;
+/// The tab strip above the viewport: Scene / Game / Script / Sprite.
+const tabs_h: f32 = 30;
+/// The tabs inside the bottom dock (Project / Console).
+const bottom_tabs_h: f32 = 28;
 const status_h: f32 = 22;
 /// The drag target at a seam. Wider than the 2px line it draws: a 2px hit box
 /// is a divider nobody can grab, and the visible thing stays 2px.
 const grip_w: f32 = 7;
 const transport_w: f32 = 104;
-/// The viewport HUD's height, so a tool that belongs to the viewport can sit
-/// BELOW it instead of on top of it.
-const hud_h: f32 = 100;
+
+/// The viewport HUD was removed: it was a floating window that ate the pointer
+/// and repeated the main toolbar. Nothing reserves space for it any more.
+const hud_h: f32 = 0;
 /// The viewport may never be squeezed below this by the side docks.
 const min_center: f32 = 260;
 
@@ -122,20 +134,31 @@ const no_scroll: u32 = cimgui.WindowFlags.NoScrollbar | cimgui.WindowFlags.NoScr
 /// existed while the docks were drawing would leave the viewport a frame
 /// behind the panel it sits in.
 pub const Geometry = struct {
+    /// Top of the three columns (below menu + main toolbar).
     y0: f32,
     left: f32,
     right: f32,
+    /// Total height of the bottom dock, INCLUDING its own tab strip.
     console_h: f32,
     center_x: f32,
     center_w: f32,
     center_h: f32,
+    /// Height of the workspace tab strip carved out of the centre column.
+    view_tabs_h: f32,
+    /// Height of the History dock at the bottom of the right column.
+    history_h: f32,
     status_y: f32,
-    hierarchy_h: f32,
 
-    /// The rectangle the scene is drawn in: the centre column, from the tab
-    /// bar down to the console.
+    /// The rectangle the scene is drawn in: the centre column, from under the
+    /// workspace tabs down to the bottom dock. The viewport is the absence of
+    /// a window — the tab strip is a dock painted on top of its top edge.
     pub fn centerRect(self: Geometry) viewport_mod.Region {
-        return .{ .x = self.center_x, .y = self.y0, .w = self.center_w, .h = self.center_h };
+        return .{
+            .x = self.center_x,
+            .y = self.y0 + self.view_tabs_h,
+            .w = self.center_w,
+            .h = @max(self.center_h - self.view_tabs_h, 1),
+        };
     }
 };
 
@@ -144,18 +167,19 @@ pub const Geometry = struct {
 /// answers waiting to disagree.
 pub fn layout(ed: *const Editor, w: f32, h: f32) Geometry {
     var g: Geometry = .{
-        .y0 = top_h + tabs_h,
+        .y0 = top_h + (if (ed.show_scene_toolbar) toolbar_h else 0),
         .left = 0,
         .right = 0,
         .console_h = 0,
         .center_x = 0,
         .center_w = 1,
         .center_h = 1,
+        .view_tabs_h = 0,
+        .history_h = 0,
         .status_y = h - status_h,
-        .hierarchy_h = 0,
     };
 
-    var lw: f32 = if (ed.panels.hierarchy or ed.panels.assets) ed.layout.left else 0;
+    var lw: f32 = if (ed.panels.hierarchy) ed.layout.left else 0;
     var rw: f32 = if (ed.panels.inspector) ed.layout.right else 0;
     // The side docks give room back to the viewport when the window shrinks,
     // proportionally, so neither one becomes the only one on screen.
@@ -171,18 +195,19 @@ pub fn layout(ed: *const Editor, w: f32, h: f32) Geometry {
     g.center_w = @max(w - g.left - g.right, 1);
 
     const columns_room = @max(g.status_y - g.y0, 1);
-    g.console_h = if (ed.panels.console)
-        std.math.clamp(ed.layout.console, 80, columns_room * 0.6)
+    // Project and Console share this dock; it exists while EITHER is visible.
+    g.console_h = if (ed.panels.assets or ed.panels.console)
+        std.math.clamp(ed.layout.console, bottom_tabs_h + 80, columns_room * 0.6)
     else
         0;
     g.center_h = @max(columns_room - g.console_h, 1);
-
-    // With only one of the two visible, it takes the WHOLE column: a half-height
-    // hierarchy with an empty half under it is a panel that looks broken.
-    g.hierarchy_h = if (ed.panels.hierarchy and ed.panels.assets)
-        g.center_h * std.math.clamp(ed.layout.split, 0.15, 0.85)
+    // The tab strip belongs to the viewport, not to the side docks: hierarchy
+    // and inspector line up with its top edge the way Unity's panels do.
+    g.view_tabs_h = @min(tabs_h, g.center_h * 0.2);
+    g.history_h = if (ed.show_history)
+        @min(ed.layout.history, g.center_h * 0.45)
     else
-        g.center_h;
+        0;
 
     return g;
 }
@@ -352,22 +377,185 @@ fn drawHierarchy(ctx: *ui.Context) void {
     hierarchy_mod.draw(ed, ctx);
 }
 
+const StripTab = struct {
+    id: [:0]const u8,
+    label: []const u8,
+    icon: ?ui.Icon = null,
+    dot: ?ui.Rgba = null,
+};
+
+/// A row of tabs for editor chrome, drawn from the same primitives as the
+/// transport buttons. `ui.Tabs` reserves a full-width bar row and then submits
+/// its items on the NEXT row — fine for a tall panel, invisible in a 30px
+/// strip. Here the hit box, the paint and the label share one rectangle, and
+/// `SameLine` keeps all the tabs on the row they are painted on.
+fn drawTabStrip(ctx: *ui.Context, tabs: []const StripTab, selected: *usize, height: f32, underline: bool) void {
+    const t = &ctx.theme;
+    const m = t.metrics;
+    const list = ui.draw.itemList();
+    const h = @min(@max(height, 22), tabs_h + 6);
+
+    for (tabs, 0..) |tab, i| {
+        if (i != 0) cimgui.ember_ui_same_line(0, 0);
+        const icon_w: f32 = if (tab.icon != null) 20 else 0;
+        const dot_w: f32 = if (tab.dot != null) 10 else 0;
+        const w = m.pad_x() * 2 + icon_w + ui.draw.textSize(tab.label).x + dot_w;
+        const hit = ui.widget.submit(tab.id, w, h, false);
+        const sel = i == selected.*;
+
+        if (sel) {
+            list.rect(hit.rect, t.colors.surface_hi, m.radius_sm());
+            if (underline) {
+                list.rect(
+                    ui.draw.rect(hit.rect.min.x, hit.rect.min.y, hit.rect.max.x, hit.rect.min.y + m.focus_ring()),
+                    t.colors.accent,
+                    1,
+                );
+            }
+        } else if (hit.hovered) {
+            list.rect(hit.rect, t.colors.surface_hi.withAlpha(0.5), m.radius_sm());
+        }
+
+        const fg = if (sel) t.colors.text else t.colors.text_dim;
+        var tx = hit.rect.min.x + m.pad_x();
+        if (tab.icon) |icon| {
+            ui.icons.render(list, icon, .{ .x = tx + 8, .y = ui.draw.center(hit.rect).y }, fg, 16, 0);
+            tx += icon_w;
+        }
+        list.text(.{ .x = tx, .y = hit.rect.min.y + (h - 16) * 0.5 }, fg, tab.label);
+        if (tab.dot) |dot| {
+            list.circle(.{ .x = hit.rect.max.x - 6, .y = ui.draw.center(hit.rect).y }, 3, dot);
+        }
+        if (hit.clicked) selected.* = i;
+    }
+}
+
+/// Unity's Inspector header: two real tabs and the lock, on a strip that is
+/// present even when nothing is selected. The tabs used to live inside the
+/// scroll body, which meant they vanished exactly when the user wanted them —
+/// to switch to Lighting with an empty scene.
 fn drawInspector(ctx: *ui.Context) void {
     const ed = ed_mod.active.?;
-    header(ctx, "Inspector", .panel_inspector);
+    inspectorTabs(ctx);
     inspector_mod.draw(ed, ctx);
 }
 
-fn drawAssets(ctx: *ui.Context) void {
+fn inspectorTabs(ctx: *ui.Context) void {
     const ed = ed_mod.active.?;
-    header(ctx, "Assets", .panel_assets);
-    ed.assets.draw(ctx);
+    const t = &ctx.theme;
+
+    const tabs = [_]StripTab{
+        .{ .id = "inspector.components", .label = "Inspector" },
+        .{ .id = "inspector.lighting", .label = "Lighting" },
+    };
+    var sel: usize = if (ed.inspector_mode == .components) 0 else 1;
+    drawTabStrip(ctx, &tabs, &sel, tabs_h, true);
+    ed.inspector_mode = if (sel == 0) .components else .lighting;
+
+    // The lock sits on the same header row, next to the tabs.
+    cimgui.ember_ui_same_line(0, @max(t.metrics.gap() * 2, 4));
+    if (ui.button.icon(.{
+        .ctx = ctx,
+        .id = "insp.lock.header",
+        .icon = .lock_,
+        .variant = if (ed.inspector_locked) .primary else .icon,
+        .tooltip = if (ed.inspector_locked) "Unlock inspector" else "Lock inspector on this entity",
+    })) ed.toggleInspectorLock();
 }
 
-fn drawConsole(ctx: *ui.Context) void {
+fn drawHistory(ctx: *ui.Context) void {
+    header(ctx, "History", .list_);
+    _ = ui.list.scrollable(ctx, "hist.scroll", -1, drawHistoryRows);
+}
+
+fn drawHistoryRows(ctx: *ui.Context) void {
     const ed = ed_mod.active.?;
-    header(ctx, "Console", .panel_console);
-    console_mod.draw(&ed.console, ctx);
+    const model = ed.model;
+    const total = model.historyLen();
+    if (total == 0) {
+        ui.text.caption(ctx, "no edits yet");
+        return;
+    }
+    // Newest first, like every undo history. Index `i + 1` is the cursor we
+    // land on if we revert that act: undoing the last act returns to `total-1`.
+    var i: usize = total;
+    while (i > 0) {
+        i -= 1;
+        const label = model.historyLabel(i);
+        const done = i + 1 <= model.undoDepth();
+        var id_buf: [40]u8 = undefined;
+        if (ui.Button(.{
+            .ctx = ctx,
+            .id = std.fmt.bufPrint(&id_buf, "hist.{d}", .{i}) catch "hist.item",
+            .text = label,
+            .variant = if (i + 1 == model.undoDepth()) .primary else .ghost,
+            .width = @max(ui.draw.contentAvail().x - 4, 1),
+            .tooltip = if (done) "Revert to here" else "Redo to here",
+        })) {
+            ed.pending_history_target = i + 1;
+        }
+    }
+}
+
+/// The bottom dock shows ONE of the two panels at a time. Both are real
+/// panels — the tab bar only decides which one owns the region — so the asset
+/// browser is no longer squeezed into a 200px left-column strip and the log
+/// can be widened to read a stack trace.
+fn drawBottomDock(ctx: *ui.Context) void {
+    const ed = ed_mod.active.?;
+
+    // A hidden panel loses its tab. If the visible tab was just hidden, fall
+    // through to the other one rather than showing an empty strip.
+    var tabs_buf: [2]StripTab = undefined;
+    var index_map: [2]ed_mod.BottomTab = undefined;
+    var n: usize = 0;
+    if (ed.panels.assets) {
+        tabs_buf[n] = .{ .id = "bottom.project", .label = "Project", .icon = .folder };
+        index_map[n] = .project;
+        n += 1;
+    }
+    if (ed.panels.console) {
+        tabs_buf[n] = .{
+            .id = "bottom.console",
+            .label = "Console",
+            .icon = .list_,
+            .dot = if (ed.console.errorCount() > 0) ctx.theme.colors.danger else null,
+        };
+        index_map[n] = .console;
+        n += 1;
+    }
+    if (n == 0) return;
+
+    var selected: usize = 0;
+    for (index_map[0..n], 0..) |tab, i| {
+        if (tab == ed.bottom_tab) selected = i;
+    }
+    drawTabStrip(ctx, tabs_buf[0..n], &selected, bottom_tabs_h, false);
+    ed.bottom_tab = index_map[@min(selected, n - 1)];
+
+    // The tab row leaves the cursor on the next line, so the panel body starts
+    // exactly below the strip.
+    drawBottomBody(ctx, @min(selected, n - 1));
+}
+
+fn drawBottomBody(ctx: *ui.Context, index: usize) void {
+    const ed = ed_mod.active.?;
+    // Resolve the index against the SAME visible-tab list drawBottomDock built.
+    var n: usize = 0;
+    if (ed.panels.assets) {
+        if (n == index) {
+            ed.assets.draw(ctx);
+            return;
+        }
+        n += 1;
+    }
+    if (ed.panels.console) {
+        if (n == index) {
+            console_mod.draw(&ed.console, ctx);
+            return;
+        }
+        n += 1;
+    }
 }
 
 fn drawTilemap(ctx: *ui.Context) void {
@@ -387,12 +575,70 @@ fn drawTilemap(ctx: *ui.Context) void {
     }
 }
 
+/// The sprite workspace's dock body. The panel pointer is lent by `main` the
+/// same way `ed_mod.active` is: a dock callback is a bare `fn(ctx)`, so this is
+/// the one place that reaches the panel without owning it.
+fn drawSprite(ctx: *ui.Context) void {
+    if (active_sprite) |panel| {
+        panel.draw(ctx);
+    } else {
+        ui.text.caption(ctx, "sprite editor unavailable");
+    }
+}
+
 fn drawPane(ctx: *ui.Context) void {
     const ed = ed_mod.active.?;
-    if (ed.pane) |pane| {
-        pane.drawContents(ctx, 0);
-    } else {
+    if (ed.pane_count == 0) {
         ui.text.caption(ctx, "no code pane");
+        return;
+    }
+
+    // VSCode-style document tabs. The label is the basename; the full path is
+    // the tooltip, because two `player.lua` files in different folders are
+    // different documents and a designer must be able to tell them apart.
+    var i: usize = 0;
+    while (i < ed.pane_count) : (i += 1) {
+        const pane = ed.pane_slots[i] orelse continue;
+        if (i != 0) cimgui.ember_ui_same_line(0, ctx.theme.metrics.gap());
+        var label_buf: [96]u8 = undefined;
+        var dirty_buf: [112]u8 = undefined;
+        var id_buf: [32]u8 = undefined;
+        var close_buf: [32]u8 = undefined;
+        const base_label = if (pane.path.len > 0)
+            std.fs.path.basename(pane.path)
+        else
+            std.fmt.bufPrint(&label_buf, "Document {d}", .{i + 1}) catch "Document";
+        // An unsaved document says so ON ITS TAB. Requiring the user to look at
+        // the header to notice the asterisk is how edits get lost.
+        const label = if (pane.buffer.isDirty())
+            std.fmt.bufPrint(&dirty_buf, "{s} *", .{base_label}) catch base_label
+        else
+            base_label;
+        if (ui.Button(.{
+            .ctx = ctx,
+            .id = std.fmt.bufPrint(&id_buf, "doc.tab.{d}", .{i}) catch "doc.tab",
+            .text = label,
+            .icon = .file,
+            .variant = if (i == ed.active_pane) .primary else .ghost,
+            .tooltip = if (pane.path.len > 0) pane.path else "unsaved document",
+        })) {
+            ed.active_pane = i;
+            ed.pane = pane;
+        }
+        cimgui.ember_ui_same_line(0, ctx.theme.metrics.gap());
+        if (ui.button.icon(.{
+            .ctx = ctx,
+            .id = std.fmt.bufPrint(&close_buf, "doc.close.{d}", .{i}) catch "doc.close",
+            .icon = .close,
+            .variant = .icon,
+            .tooltip = "Close document (Ctrl+W)",
+        })) ed.requestClosePane(i);
+    }
+    ui.cimgui.ember_ui_separator();
+    ui.layout.space(ctx, 0.5);
+
+    if (ed.activePane()) |pane| {
+        pane.drawContents(ctx, 0);
     }
 }
 
@@ -456,56 +702,62 @@ pub fn draw(ed: *Editor, ctx: *ui.Context, fb_w: u32, g: Geometry) void {
         .pad = .{ 0, 0 },
     }, drawMenuBar);
 
-    // ── Tab bar + transport ───────────────────────────────────────────────
+    // ── Main toolbar (Unity puts one strip above every dock) ──────────────
+    if (ed.show_scene_toolbar) {
+        dock(ctx, "editor.toolbar", .{
+            .x = 0,
+            .y = top_h,
+            .w = w,
+            .h = toolbar_h,
+            .pad = .{ 8, 2 },
+            .extra_flags = no_scroll,
+        }, if (ed.workspace == .game) drawGameToolbar else drawSceneToolbar);
+    }
+
+    // ── Workspace tabs: the centre column only ────────────────────────────
     dock(ctx, "editor.tabs", .{
-        .x = 0,
-        .y = top_h,
-        .w = w,
-        .h = tabs_h,
-        .pad = .{ 0, 0 },
+        .x = g.center_x,
+        .y = g.y0,
+        .w = g.center_w,
+        .h = g.view_tabs_h,
+        .pad = .{ 6, 0 },
         .extra_flags = no_scroll,
     }, drawWorkspaceTabs);
 
-    dock(ctx, "editor.transport", .{
-        .x = w - transport_w,
-        .y = top_h,
-        .w = transport_w,
-        .h = tabs_h,
-        .pad = .{ 6, 4 },
-        .background = false,
-        .extra_flags = no_scroll,
-    }, drawTransport);
-
-    // ── Left column: hierarchy over assets ────────────────────────────────
+    // ── Left column: the hierarchy owns the whole height now ──────────────
     if (ed.panels.hierarchy) {
         dock(ctx, "editor.hierarchy", .{
             .x = 0,
             .y = g.y0,
             .w = g.left,
-            .h = g.hierarchy_h,
+            .h = g.center_h,
         }, drawHierarchy);
-    }
-    if (ed.panels.assets) {
-        const y = g.y0 + g.hierarchy_h;
-        dock(ctx, "editor.assets", .{
-            .x = 0,
-            .y = y,
-            .w = g.left,
-            .h = @max(g.y0 + g.center_h - y, 1),
-        }, drawAssets);
     }
 
     // ── Centre: the active workspace ──────────────────────────────────────
     //
-    // Scene draws NOTHING here: the viewport is the absence of a window. Script
-    // gets a real window, because a code pane over a moving scene is unreadable.
+    // Scene and Game draw NOTHING here: the viewport is the absence of a
+    // window, and the tab strip above is the only dock in the column. Script and
+    // Sprite get a real window, starting BELOW the strip.
+    const content_y = g.y0 + g.view_tabs_h;
+    const content_h = @max(g.center_h - g.view_tabs_h, 1);
     if (ed.workspace == .script) {
         dock(ctx, "editor.workspace.pane", .{
             .x = g.center_x,
-            .y = g.y0,
+            .y = content_y,
             .w = g.center_w,
-            .h = g.center_h,
+            .h = content_h,
         }, drawPane);
+    }
+    if (ed.workspace == .sprite) {
+        // The sprite editor owns the whole centre dock: a canvas under a live
+        // scene is a canvas you cannot read, exactly like the script pane.
+        dock(ctx, "editor.sprite", .{
+            .x = g.center_x,
+            .y = content_y,
+            .w = g.center_w,
+            .h = content_h,
+        }, drawSprite);
     }
 
     // ── Right column: inspector ───────────────────────────────────────────
@@ -514,18 +766,30 @@ pub fn draw(ed: *Editor, ctx: *ui.Context, fb_w: u32, g: Geometry) void {
             .x = w - g.right,
             .y = g.y0,
             .w = g.right,
-            .h = g.center_h,
+            .h = g.center_h - g.history_h,
         }, drawInspector);
+
+        if (ed.show_history and g.history_h > 0) {
+            dock(ctx, "editor.history", .{
+                .x = w - g.right,
+                .y = g.y0 + g.center_h - g.history_h,
+                .w = g.right,
+                .h = g.history_h,
+            }, drawHistory);
+        }
     }
 
-    // ── Bottom: console, then the status bar ──────────────────────────────
-    if (ed.panels.console) {
-        dock(ctx, "editor.console", .{
+    // ── Bottom: one dock, Project / Console tabs ──────────────────────────
+    // It stops at the Inspector's left edge: Unity keeps the inspector full-
+    // height, and a log that runs underneath it is a log you cannot read.
+    if (g.console_h > 0) {
+        dock(ctx, "editor.bottom", .{
             .x = 0,
             .y = g.status_y - g.console_h,
-            .w = w,
+            .w = w - g.right,
             .h = g.console_h,
-        }, drawConsole);
+            .pad = .{ 6, 0 },
+        }, drawBottomDock);
     }
 
     dock(ctx, "editor.status", .{
@@ -568,33 +832,19 @@ pub fn draw(ed: *Editor, ctx: *ui.Context, fb_w: u32, g: Geometry) void {
             .max = @max(w - g.left - min_center, 200),
         });
     }
-    if (ed.panels.hierarchy and ed.panels.assets) {
-        grip(ctx, .{
-            .id = "editor.seam.left.split",
-            .x = 0,
-            .y = g.y0 + g.hierarchy_h - grip_w * 0.5,
-            .w = g.left,
-            .h = grip_w,
-            .axis = .horizontal,
-            .value = &ed.layout.split,
-            .scale = 1 / @max(g.center_h, 1),
-            .min = 0.15,
-            .max = 0.85,
-        });
-    }
-    if (ed.panels.console) {
+    if (g.console_h > 0) {
         const columns_room = @max(g.status_y - g.y0, 1);
         grip(ctx, .{
             .id = "editor.seam.console",
             .x = 0,
             .y = g.status_y - g.console_h - grip_w * 0.5,
-            .w = w,
+            .w = w - g.right,
             .h = grip_w,
             .axis = .horizontal,
             .value = &ed.layout.console,
             .sign = -1,
-            .min = 80,
-            .max = @max(columns_room * 0.6, 80),
+            .min = bottom_tabs_h + 80,
+            .max = @max(columns_room * 0.6, bottom_tabs_h + 80),
         });
     }
 
@@ -622,7 +872,7 @@ pub fn draw(ed: *Editor, ctx: *ui.Context, fb_w: u32, g: Geometry) void {
         // Below the viewport's HUD, not beside it: in a narrow viewport the
         // two would overlap, and two panels on top of each other is not a
         // layout.
-        const ty = g.y0 + 12 + hud_h;
+        const ty = g.y0 + g.view_tabs_h + 12 + hud_h;
         if (!tool_moved and (!tool_placed or tx != tool_applied.x or ty != tool_applied.y)) {
             cimgui.ember_ui_set_next_window_pos(tx, ty, @intFromEnum(cimgui.Cond.Always));
             tool_applied = .{ .x = tx, .y = ty };
@@ -662,6 +912,32 @@ pub fn draw(ed: *Editor, ctx: *ui.Context, fb_w: u32, g: Geometry) void {
             .open = &ed.prefab_picker_open,
             .body = drawPrefabPickerBody,
             .footer = drawPrefabPickerFooter,
+        });
+    }
+
+    // ── Save As ───────────────────────────────────────────────────────────
+    if (ed.save_as_open) {
+        ui.Modal(.{
+            .ctx = ctx,
+            .id = "save_as",
+            .title = "Save Scene As…",
+            .width = 460,
+            .open = &ed.save_as_open,
+            .body = drawSaveAsBody,
+            .footer = drawSaveAsFooter,
+        });
+    }
+
+    // ── Command palette (Ctrl+Shift+P) ────────────────────────────────────
+    if (ed.palette_open) {
+        ui.Modal(.{
+            .ctx = ctx,
+            .id = "command_palette",
+            .title = if (ed.palette_files) "Quick Open" else "Command Palette",
+            .width = 520,
+            .height = 420,
+            .open = &ed.palette_open,
+            .body = drawPaletteBody,
         });
     }
 
@@ -762,52 +1038,143 @@ fn drawLayerNamesFooter(ctx: *ui.Context) void {
 
 // ── Workspace tabs ─────────────────────────────────────────────────────────
 
-fn noBody(ctx: *ui.Context, index: usize) void {
-    _ = ctx;
-    _ = index;
-}
-
+/// The view's tab strip: Scene / Game / Script / Sprite. The tab widget draws
+/// the bar only; the workspace itself is the region BELOW it, which is why the
+/// body callback is empty.
 fn drawWorkspaceTabs(ctx: *ui.Context) void {
     const ed = ed_mod.active.?;
     const t = &ctx.theme;
-
     var selected: usize = switch (ed.workspace) {
         .scene => 0,
-        .script => 1,
+        .game => 1,
+        .script => 2,
+        .sprite => 3,
     };
 
-    // The unsaved marker is a DOT on the tab, the way every editor with a tab
-    // bar does it: a label that gains two characters resizes the tab row, and a
-    // tab row that jumps when a document is edited is a tab row nobody clicks
-    // twice in the same place.
-    const tabs = [_]ui.tabs.Tab{
-        .{
-            .id = "scene",
-            .label = "Scene",
-            .icon = .camera,
-            .dot = if (ed.dirty) t.colors.warning else null,
-        },
-        .{
-            .id = "script",
-            .label = "Script",
-            .icon = .file,
-        },
+    // A dot rather than " *": a label that changes width makes a tab row jump
+    // under the pointer the moment the scene becomes dirty.
+    const tabs = [_]StripTab{
+        .{ .id = "wstab.scene", .label = "Scene", .icon = .camera, .dot = if (ed.dirty) t.colors.warning else null },
+        .{ .id = "wstab.game", .label = "Game", .icon = .play },
+        .{ .id = "wstab.script", .label = "Script", .icon = .file },
+        .{ .id = "wstab.sprite", .label = "Sprite", .icon = .layers },
     };
+    drawTabStrip(ctx, &tabs, &selected, tabs_h, true);
+    ed.workspace = switch (selected) {
+        0 => .scene,
+        1 => .game,
+        2 => .script,
+        else => .sprite,
+    };
+}
 
-    // The body is empty ON PURPOSE: the tab bar is chrome and the workspace is
-    // drawn in the region below it. `Tabs` is still the right widget — it owns
-    // the overline, the hit testing and the selected state — and the empty body
-    // is the one-line way to say "bar only".
-    ui.Tabs(.{
+// ── Main toolbar ───────────────────────────────────────────────────────────
+//
+// Unity's strip above every dock. Every control here is a REAL toggle of a
+// viewport or inspector flag — a toolbar full of decorative buttons is worse
+// than no toolbar, because the user clicks them once and never trusts it again.
+
+/// The Game view's half of the toolbar: no gizmos (there is nothing to edit in
+/// a game view), just the display settings that change what the player sees.
+fn drawGameToolbar(ctx: *ui.Context) void {
+    const ed = ed_mod.active.?;
+    const vp = &ed.viewport;
+    const gap = ctx.theme.metrics.gap();
+    const bar_w = ui.draw.contentAvail().x;
+
+    ui.text.caption(ctx, "Game");
+    cimgui.ember_ui_same_line(0, gap * 2);
+    ui.text.caption(ctx, "Free Aspect");
+    cimgui.ember_ui_same_line(0, gap * 2);
+    if (ui.button.icon(.{
         .ctx = ctx,
-        .id = "editor.ws.tabs",
-        .tabs = &tabs,
-        .selected = &selected,
-        .body = noBody,
-        .height = tabs_h,
-    });
+        .id = "game.frame",
+        .icon = .grid,
+        .variant = if (vp.show_resolution) .primary else .ghost,
+        .tooltip = "Show the target resolution frame",
+    })) vp.show_resolution = !vp.show_resolution;
 
-    ed.workspace = if (selected == 0) .scene else .script;
+    drawCenteredTransport(ctx, bar_w);
+}
+
+/// A thin rule between toolbar groups. The whole point of grouping is that the
+/// eye can find a tool without reading every icon; a bigger gap alone is easy
+/// to miss when the strip is busy.
+fn toolbarDivider(ctx: *ui.Context) void {
+    const cur = ui.draw.cursorScreenPos();
+    ui.draw.itemList().rect(
+        ui.draw.rect(cur.x, cur.y + 4, cur.x + 1, cur.y + 20),
+        ctx.theme.colors.border_strong,
+        0,
+    );
+    cimgui.ember_ui_dummy(1, 1);
+    cimgui.ember_ui_same_line(0, ctx.theme.metrics.gap() * 2);
+}
+
+/// The one and only scene toolbar.
+///
+/// It used to mirror a floating HUD over the viewport: two rows of the same
+/// icons, plus a resolution toggle, a snap toggle and a grid-opacity slider.
+/// Fourteen controls in one strip is not a toolbar, it is a control panel —
+/// and the duplicate over the scene swallowed the pointer. Everything that is
+/// not needed on every edit is in the View menu now.
+fn drawSceneToolbar(ctx: *ui.Context) void {
+    const ed = ed_mod.active.?;
+    const vp = &ed.viewport;
+    const gap = ctx.theme.metrics.gap();
+    // Captured before the tools consume the row: the transport is centred in
+    // the BAR, not in whatever space the last button happened to leave.
+    const bar_w = ui.draw.contentAvail().x;
+
+    // 1. What am I editing with?
+    if (ui.button.icon(.{ .ctx = ctx, .id = "tb.cursor", .icon = .cursor, .variant = if (vp.tool == .cursor) .primary else .ghost, .tooltip = "Cursor (Q) — pick entities" })) vp.tool = .cursor;
+    cimgui.ember_ui_same_line(0, gap);
+    if (ui.button.icon(.{ .ctx = ctx, .id = "tb.tile", .icon = .tiles, .variant = if (vp.tool == .tile) .primary else .ghost, .tooltip = "Tiles (T) — paint the tilemap" })) vp.tool = .tile;
+    cimgui.ember_ui_same_line(0, gap);
+    toolbarDivider(ctx);
+
+    // 2. How am I transforming it?
+    if (ui.button.icon(.{ .ctx = ctx, .id = "tb.move", .icon = .move, .variant = if (vp.gizmo == .move) .primary else .ghost, .tooltip = "Move (W)" })) vp.gizmo = .move;
+    cimgui.ember_ui_same_line(0, gap);
+    if (ui.button.icon(.{ .ctx = ctx, .id = "tb.rotate", .icon = .rotate, .variant = if (vp.gizmo == .rotate) .primary else .ghost, .tooltip = "Rotate (E)" })) vp.gizmo = .rotate;
+    cimgui.ember_ui_same_line(0, gap);
+    if (ui.button.icon(.{ .ctx = ctx, .id = "tb.scale", .icon = .scale, .variant = if (vp.gizmo == .scale) .primary else .ghost, .tooltip = "Scale (R)" })) vp.gizmo = .scale;
+    cimgui.ember_ui_same_line(0, gap);
+    toolbarDivider(ctx);
+
+    // 3. How is the scene shown?
+    if (ui.button.icon(.{ .ctx = ctx, .id = "tb.grid", .icon = .grid, .variant = if (vp.show_grid) .primary else .ghost, .tooltip = "Show grid" })) vp.show_grid = !vp.show_grid;
+    cimgui.ember_ui_same_line(0, gap * 2);
+
+    // Local/Global changes how the move gizmo interprets its axes.
+    const space_label: []const u8 = if (ed.transform_space == .local) "Local" else "Global";
+    if (ui.Button(.{
+        .ctx = ctx,
+        .id = "tb.space",
+        .text = space_label,
+        .variant = .secondary,
+        .tooltip = "Local axes (object) / Global axes (world)",
+    })) ed.transform_space = if (ed.transform_space == .local) .global else .local;
+    cimgui.ember_ui_same_line(0, gap * 2);
+
+    // A badge, not a switch: the engine is 2D and a dead toggle would be a lie.
+    ui.text.caption(ctx, "2D");
+
+    // Lighting used to have a button here too. It is a tab in the Inspector
+    // header now; two entry points for one state is one too many, and dropping
+    // the 100px button leaves the centred transport clear at 1000px windows.
+
+    drawCenteredTransport(ctx, bar_w);
+}
+
+/// Play / Pause / Step live in the main toolbar's own window. As a separate
+/// pinned window they were painted UNDER the toolbar (both share the same
+/// rectangle, and ImGui's pinned windows keep their creation order), so the
+/// transport never appeared. Drawing them in the toolbar window removes the
+/// second window entirely and places the controls where Unity has them.
+fn drawCenteredTransport(ctx: *ui.Context, bar_w: f32) void {
+    cimgui.ember_ui_set_cursor_pos(@max((bar_w - transport_w) * 0.5, 0), 2);
+    drawTransport(ctx);
 }
 
 // ── Transport ──────────────────────────────────────────────────────────────
@@ -849,9 +1216,10 @@ fn transportButton(
     const size = m.icon_btn() - 2;
     const hit = ui.widget.submit(cimgui.text(id), size, size, !enabled);
 
-    if (hit.state != .idle) ui.draw.itemList().rect(hit.rect, ui.theme.fill(t, hit.state), m.radius_sm());
+    const list = ui.draw.windowList();
+    if (hit.state != .idle) list.rect(hit.rect, ui.theme.fill(t, hit.state), m.radius_sm());
     ui.icons.render(
-        ui.draw.itemList(),
+        list,
         icon,
         ui.draw.center(hit.rect),
         if (enabled) col else col.withAlpha(0.35),
@@ -912,7 +1280,7 @@ fn drawStatus(ctx: *ui.Context) void {
     list.text(.{ .x = bar.min.x, .y = y }, t.colors.text_dim, left);
 
     // Right cluster, measured and drawn right to left from the bar's edge.
-    var tail_buf: [96]u8 = undefined;
+    var tail_buf: [160]u8 = undefined;
     const fps: f32 = if (ed.frame_dt > 0) 1 / ed.frame_dt else 0;
     // The GPU's share of the frame, next to the frame's own cost.
     //
@@ -921,10 +1289,17 @@ fn drawStatus(ctx: *ui.Context) void {
     // other 35 ms is the display refusing to take another frame. Saying so is
     // the difference between "the editor is slow" and "the editor is waiting".
     const gpu_ms = @as(f64, @floatFromInt(ed.frame_gpu_ns)) / 1e6;
-    const tail = std.fmt.bufPrint(&tail_buf, "   ·   {d:.0} fps   ·   {d:.1} ms   ·   gpu {d:.1} ms", .{
+    // The viewport's pixel size is a first-class readout, not a mystery: the
+    // user asked to see the size the game/view is rendered at, and the status
+    // bar is where every editor puts the numbers it never wants to hunt for.
+    const view_w: i32 = @intFromFloat(@max(ed.viewport.region.w, 0));
+    const view_h: i32 = @intFromFloat(@max(ed.viewport.region.h, 0));
+    const tail = std.fmt.bufPrint(&tail_buf, "   ·   {d:.0} fps   ·   {d:.1} ms   ·   gpu {d:.1} ms   ·   view {d}x{d}", .{
         fps,
         ed.frame_dt * 1000.0,
         gpu_ms,
+        view_w,
+        view_h,
     }) catch "";
 
     const state = playLabel(ed.play);
@@ -933,6 +1308,212 @@ fn drawStatus(ctx: *ui.Context) void {
     const x = bar.max.x - state_w - tail_w;
     list.text(.{ .x = x, .y = y }, playColor(t, ed.play), state);
     list.text(.{ .x = x + state_w, .y = y }, t.colors.text_faint, tail);
+}
+
+fn onSaveAsEnter(arg: ?*anyopaque) void {
+    const ed: *ed_mod.Editor = @ptrCast(@alignCast(arg orelse return));
+    ed.applySaveAs();
+}
+
+fn drawSaveAsBody(ctx: *ui.Context) void {
+    const ed = ed_mod.active.?;
+    ui.text.caption(ctx, "Path relative to the project root:");
+    _ = ui.input.textField(.{
+        .ctx = ctx,
+        .id = "save_as.path",
+        .buf = &ed.save_as_path,
+        .capacity = @intCast(ed.save_as_path.len - 1),
+        .placeholder = "scenes/mylevel.zson",
+        .width = @max(ui.draw.contentAvail().x - 4, 1),
+        .on_enter = onSaveAsEnter,
+        .ctx_arg = ed,
+    });
+}
+
+fn drawSaveAsFooter(ctx: *ui.Context) void {
+    const ed = ed_mod.active.?;
+    if (ui.Button(.{
+        .ctx = ctx,
+        .id = "save_as.ok",
+        .text = "Save",
+        .icon = .save,
+        .variant = .primary,
+    })) ed.applySaveAs();
+    ui.cimgui.ember_ui_same_line(0, ctx.theme.metrics.gap());
+    if (ui.Button(.{
+        .ctx = ctx,
+        .id = "save_as.cancel",
+        .text = "Cancel",
+        .variant = .ghost,
+    })) ed.save_as_open = false;
+}
+
+// ── Command palette ────────────────────────────────────────────────────────
+//
+// VSCode's Ctrl+Shift+P, on the real editor: ONE list of every action the
+// menu bar can perform, searchable by name or by its menu path. The point is
+// not the search — it is that the palette and the menus are driven by the
+// same table, so an action can be added to one without silently missing from
+// the other.
+
+const Command = struct {
+    title: []const u8,
+    path: []const u8,
+    run: *const fn (*ed_mod.Editor) void,
+};
+
+fn cmdNewScene(ed: *ed_mod.Editor) void { ed.requestNewScene(); }
+fn cmdOpenScene(ed: *ed_mod.Editor) void { ed.requestOpen(); }
+fn cmdSaveScene(ed: *ed_mod.Editor) void { ed.requestSave(); }
+fn cmdCreateEntity(ed: *ed_mod.Editor) void { ed.requestCreate(); }
+fn cmdDuplicate(ed: *ed_mod.Editor) void { ed.requestDuplicate(); }
+fn cmdDelete(ed: *ed_mod.Editor) void { ed.requestDelete(); }
+fn cmdUndo(ed: *ed_mod.Editor) void { ed.requestUndo(); }
+fn cmdRedo(ed: *ed_mod.Editor) void { ed.requestRedo(); }
+fn cmdPlay(ed: *ed_mod.Editor) void { if (ed.play != .playing) ed.togglePlay(); }
+fn cmdStop(ed: *ed_mod.Editor) void { if (ed.play != .stopped) ed.stop(); }
+fn cmdStep(ed: *ed_mod.Editor) void { ed.step(); }
+fn cmdInstantiatePrefab(ed: *ed_mod.Editor) void { ed.requestPrefabPicker(); }
+fn cmdLayerNames(ed: *ed_mod.Editor) void { ed.layer_names_open = true; }
+
+const commands = [_]Command{
+    .{ .title = "New Scene", .path = "File > New Scene", .run = cmdNewScene },
+    .{ .title = "Open Scene…", .path = "File > Open Scene", .run = cmdOpenScene },
+    .{ .title = "Save Scene", .path = "File > Save Scene", .run = cmdSaveScene },
+    .{ .title = "Create Entity", .path = "Edit > Create Entity", .run = cmdCreateEntity },
+    .{ .title = "Duplicate", .path = "Edit > Duplicate", .run = cmdDuplicate },
+    .{ .title = "Delete", .path = "Edit > Delete", .run = cmdDelete },
+    .{ .title = "Undo", .path = "Edit > Undo", .run = cmdUndo },
+    .{ .title = "Redo", .path = "Edit > Redo", .run = cmdRedo },
+    .{ .title = "Play / Pause", .path = "View > Play", .run = cmdPlay },
+    .{ .title = "Stop", .path = "View > Stop", .run = cmdStop },
+    .{ .title = "Step One Frame", .path = "View > Step", .run = cmdStep },
+    .{ .title = "Instantiate Prefab…", .path = "Asset > Instantiate Prefab", .run = cmdInstantiatePrefab },
+    .{ .title = "Edit Collision Layers", .path = "Edit > Layer Names", .run = cmdLayerNames },
+};
+
+/// Case-insensitive substring, the way a fuzzy command search should behave:
+/// typing "save" finds both "Save Scene" and "File > Save Scene".
+fn containsFold(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        var match = true;
+        for (needle, 0..) |c, j| {
+            if (std.ascii.toLower(haystack[i + j]) != std.ascii.toLower(c)) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+/// Rows are indices into EITHER `commands` or `ed.quick_files`, depending on
+/// the mode. One palette widget, two data sources — the same gesture, the same
+/// keyboard, no second implementation to drift.
+fn paletteMatches(ed: *ed_mod.Editor, out: *[256]usize) usize {
+    const query = std.mem.sliceTo(&ed.palette_query, 0);
+    var n: usize = 0;
+    if (ed.palette_files) {
+        for (ed.quick_files.items[0..ed.quick_len], 0..) |entry, i| {
+            const path = std.mem.sliceTo(&entry, 0);
+            if (containsFold(path, query)) {
+                if (n >= out.len) break;
+                out[n] = i;
+                n += 1;
+            }
+        }
+    } else {
+        for (commands, 0..) |cmd, i| {
+            if (containsFold(cmd.title, query) or containsFold(cmd.path, query)) {
+                if (n >= out.len) break;
+                out[n] = i;
+                n += 1;
+            }
+        }
+    }
+    return n;
+}
+
+fn runPaletteRow(ed: *ed_mod.Editor, row: usize) void {
+    var matches: [256]usize = undefined;
+    const n = paletteMatches(ed, &matches);
+    if (n == 0 or row >= n) return;
+    if (ed.palette_files) {
+        const entry = ed.quick_files.items[matches[row]];
+        ed.requestOpenDocument(std.mem.sliceTo(&entry, 0));
+        ed.palette_open = false; // the document opens behind a modal otherwise
+    } else {
+        const cmd = commands[matches[row]];
+        cmd.run(ed);
+        ed.palette_open = false;
+        ed.log(.info, "command: {s}", .{cmd.title});
+    }
+}
+
+fn onPaletteEnter(arg: ?*anyopaque) void {
+    const ed: *ed_mod.Editor = @ptrCast(@alignCast(arg orelse return));
+    var matches: [256]usize = undefined;
+    const n = paletteMatches(ed, &matches);
+    if (n == 0) return;
+    runPaletteRow(ed, @min(ed.palette_selected, n - 1));
+}
+
+fn drawPaletteBody(ctx: *ui.Context) void {
+    const ed = ed_mod.active.?;
+    _ = ui.input.textField(.{
+        .ctx = ctx,
+        .id = "palette.query",
+        .buf = &ed.palette_query,
+        .capacity = @intCast(ed.palette_query.len - 1),
+        .placeholder = "Type a command…",
+        .width = @max(ui.draw.contentAvail().x - 4, 1),
+        .on_enter = onPaletteEnter,
+        .ctx_arg = ed,
+    });
+    ui.layout.space(ctx, 1);
+
+    var matches: [256]usize = undefined;
+    const n = paletteMatches(ed, &matches);
+    if (n == 0) {
+        ui.text.caption(ctx, "No matching commands");
+        return;
+    }
+    if (ed.palette_selected >= n) ed.palette_selected = n - 1;
+
+    // Up/Down move the selection without leaving the text field. ImGui owns
+    // the key state, so this is the same path the rest of the shell uses.
+    if (cimgui.ember_ui_is_key_pressed(@intFromEnum(ui.keys.Key.UpArrow), 0) != 0) {
+        ed.palette_selected = if (ed.palette_selected == 0) n - 1 else ed.palette_selected - 1;
+    }
+    if (cimgui.ember_ui_is_key_pressed(@intFromEnum(ui.keys.Key.DownArrow), 0) != 0) {
+        ed.palette_selected = (ed.palette_selected + 1) % n;
+    }
+
+    for (matches[0..n], 0..) |_, row| {
+        var label_buf: [160]u8 = undefined;
+        var id_buf: [32]u8 = undefined;
+        const label = if (ed.palette_files)
+            std.mem.sliceTo(&ed.quick_files.items[matches[row]], 0)
+        else blk: {
+            const cmd = commands[matches[row]];
+            break :blk std.fmt.bufPrint(&label_buf, "{s}   {s}", .{ cmd.title, cmd.path }) catch cmd.title;
+        };
+        const id = std.fmt.bufPrint(&id_buf, "palette.{d}", .{row}) catch "palette.item";
+        if (ui.Button(.{
+            .ctx = ctx,
+            .id = id,
+            .text = label,
+            .variant = if (row == ed.palette_selected) .primary else .ghost,
+            .width = @max(ui.draw.contentAvail().x - 4, 1),
+            .tooltip = if (ed.palette_files) "Enter to open" else "Enter to run",
+        })) {
+            runPaletteRow(ed, row);
+        }
+    }
 }
 
 // ── Shortcuts ──────────────────────────────────────────────────────────────
@@ -966,6 +1547,17 @@ fn handleShortcuts(ed: *Editor, ctx: *ui.Context) void {
         return;
     }
 
+    if (ctrl and keyPressed(.P) and !ed.palette_open) {
+        if (shift) ed.openCommandPalette() else ed.requestQuickOpen();
+        return;
+    }
+
+    // The palette owns the keyboard while it is open: Up/Down move its
+    // selection and Enter runs a command, so no document shortcut may fire.
+    if (ed.palette_open) {
+        if (keyPressed(.Escape)) ed.palette_open = false;
+        return;
+    }
     // Escape leaves the pick-a-parent mode. It sits with the transport keys
     // because cancelling a mode is not a document edit either.
     if (ed.pick_parent and keyPressed(.Escape)) {
@@ -978,7 +1570,9 @@ fn handleShortcuts(ed: *Editor, ctx: *ui.Context) void {
     // a character.
     if (!ctx.shortcutAllowed()) return;
 
-    if (ctrl and keyPressed(.S)) {
+    if (ctrl and shift and keyPressed(.S)) {
+        ed.requestSaveAs();
+    } else if (ctrl and keyPressed(.S)) {
         ed.requestSave();
     } else if (ctrl and keyPressed(.O)) {
         ed.requestOpen();
@@ -998,6 +1592,8 @@ fn handleShortcuts(ed: *Editor, ctx: *ui.Context) void {
         ed.viewport.tool = .cursor;
     } else if (keyPressed(.T)) {
         ed.viewport.tool = .tile;
+    } else if (ctrl and keyPressed(.W)) {
+        if (ed.pane_count > 0) ed.requestClosePane(ed.active_pane);
     } else if (keyPressed(.W)) {
         ed.viewport.gizmo = .move;
     } else if (keyPressed(.E)) {
@@ -1025,6 +1621,7 @@ fn drawMenuBar(ctx: *ui.Context) void {
         if (menuItem("New Scene", "Ctrl+N", true)) ed.requestNewScene();
         if (menuItem("Open Scene…", "Ctrl+O", true)) ed.requestOpen();
         if (menuItem("Save Scene", "Ctrl+S", true)) ed.requestSave();
+        if (menuItem("Save Scene As…", "Ctrl+Shift+S", true)) ed.requestSaveAs();
         _ = cimgui.ember_ui_separator();
         // The reload item is only worth a click when there IS something to
         // take: the scene file changed on disk, or a recovery file is waiting.
@@ -1068,12 +1665,15 @@ fn drawMenuBar(ctx: *ui.Context) void {
         // Prefabs. "Create" needs a selection (it makes a prefab OF it);
         // "Revert" needs a selection that IS an instance.
         if (menuItem("Create Prefab From Selection", "", has_selection)) ed.requestCreatePrefab();
-        if (menuItem("Instantiate Prefab…", "", true)) ed.openPrefabPicker();
+        if (menuItem("Instantiate Prefab…", "", true)) ed.requestPrefabPicker();
         if (menuItem("Revert To Prefab", "", has_selection and ed.selectionIsPrefabInstance())) {
             ed.requestRevertPrefab();
         }
         _ = cimgui.ember_ui_separator();
         if (menuItem("Collision Layer Names…", "", true)) ed.layer_names_open = true;
+        _ = cimgui.ember_ui_separator();
+        if (menuItem("Command Palette…", "Ctrl+Shift+P", true)) ed.openCommandPalette();
+        if (menuItem("Quick Open Script…", "Ctrl+P", true)) ed.requestQuickOpen();
         cimgui.ember_ui_end_menu();
     }
 
@@ -1084,20 +1684,55 @@ fn drawMenuBar(ctx: *ui.Context) void {
         menuToggle("Asset Browser", &ed.panels.assets);
         menuToggle("Console", &ed.panels.console);
         menuToggle("TileMap", &ed.panels.tilemap);
+        menuToggle("Main Toolbar", &ed.show_scene_toolbar);
+        menuToggle("History", &ed.show_history);
         _ = cimgui.ember_ui_separator();
         // The collision overlay is the reactive store's, not the editor's: the
         // render path reads it by name every frame. This menu item is the only
         // control that writes it, and without it the overlay could only be
         // turned on from the command line.
         menuToggleStore(ctx, "Physics Overlay", ui_stores.physics_debug);
+        // These two used to sit in the toolbar, where they cost 64px and made
+        // the strip unreadable. They are still one click away, just not in the
+        // way of the tools people use every frame.
+        menuToggle("Resolution Frame", &ed.viewport.show_resolution);
+        menuToggle("Snap To Grid", &ed.viewport.snap);
         _ = cimgui.ember_ui_separator();
         if (menuItem("Scene", "", ed.workspace != .scene)) ed.workspace = .scene;
+        if (menuItem("Game", "", ed.workspace != .game)) ed.workspace = .game;
         if (menuItem("Script", "", ed.workspace != .script)) ed.workspace = .script;
+        if (menuItem("Sprite Editor", "", ed.workspace != .sprite)) ed.workspace = .sprite;
         _ = cimgui.ember_ui_separator();
+        if (menuItem("Save Layout", "", true)) ed.requestSaveLayout();
+        if (menuItem("Load Layout", "", true)) ed.requestLoadLayout();
         if (menuItem("Reset Layout", "", true)) {
             ed.panels = .{};
             ed.layout = .{};
             ed.workspace = .scene;
+            ed.bottom_tab = .project;
+        }
+        cimgui.ember_ui_end_menu();
+    }
+
+    // ── Theme ─────────────────────────────────────────────────────────────
+    // Three named chrome schemes. `Context.applyTheme` is the hook that exists
+    // for exactly this: the palette is data and repainting the whole editor is
+    // one call. The semantic colours are identical in every preset, so a
+    // switch can change the mood without changing what a red error means.
+    if (cimgui.ember_ui_begin_menu(cimgui.text("Theme"), 1) != 0) {
+        inline for ([_]ui.Preset{ .unity, .mono, .ember, .ice }) |preset| {
+            var selected: c_int = if (ctx.theme.preset == preset) 1 else 0;
+            if (cimgui.ember_ui_menu_item(
+                cimgui.text(preset.label()),
+                null,
+                &selected,
+                0,
+            ) != 0) {
+                ctx.theme.usePreset(preset);
+                ed.theme_preset = preset; // so Save Layout can persist the choice
+                ctx.applyTheme();
+            }
+            cimgui.ember_ui_spacing();
         }
         cimgui.ember_ui_end_menu();
     }
@@ -1124,12 +1759,16 @@ fn drawMenuBar(ctx: *ui.Context) void {
 /// A plain action item. Returns true on the frame it was clicked.
 fn menuItem(label: []const u8, shortcut: []const u8, enabled: bool) bool {
     const flags: c_int = if (enabled) 0 else @intCast(cimgui.MenuItemFlags.Disabled);
-    return cimgui.ember_ui_menu_item(
+    const clicked = cimgui.ember_ui_menu_item(
         cimgui.text(label),
         if (shortcut.len > 0) cimgui.text(shortcut) else null,
         null,
         flags,
     ) != 0;
+    // ImGui packs menu rows tight. One spacing step between rows is the
+    // difference between a list of options and a wall of text.
+    cimgui.ember_ui_spacing();
+    return clicked;
 }
 
 /// The reactive store keys the editor's own view state lives under. Constants
@@ -1147,6 +1786,7 @@ fn menuToggleStore(ctx: *ui.Context, label: []const u8, key: []const u8) void {
     if (cimgui.ember_ui_menu_item(cimgui.text(label), null, &v, 0) != 0) {
         ctx.store.set(key, bool, v != 0) catch {};
     }
+    cimgui.ember_ui_spacing();
 }
 
 /// A checkbox item — the shape a visibility toggle takes in a menu.
@@ -1157,6 +1797,7 @@ fn menuToggle(label: []const u8, value: *bool) void {
     if (cimgui.ember_ui_menu_item(cimgui.text(label), null, &v, 0) != 0) {
         value.* = v != 0;
     }
+    cimgui.ember_ui_spacing();
 }
 
 // ── Component picker ───────────────────────────────────────────────────────

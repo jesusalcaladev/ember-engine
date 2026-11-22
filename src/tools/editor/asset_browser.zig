@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const ui = @import("ui");
+const fmt_compat = @import("fmt_compat");
 
 const ed_mod = @import("editor_state.zig");
 
@@ -54,6 +55,9 @@ pub const AssetBrowser = struct {
     /// because it is still loading" are different pictures.
     scanned: bool = false,
     show_all: bool = false,
+    /// Unity's Project panel has both a list and a thumbnail grid. One flag,
+    /// no new data: both views walk the same `entries` and share activation.
+    grid_view: bool = false,
     /// The owning editor, set once in `Editor.init`. It is what makes the
     /// browser CONNECTED rather than a read-only listing: a double click on a
     /// `.zson` opens that scene through the editor's queued Open act.
@@ -61,6 +65,9 @@ pub const AssetBrowser = struct {
     /// Human-readable result of the last scan (or its failure).
     status: [160]u8 = undefined,
     status_len: usize = 0,
+    /// Search is a view filter, not a scan: changing it never touches the
+    /// cached entries, so it costs no I/O and no allocations in the frame.
+    filter_buf: [128]u8 = @as([128]u8, @splat(0)),
 
     pub fn init(allocator: std.mem.Allocator) AssetBrowser {
         var b = AssetBrowser{ .allocator = allocator };
@@ -190,8 +197,80 @@ pub const AssetBrowser = struct {
     /// closures makes this the shape every panel takes.
     pub var drawing: ?*AssetBrowser = null;
 
+    /// The view filter is a method so every call site reads the same way, and
+    /// the implementation lives in the free function below.
+    fn matchesFilter(self: *const AssetBrowser, name: []const u8) bool {
+        return filterMatches(self, name);
+    }
+
     fn scrollBody(ctx: *ui.Context) void {
-        drawing.?.drawRows(ctx);
+        const self = drawing.?;
+        if (self.entries.items.len > 0) {
+            var visible: usize = 0;
+            for (self.entries.items) |entry| {
+                if (self.matchesFilter(entry.name)) visible += 1;
+            }
+            if (visible == 0) {
+                ui.text.caption(ctx, "no matching assets — clear the search");
+                return;
+            }
+        }
+        if (self.grid_view) self.drawGrid(ctx) else self.drawRows(ctx);
+    }
+
+    /// One activation path for both views: a directory navigates, a scene
+    /// opens, everything else is just selected (and can be spawned if an image).
+    fn activate(self: *AssetBrowser, index: usize) void {
+        if (index >= self.entries.items.len) return;
+        self.selected = index;
+        const entry = self.entries.items[index];
+        if (entry.is_dir) {
+            self.pushPath(entry.name);
+        } else if (std.ascii.eqlIgnoreCase(extensionOf(entry.name), "zson")) {
+            if (self.editor) |ed| {
+                var buf: [600]u8 = undefined;
+                const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ self.pathSlice(), entry.name }) catch entry.name;
+                ed.openFile(path);
+            }
+        }
+    }
+
+    fn drawGrid(self: *AssetBrowser, ctx: *ui.Context) void {
+        if (self.entries.items.len == 0) {
+            ui.text.caption(ctx, if (self.scanned) "empty" else "scanning…");
+            return;
+        }
+        // Thumbnails need room to be thumbnails. The old 92×50 cells were
+        // toolbar chips with a filename — you could not tell a sprite from a
+        // scene without reading the label, which defeats the point of a grid.
+        const cell_w: f32 = 116;
+        const cell_h: f32 = 92;
+        const gap = ctx.theme.metrics.gap();
+        var id_buf: [640]u8 = undefined;
+        for (self.entries.items, 0..) |entry, i| {
+            if (!self.matchesFilter(entry.name)) continue;
+            // Wrap by reserving a full-width dummy when the next cell would
+            // not fit. ImGui has no flow layout; this is the one-line version.
+            if (ui.draw.contentAvail().x < cell_w + gap) {
+                ui.cimgui.ember_ui_dummy(@max(ui.draw.contentAvail().x, 1), 1);
+            }
+            var name_buf: [28]u8 = undefined;
+            const name = if (entry.name.len > 17)
+                std.fmt.bufPrint(&name_buf, "{s}…", .{entry.name[0..16]}) catch entry.name
+            else
+                entry.name;
+            if (ui.Button(.{
+                .ctx = ctx,
+                .id = std.fmt.bufPrint(&id_buf, "ab.grid.{s}", .{entry.name}) catch "ab.grid.item",
+                .text = name,
+                .icon = if (entry.is_dir) .folder else .file,
+                .variant = if (self.selected == i) .primary else .secondary,
+                .width = cell_w,
+                .height = cell_h,
+                .tooltip = entry.name,
+            })) self.activate(i);
+            ui.cimgui.ember_ui_same_line(0, gap);
+        }
     }
 
     pub fn drawRows(self: *AssetBrowser, ctx: *ui.Context) void {
@@ -201,12 +280,13 @@ pub const AssetBrowser = struct {
         }
         var path_buf: [640]u8 = undefined;
         for (self.entries.items, 0..) |entry, i| {
+            if (!self.matchesFilter(entry.name)) continue;
             const dot: ?ui.Rgba = if (entry.is_dir) null else extensionColor(ctx, entry.name);
             // Files are drag sources: the payload is the path relative to the
             // cwd, the same one `AssetManager.getOrLoad` takes. Directories
             // navigate, they do not drag.
             const src: ?ui.list.DragSrc = if (entry.is_dir) null else blk: {
-                const j = std.fmt.bufPrintZ(&path_buf, "{s}/{s}", .{ self.pathSlice(), entry.name }) catch break :blk null;
+                const j = fmt_compat.bufPrintZ(&path_buf, "{s}/{s}", .{ self.pathSlice(), entry.name }) catch break :blk null;
                 break :blk .{
                     .kind = ed_mod.drag_kinds.file,
                     .data = path_buf[0 .. j.len + 1],
@@ -243,6 +323,56 @@ pub const AssetBrowser = struct {
         }
     }
 
+    /// The left pane of the Project browser: a folder tree. Unity's panel has
+    /// one, and without it a file list is a pile of names with no sense of
+    /// where you are. Only directories are listed; files belong in the other
+    /// pane, where they get columns.
+    fn drawFolderPane(self: *AssetBrowser, ctx: *ui.Context) void {
+        ui.text.caption(ctx, "Folders");
+        ui.layout.space(ctx, 1);
+
+        const up = ui.list.row(.{
+            .id = "ab.tree.up",
+            .label = "..",
+            .icon = .chevron_up,
+        }, .{ .ctx = ctx });
+        if (up.clicked or up.activated) self.popPath();
+
+        for (self.entries.items) |entry| {
+            if (!entry.is_dir) continue;
+            const r = ui.list.row(.{
+                .id = entry.name,
+                .label = entry.name,
+                .icon = .folder,
+            }, .{ .ctx = ctx });
+            if (r.clicked or r.activated) self.pushPath(entry.name);
+        }
+    }
+
+    /// A real column header over the file list. `ui.list.row` right-aligns its
+    /// trailing value, so the "Type" label has to sit at the same edge for the
+    /// rows below to read as columns.
+    fn drawColumnHeader(ctx: *ui.Context) void {
+        const t = &ctx.theme;
+        const m = t.metrics;
+        const avail = ui.draw.contentAvail();
+        const p = ui.draw.cursorScreenPos();
+        const type_w = ui.draw.textSize("Type").x;
+
+        ui.draw.itemList().text(.{ .x = p.x + m.pad_x(), .y = p.y + 2 }, t.colors.text_dim, "Name");
+        ui.draw.itemList().text(
+            .{ .x = p.x + avail.x - type_w - m.pad_x(), .y = p.y + 2 },
+            t.colors.text_dim,
+            "Type",
+        );
+        ui.draw.itemList().rect(
+            ui.draw.rect(p.x, p.y + 19, p.x + avail.x, p.y + 20),
+            t.colors.border_strong,
+            0,
+        );
+        ui.cimgui.ember_ui_dummy(1, 21);
+    }
+
     pub fn draw(self: *AssetBrowser, ctx: *ui.Context) void {
         const t = &ctx.theme;
         drawing = self;
@@ -257,16 +387,56 @@ pub const AssetBrowser = struct {
             self.want_refresh = true;
         }
         ui.cimgui.ember_ui_same_line(0, t.metrics.gap());
+        if (ui.button.icon(.{ .ctx = ctx, .id = "ab.list", .icon = .list_, .variant = if (self.grid_view) .icon else .primary, .tooltip = "List view" })) {
+            self.grid_view = false;
+        }
+        ui.cimgui.ember_ui_same_line(0, 2);
+        if (ui.button.icon(.{ .ctx = ctx, .id = "ab.grid", .icon = .grid, .variant = if (self.grid_view) .primary else .icon, .tooltip = "Thumbnail grid" })) {
+            self.grid_view = true;
+        }
+        ui.cimgui.ember_ui_same_line(0, t.metrics.gap());
         var all = self.show_all;
         if (ui.toggle.checkbox(.{ .ctx = ctx, .id = "ab.all", .label = "all files", .value = &all })) {
             self.show_all = all;
             self.want_refresh = true;
         }
 
+        // A filter belongs where the user is looking. It filters the cached
+        // list, so typing here never walks the filesystem.
         ui.layout.space(ctx, 1);
-        // A negative height means "the rest of the panel", which is what a list
-        // filling a dock wants and what keeps the status line pinned below it.
-        _ = ui.list.scrollable(ctx, "ab.scroll", -34, scrollBody);
+        _ = ui.input.search(.{
+            .ctx = ctx,
+            .id = "ab.search",
+            .buf = &self.filter_buf,
+            .capacity = @intCast(self.filter_buf.len),
+            .placeholder = "Search assets…",
+        });
+
+        ui.layout.space(ctx, 1);
+
+        // Unity's Project panel is two panes: folders on the left, things on
+        // the right. The old browser was a single flat list in a thin strip.
+        const avail = ui.draw.contentAvail();
+        const tree_w = @min(@as(f32, 176), @max(avail.x * 0.30, 96));
+        const pane_h = @max(avail.y - 34, 48);
+        const child_flags: c_int = @intCast(ui.cimgui.ChildFlags.Borders);
+
+        ui.cimgui.ember_ui_push_id_str(ui.cimgui.text("ab.tree.pane"));
+        const tree_visible = ui.cimgui.ember_ui_begin_child("pane", tree_w, pane_h, child_flags, 0) != 0;
+        if (tree_visible) self.drawFolderPane(ctx);
+        ui.cimgui.ember_ui_end_child();
+        ui.cimgui.ember_ui_pop_id();
+
+        ui.cimgui.ember_ui_same_line(0, t.metrics.gap());
+
+        ui.cimgui.ember_ui_push_id_str(ui.cimgui.text("ab.files.pane"));
+        const files_visible = ui.cimgui.ember_ui_begin_child("pane", 0, pane_h, child_flags, 0) != 0;
+        if (files_visible) {
+            if (!self.grid_view) drawColumnHeader(ctx);
+            scrollBody(ctx);
+        }
+        ui.cimgui.ember_ui_end_child();
+        ui.cimgui.ember_ui_pop_id();
 
         ui.layout.space(ctx, 1);
         // The browser's one action button, for the one kind of asset a click
@@ -306,6 +476,27 @@ pub const AssetBrowser = struct {
         return "";
     }
 };
+
+/// The search box filters the CURRENT directory without rescanning it. Empty
+/// query matches everything, and the match is case-insensitive so a filename
+/// does not have to be typed with its original caps.
+fn filterMatches(self: *const AssetBrowser, name: []const u8) bool {
+    const q = std.mem.sliceTo(&self.filter_buf, 0);
+    if (q.len == 0) return true;
+    if (q.len > name.len) return false;
+    var i: usize = 0;
+    while (i + q.len <= name.len) : (i += 1) {
+        var same = true;
+        for (q, 0..) |ch, k| {
+            if (std.ascii.toLower(ch) != std.ascii.toLower(name[i + k])) {
+                same = false;
+                break;
+            }
+        }
+        if (same) return true;
+    }
+    return false;
+}
 
 fn isAsset(name: []const u8) bool {
     const ext = extensionOf(name);

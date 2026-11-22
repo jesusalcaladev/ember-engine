@@ -42,6 +42,7 @@ const prefab_mod = @import("prefab.zig");
 pub const Entity = ecs.Entity;
 pub const Model = session.model.Model;
 pub const Console = console_mod.Console;
+pub const ConsoleLevel = console_mod.Level;
 pub const Level = console_mod.Level;
 pub const AssetBrowser = asset_browser.AssetBrowser;
 pub const Vec2 = ecs.components.Vec2;
@@ -97,7 +98,13 @@ pub const RenderBridge = struct {
 /// The centre of the editor. One tab bar, and switching a tab swaps ONLY the
 /// centre — the docks stay put, and the selection, the open scene and the undo
 /// history belong to the editor and survive the switch (ROADMAP M5.7).
-pub const Workspace = enum { scene, script };
+pub const Workspace = enum { scene, game, script, sprite };
+
+/// The bottom dock is ONE strip with two tabs, the way Unity's is: the project
+/// files and the log share a region instead of fighting for screen space. This
+/// is UI state only — hiding either panel leaves the other usable through the
+/// tab bar.
+pub const BottomTab = enum { project, console };
 
 pub const PlayState = enum { stopped, playing, paused };
 
@@ -111,7 +118,13 @@ pub const PlayState = enum { stopped, playing, paused };
 pub const Layout = struct {
     left: f32 = 264,
     right: f32 = 320,
-    console: f32 = 168,
+    /// Height of the bottom dock (Project / Console together).
+    /// The bottom dock holds the Project browser — a file list in a 212px strip
+    /// is a wishlist, not a browser. Unity gives the Project panel real estate;
+    /// so do we, and the seam can still be dragged down from here.
+    console: f32 = 320,
+    /// Height of the History dock under the inspector.
+    history: f32 = 150,
     /// The share of the left column the hierarchy takes.
     split: f32 = 0.56,
 };
@@ -146,6 +159,23 @@ const Action = enum { create, duplicate, delete, save, open, new_scene, undo, re
 pub const layer_bits = 16;
 /// Length of one layer-name cell, including room for the terminator.
 pub const layer_name_len = 24;
+
+/// The hierarchy component chips, named so the panel and the state agree.
+fn parseBoolToken(tok: ?[]const u8) bool {
+    const t = tok orelse return false;
+    return std.mem.eql(u8, t, "1");
+}
+
+pub const HierarchyFilter = enum { all, camera, physics, script, particles };
+
+/// Unity's Local/Global switch. It is a REAL choice here: Local moves along
+/// the actor's rotated axes, Global along the world axes.
+pub const TransformSpace = enum { local, global };
+
+/// The Script workspace's document tabs. Eight is a cap, not a guess: each
+/// pane owns a highlight cache and token buffers, and an unbounded tab bar is
+/// an unbounded editor. The panes are allocated once in `main` (spec §3.1).
+pub const max_panes = 8;
 
 pub const Editor = struct {
     allocator: std.mem.Allocator,
@@ -213,8 +243,16 @@ pub const Editor = struct {
     /// performs dispatches their `on_destroy` and frees their refs.
     behaviors: ?*script.Behaviors = null,
     workspace: Workspace = .scene,
+    /// Which side of the bottom dock is showing. Saved with the layout because
+    /// a designer who lives in the console should not be sent back to Project
+    /// every time the editor opens.
+    bottom_tab: BottomTab = .project,
     panels: PanelVisibility = .{},
     layout: Layout = .{},
+    /// The chrome scheme chosen in View ▸ Theme. Stored on the editor (not the
+    /// UI context) so it can travel in `editor.layout` and be replayed onto the
+    /// context at boot, after `loadLayout`.
+    theme_preset: ui.Preset = .unity,
 
     /// Last frame's wall time. The status bar reports it, and it is measured by
     /// the frame loop (the one place that already owns the clock), not by the
@@ -264,6 +302,42 @@ pub const Editor = struct {
     prefab_picker_entries: std.ArrayListUnmanaged([128]u8) = .empty,
     prefab_picker_len: usize = 0,
     prefab_picker_selected: usize = 0,
+
+    /// VSCode-style command palette (Ctrl+Shift+P). The query is a fixed
+    /// stack buffer: opening a palette must not allocate inside a frame.
+    palette_open: bool = false,
+    palette_query: [128]u8 = @splat(0),
+    palette_selected: usize = 0,
+    /// Ctrl+P is the same palette with a FILE list instead of a command list.
+    palette_files: bool = false,
+
+    /// Unity-style Inspector chrome: a component filter and the two tabs the
+    /// original has (object components, scene lighting). Both are editor UI
+    /// state — no scene data is changed by switching them.
+    inspector_mode: enum { components, lighting } = .components,
+    inspector_query: [96]u8 = @splat(0),
+    /// Unity's inspector lock: keep editing one entity while the selection
+    /// moves on. The locked handle is generation-checked like every other.
+    inspector_locked: bool = false,
+    inspector_locked_entity: ?Entity = null,
+    /// Unity puts a scene toolbar over the viewport. It is chrome, not scene
+    /// data, so hiding it changes no file and no simulation state.
+    show_scene_toolbar: bool = true,
+    /// Unity's History panel: the undo stack, with "revert to here".
+    show_history: bool = false,
+    transform_space: TransformSpace = .local,
+    /// Hierarchy component chips — a real filter on the entity rows, not a
+    /// decorative row of labels.
+    hierarchy_filter: HierarchyFilter = .all,
+    quick_files: std.ArrayListUnmanaged([160]u8) = .empty,
+    quick_len: usize = 0,
+
+    /// Document tabs: pointers into the boot-owned pane pool. Slots beyond
+    /// `pane_count` are never dereferenced — they point at uninitialised panes.
+    pane_slots: [max_panes]?*code_pane.Pane = @splat(null),
+    pane_count: usize = 0,
+    active_pane: usize = 0,
+
     /// The name the next "create prefab" act will use. Empty means "ask".
     prefab_name: [64]u8 = undefined,
     prefab_name_len: usize = 0,
@@ -308,10 +382,10 @@ pub const Editor = struct {
     /// Per-component-type expansion in the inspector. Keyed by component type
     /// and not by (entity, type): opening "Sprite" once should stay open for the
     /// next thing the user clicks, which is what every inspector does.
-    insp_open: [ecs.components.entries.len]bool = [_]bool{true} ** ecs.components.entries.len,
+    insp_open: [ecs.components.entries.len]bool = @as([ecs.components.entries.len]bool, @splat(true)),
 
     // ── Queued work ─────────────────────────────────────────────────────────
-    pending: [32]PendingSet = [_]PendingSet{.{}} ** 32,
+    pending: [32]PendingSet = @as([32]PendingSet, @splat(.{})),
     pending_len: usize = 0,
     pending_select: ?Entity = null,
     /// An entity to ADD to the selection (the Ctrl+click). Separate from
@@ -330,18 +404,34 @@ pub const Editor = struct {
     /// Open the component picker modal.
     pending_add_component_list: bool = false,
     pending_remove_component: ?u16 = null,
+    /// Layout persistence is I/O, so it is queued like every other editor
+    /// action and written in `preFrame`, outside the no-allocation guard.
+    pending_save_layout: bool = false,
+    // UI actions that allocate or do I/O must be queued here and performed in
+    // `preFrame`, outside the no-allocation guard. Calling them from a menu or
+    // the command palette inside `draw` panics in the tracked allocator.
+    pending_open_path: [256]u8 = undefined,
+    pending_open_len: usize = 0,
+    pending_quick_open: bool = false,
+    pending_prefab_picker: bool = false,
+    pending_load_layout: bool = false,
+    pending_close_pane: ?usize = null,
+    pending_history_target: ?usize = null,
+    /// Save-As modal: a fixed path buffer, no filesystem dialog library.
+    save_as_open: bool = false,
+    save_as_path: [256]u8 = @splat(0),
     pending_rename: bool = false,
     actions: [16]Action = undefined,
     actions_len: usize = 0,
 
     /// The inline rename buffer, owned by the editor because the text field does
     /// not own a buffer (see `ui.input.textField`).
-    rename_buf: [64]u8 = [_]u8{0} ** 64,
+    rename_buf: [64]u8 = @as([64]u8, @splat(0)),
     /// The entity whose name is being edited inline, or null.
     renaming: ?Entity = null,
 
     /// Hierarchy search text. Live: filtering is a read of this buffer.
-    filter_buf: [64]u8 = [_]u8{0} ** 64,
+    filter_buf: [64]u8 = @as([64]u8, @splat(0)),
 
 /// The component picker modal state.
     component_picker_open: bool = false,
@@ -371,11 +461,18 @@ pub const Editor = struct {
     /// entity to a different slot keeps its open state. Beyond the array the
     /// tree is always open, which is the honest fallback for a scene larger
     /// than the array — it degrades to the flat list, not to hidden rows.
-    tree_open: [1024]bool = [_]bool{true} ** 1024,
+    tree_open: [1024]bool = @as([1024]bool, @splat(true)),
 
     // ── Methods ──────────────────────────────────────────────────────────────
 
     // ── Methods ──────────────────────────────────────────────────────────────
+
+    /// Non-allocating version used by the Inspector's per-frame drawing.
+    pub fn overridesInto(self: *Editor, e: Entity, buf: []prefab_mod.Override) []prefab_mod.Override {
+        const sid = self.world().sceneIdOf(e);
+        if (sid == 0) return &.{};
+        return buf[0..self.prefabs.overridesInto(sid, buf)];
+    }
 
     pub fn init(allocator: std.mem.Allocator, model: *Model) Editor {
         var ed = Editor{
@@ -483,6 +580,7 @@ pub const Editor = struct {
         self.play_snapshot = null;
         self.prefabs.deinit();
         self.assets.deinit();
+        self.quick_files.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -615,6 +713,261 @@ pub const Editor = struct {
         self.pushAction(.instantiate_prefab);
     }
 
+    /// Opens the command palette with an empty query. Clearing the buffer
+    /// matters: a palette that remembers the last search teaches nobody what
+    /// the commands are, and the field starts focused.
+    pub fn openCommandPalette(self: *Editor) void {
+        self.palette_files = false;
+        self.palette_open = true;
+        @memset(&self.palette_query, 0);
+        self.palette_selected = 0;
+    }
+
+    /// Queue a document open. The path is copied into a fixed buffer now; the
+    /// actual file read and Pane init happen in `preFrame`.
+    pub fn requestOpenDocument(self: *Editor, path: []const u8) void {
+        const n = @min(path.len, self.pending_open_path.len);
+        @memcpy(self.pending_open_path[0..n], path[0..n]);
+        self.pending_open_len = n;
+    }
+
+    pub fn requestQuickOpen(self: *Editor) void {
+        self.pending_quick_open = true;
+    }
+
+    pub fn requestPrefabPicker(self: *Editor) void {
+        self.pending_prefab_picker = true;
+    }
+
+    pub fn requestLoadLayout(self: *Editor) void {
+        self.pending_load_layout = true;
+    }
+    pub fn requestClosePane(self: *Editor, index: usize) void {
+        if (index >= self.pane_count) return;
+        if (self.pane_slots[index]) |pane| {
+            if (pane.buffer.isDirty()) {
+                // Closing a dirty document used to destroy edits with no word.
+                self.log(.warn, "document has unsaved changes — save it first (Ctrl+S)", .{});
+                return;
+            }
+        }
+        self.pending_close_pane = index;
+    }
+
+    /// Closes a document tab without touching the boot-owned pool's memory:
+    /// the clicked pane is deinitialised, the SURVIVING pointers are shifted
+    /// left to keep tab order, and the freed pane's pointer is placed at the
+    /// tail so the next open can reuse it. Storing the LAST pointer there
+    /// instead would alias an open document into two tabs and double-free the
+    /// closed one at shutdown.
+    fn closePane(self: *Editor, index: usize) void {
+        if (index >= self.pane_count) return;
+        const freed = self.pane_slots[index].?;
+        freed.deinit();
+        var i = index;
+        while (i + 1 < self.pane_count) : (i += 1) self.pane_slots[i] = self.pane_slots[i + 1];
+        self.pane_slots[self.pane_count - 1] = freed;
+        self.pane_count -= 1;
+        if (self.active_pane >= self.pane_count) self.active_pane = if (self.pane_count > 0) self.pane_count - 1 else 0;
+        self.pane = self.activePane();
+    }
+
+
+    pub const layout_path = "editor.layout";
+
+    pub fn toggleInspectorLock(self: *Editor) void {
+        if (self.inspector_locked) {
+            self.inspector_locked = false;
+            self.inspector_locked_entity = null;
+        } else if (self.selection) |e| {
+            if (self.world().isAlive(e)) {
+                self.inspector_locked = true;
+                self.inspector_locked_entity = e;
+            } else {
+                self.log(.warn, "cannot lock the inspector on a dead entity", .{});
+            }
+        } else {
+            self.log(.warn, "select an entity before locking the inspector", .{});
+        }
+    }
+
+    /// Opens Save As with the current path prefilled. Copying the path is
+    /// allocation-free, so this is safe to call from a menu or a shortcut.
+    pub fn requestSaveAs(self: *Editor) void {
+        const path = self.scenePath();
+        const n = @min(path.len, self.save_as_path.len - 1);
+        @memcpy(self.save_as_path[0..n], path[0..n]);
+        self.save_as_path[n] = 0;
+        self.save_as_open = true;
+    }
+
+    pub fn applySaveAs(self: *Editor) void {
+        const path = std.mem.sliceTo(&self.save_as_path, 0);
+        if (path.len == 0) {
+            self.log(.warn, "Save As: empty path", .{});
+            return;
+        }
+        self.setSceneFile(path);
+        self.save_as_open = false;
+        self.requestSave();
+    }
+
+    /// Queues a layout write. The View menu calls this; `preFrame` performs the
+    /// I/O so a disk write never lands inside a measured frame.
+    pub fn requestSaveLayout(self: *Editor) void {
+        self.pending_save_layout = true;
+        self.log(.info, "layout will be saved to {s}", .{layout_path});
+    }
+
+    /// Reads `editor.layout` at boot. A missing or malformed file is not an
+    /// error: the defaults are already a usable layout, and a failed parse
+    /// must never stop the editor from opening.
+    pub fn loadLayout(self: *Editor) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const text = std.Io.Dir.cwd().readFileAlloc(io, layout_path, self.allocator, .limited(4096)) catch return;
+        defer self.allocator.free(text);
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        while (lines.next()) |line| {
+            var tok = std.mem.tokenizeAny(u8, line, " \t\r");
+            const kind = tok.next() orelse continue;
+            if (std.mem.eql(u8, kind, "layout")) {
+                self.layout.left = std.fmt.parseFloat(f32, tok.next() orelse continue) catch continue;
+                self.layout.right = std.fmt.parseFloat(f32, tok.next() orelse continue) catch continue;
+                self.layout.console = std.fmt.parseFloat(f32, tok.next() orelse continue) catch continue;
+                self.layout.split = std.fmt.parseFloat(f32, tok.next() orelse continue) catch continue;
+                self.layout.history = std.fmt.parseFloat(f32, tok.next() orelse continue) catch self.layout.history;
+            } else if (std.mem.eql(u8, kind, "panels")) {
+                self.panels.hierarchy = parseBoolToken(tok.next());
+                self.panels.inspector = parseBoolToken(tok.next());
+                self.panels.assets = parseBoolToken(tok.next());
+                self.panels.console = parseBoolToken(tok.next());
+                self.panels.tilemap = parseBoolToken(tok.next());
+            } else if (std.mem.eql(u8, kind, "flags")) {
+                self.show_scene_toolbar = parseBoolToken(tok.next());
+                self.show_history = parseBoolToken(tok.next());
+            } else if (std.mem.eql(u8, kind, "theme")) {
+                // An unknown or future preset is ignored: the defaults are
+                // usable, and a layout file must never stop the editor opening.
+                if (ui.Preset.fromString(tok.next() orelse continue)) |p| self.theme_preset = p;
+            } else if (std.mem.eql(u8, kind, "bottom")) {
+                // Optional token: older layout files simply keep the default
+                // (Project), the same way an unknown theme token keeps Unity.
+                const tab = tok.next() orelse continue;
+                if (std.mem.eql(u8, tab, "project")) self.bottom_tab = .project;
+                if (std.mem.eql(u8, tab, "console")) self.bottom_tab = .console;
+            }
+        }
+    }
+
+    fn writeLayout(self: *Editor) void {
+        var buf: [512]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf,
+            "layout {d} {d} {d} {d} {d}\npanels {d} {d} {d} {d} {d}\nflags {d} {d}\ntheme {s}\nbottom {s}\n",
+            .{
+                self.layout.left, self.layout.right, self.layout.console, self.layout.split, self.layout.history,
+                @intFromBool(self.panels.hierarchy), @intFromBool(self.panels.inspector),
+                @intFromBool(self.panels.assets), @intFromBool(self.panels.console),
+                @intFromBool(self.panels.tilemap), @intFromBool(self.show_scene_toolbar), @intFromBool(self.show_history),
+                self.theme_preset.token(),
+                @tagName(self.bottom_tab),
+            },
+        ) catch return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = layout_path, .data = text }) catch |err| {
+            self.log(.warn, "could not save layout: {s}", .{@errorName(err)});
+        };
+    }
+
+    /// Hand the editor the boot-owned pane pool. Called once, before any
+    /// document is opened; the first slot is already initialised by main.
+    pub fn setPanePool(self: *Editor, panes: []code_pane.Pane) void {
+        for (panes, 0..) |*pane, i| {
+            if (i >= self.pane_slots.len) break;
+            self.pane_slots[i] = pane;
+        }
+    }
+
+    pub fn activePane(self: *Editor) ?*code_pane.Pane {
+        if (self.active_pane >= self.pane_count) return null;
+        return self.pane_slots[self.active_pane];
+    }
+
+    /// Open a document in a tab: an already-open path is REUSED (so two tabs
+    /// can never hold two copies of the same file and fight over Save), and a
+    /// new one takes the next slot in the pool. Quick Open and the asset
+    /// browser both come through here.
+    pub fn openDocument(self: *Editor, path: []const u8) void {
+        for (0..self.pane_count) |i| {
+            const pane = self.pane_slots[i] orelse continue;
+            if (std.mem.eql(u8, pane.path, path)) {
+                self.active_pane = i;
+                self.pane = pane;
+                self.workspace = .script;
+                return;
+            }
+        }
+        if (self.pane_count >= self.pane_slots.len) {
+            self.log(.warn, "too many open documents ({d}); close one first", .{self.pane_count});
+            return;
+        }
+        const slot = self.pane_slots[self.pane_count] orelse return;
+        slot.init(self.allocator, path, "") catch |err| {
+            self.log(.err, "open {s}: {s}", .{ path, @errorName(err) });
+            return;
+        };
+        const io = std.Io.Threaded.global_single_threaded.io();
+        slot.loadFile(io, self.allocator, path) catch |err| {
+            self.log(.err, "open {s}: {s}", .{ path, @errorName(err) });
+            // The slot was initialised above; leaving it allocated but
+            // uncounted would leak and a retry would init over live buffers.
+            slot.deinit();
+            return;
+        };
+        self.pane_count += 1;
+        self.active_pane = self.pane_count - 1;
+        self.pane = slot;
+        self.workspace = .script;
+    }
+
+    /// Ctrl+P: the same palette, but the rows are project scripts.
+    pub fn openQuickOpen(self: *Editor) void {
+        self.refreshScriptFiles();
+        self.palette_files = true;
+        self.palette_open = true;
+        @memset(&self.palette_query, 0);
+        self.palette_selected = 0;
+    }
+
+    /// Collect Lua files once, when the palette opens. Directory I/O inside
+    /// the frame is forbidden (spec §3.4), and the list is tiny.
+    pub fn refreshScriptFiles(self: *Editor) void {
+        self.quick_files.deinit(self.allocator);
+        self.quick_files = .empty;
+        self.quick_len = 0;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        for ([_][]const u8{ "scripts", "scripts/globals" }) |dir_path| {
+            var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch continue;
+            defer dir.close(io);
+            var it = dir.iterate();
+            while (it.next(io) catch null) |entry| {
+                if (entry.kind == .directory) continue;
+                if (!std.mem.endsWith(u8, entry.name, ".lua")) continue;
+                var buf: [160]u8 = undefined;
+                const written = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}/{s}", .{ dir_path, entry.name }) catch continue;
+                // Consumers use sliceTo(): the stored entry MUST be terminated.
+                buf[written.len] = 0;
+                self.quick_files.append(self.allocator, buf) catch break;
+                self.quick_len += 1;
+            }
+        }
+    }
+
+    /// Opens a script row of the Quick Open palette in the code pane.
+    pub fn openScriptFromPalette(self: *Editor, path: []const u8) void {
+        self.openDocument(path);
+        self.palette_open = false;
+    }
+
     /// Opens the prefab picker, refreshing the list of prefab files.
     ///
     /// The refresh is a directory scan, which allocates — so it happens HERE,
@@ -645,7 +998,8 @@ pub const Editor = struct {
             if (entry.kind == .directory) continue;
             if (!std.mem.endsWith(u8, entry.name, ".zson")) continue;
             var buf: [128]u8 = undefined;
-            _ = std.fmt.bufPrint(&buf, "prefabs/{s}", .{entry.name}) catch continue;
+            const written = std.fmt.bufPrint(buf[0 .. buf.len - 1], "prefabs/{s}", .{entry.name}) catch continue;
+            buf[written.len] = 0; // consumers use sliceTo()
             self.prefab_picker_entries.append(self.allocator, buf) catch break;
             self.prefab_picker_len += 1;
         }
@@ -884,6 +1238,37 @@ pub const Editor = struct {
     /// then the selection — because `create` picks the new entity and the
     /// selection has to be applied after it exists.
     pub fn preFrame(self: *Editor) void {
+        if (self.pending_save_layout) {
+            self.pending_save_layout = false;
+            self.writeLayout();
+        }
+        if (self.pending_load_layout) {
+            self.pending_load_layout = false;
+            self.loadLayout();
+        }
+        if (self.pending_open_len != 0) {
+            const len = self.pending_open_len;
+            self.pending_open_len = 0;
+            self.openDocument(self.pending_open_path[0..len]);
+        }
+        if (self.pending_quick_open) {
+            self.pending_quick_open = false;
+            self.openQuickOpen();
+        }
+        if (self.pending_prefab_picker) {
+            self.pending_prefab_picker = false;
+            self.openPrefabPicker();
+        }
+        if (self.pending_close_pane) |index| {
+            self.pending_close_pane = null;
+            self.closePane(index);
+        }
+        if (self.pending_history_target) |target| {
+            self.pending_history_target = null;
+            const at = self.model.undoDepth();
+            const n = if (target > at) self.model.redoTo(target) else self.model.revertTo(target);
+            self.log(.info, "history: moved {d} act(s) to {d}", .{ n, target });
+        }
         if (self.assets.want_refresh) self.assets.refresh();
 
         self.applyPendingSets();
@@ -1407,7 +1792,35 @@ pub const Editor = struct {
 
     // ── Files ──────────────────────────────────────────────────────────────
 
+    /// A recovered autosave is consumed, not a permanent second copy of the
+    /// scene. Leaving it on disk kept offering "Recover Unsaved Work…" forever,
+    /// and a second click silently overwrote later work.
+    fn clearAutosave(self: *Editor) void {
+        if (!self.autosave_recoverable) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        std.Io.Dir.cwd().deleteFile(io, self.autosavePath()) catch |err| {
+            self.log(.warn, "could not delete consumed autosave: {s}", .{@errorName(err)});
+        };
+        self.autosave_recoverable = false;
+    }
+
     fn saveScene(self: *Editor) void {
+        // The tiles are not in the zson document ✓: save the `.tilemap` asset
+        // FIRST, then the scene that names it. The layer actor is re-synced so
+        // its `data_path` follows a Save-As to a different scene file.
+        if (self.tilemap) |panel| {
+            if (self.bridge) |br| {
+                panel.syncLayer(self.world(), self.scenePath()) catch |err| {
+                    self.log(.err, "tilemap layer: {s}", .{@errorName(err)});
+                };
+                const tiles = panel.saveData(self.allocator, br.assets) catch |err| blk: {
+                    self.log(.err, "tilemap save ({s}): {s}", .{ panel.dataPath(), @errorName(err) });
+                    break :blk null;
+                };
+                if (tiles) |n| self.log(.info, "saved {d} tiles to {s}", .{ n, panel.dataPath() });
+            } else self.log(.warn, "tilemap not saved: no asset manager wired", .{});
+        }
+
         const bytes = ecs.zson.encodeToString(self.world(), self.allocator) catch |err| {
             self.log(.err, "encode failed: {s}", .{@errorName(err)});
             return;
@@ -1420,6 +1833,7 @@ pub const Editor = struct {
             return;
         };
         self.dirty = false;
+        self.clearAutosave();
         self.noteSceneMtime();
         self.log(.success, "saved {s} ({d} bytes, {d} entities)", .{ self.scenePath(), bytes.len, self.model.entityCount() });
     }
@@ -1444,6 +1858,21 @@ pub const Editor = struct {
         // The archetypes are fresh, so the guarantees the editor made to the
         // subsystems are re-established here rather than assumed.
         self.reassertWorldInvariants();
+
+        // The world is new; the tile store is not. Bind it to the opened
+        // scene's layer actor and load THAT scene's tiles from disk.
+        if (self.tilemap) |panel| {
+            if (self.bridge) |br| {
+                panel.syncLayer(w, self.openPath()) catch |err| {
+                    self.log(.err, "tilemap layer: {s}", .{@errorName(err)});
+                };
+                const tiles = panel.loadData(br.assets) catch |err| blk: {
+                    self.log(.warn, "tilemap load ({s}): {s} — keeping the current tiles", .{ panel.dataPath(), @errorName(err) });
+                    break :blk null;
+                };
+                if (tiles) |n| self.log(.info, "loaded {d} tiles from {s}", .{ n, panel.dataPath() });
+            } else self.log(.warn, "tilemap not loaded: no asset manager wired", .{});
+        }
 
         // Save from now on writes the document that was opened. An Open that
         // leaves Save pointing at the previous file is how an editor silently
@@ -1774,6 +2203,7 @@ pub const Editor = struct {
         self.scene_replaced = true;
         self.scene_changed_on_disk = false;
         self.dirty = use_recovery; // a restored recovery is unsaved work
+        if (use_recovery) self.clearAutosave();
         self.noteSceneMtime();
         self.log(.success, "loaded {s} ({d} → {d} entities)", .{ path, before, w.entityCount() });
     }
@@ -2297,4 +2727,74 @@ test "an override is recorded when an instance's component changes" {
     const after = ed.overridesOf(inst);
     defer ed.allocator.free(after);
     try testing.expectEqual(@as(usize, 0), after.len);
+}
+test "closing a document tab keeps the survivors and recycles the freed pane" {
+    // Regression: the old closePane stored the LAST open pane in the freed
+    // slot, so [A,B,C] closing B became [A,C,C]. The next open re-initialised
+    // the live C, and shutdown freed B twice.
+    var model = Model.init(testing.allocator, ecs.World.init(testing.allocator)) catch return error.OutOfMemory;
+    defer model.deinit();
+    var ed = Editor.init(testing.allocator, &model);
+    defer ed.deinit();
+
+    var pool = testing.allocator.alloc(code_pane.Pane, max_panes) catch return error.OutOfMemory;
+    defer testing.allocator.free(pool);
+    ed.setPanePool(pool);
+    for (pool[0..3], 0..) |*pane, i| {
+        pane.init(testing.allocator, "", if (i == 0) "a" else if (i == 1) "b" else "c") catch return error.OutOfMemory;
+        pane.buffer.markSaved(); // the dirty guard must not block this close
+    }
+    ed.pane_count = 3;
+    ed.active_pane = 1;
+    ed.pane = &pool[1];
+
+    ed.requestClosePane(1);
+    ed.preFrame();
+
+    try testing.expectEqual(@as(usize, 2), ed.pane_count);
+    try testing.expectEqual(&pool[0], ed.pane_slots[0].?);
+    try testing.expectEqual(&pool[2], ed.pane_slots[1].?);
+    // The freed pane is parked at the tail for the NEXT open, not aliased.
+    try testing.expectEqual(&pool[1], ed.pane_slots[2].?);
+    try testing.expectEqual(&pool[2], ed.pane.?);
+
+    for (ed.pane_slots[0..ed.pane_count]) |maybe| maybe.?.deinit();
+}
+
+test "Save As prefills the current path without touching the filesystem" {
+    var model = Model.init(testing.allocator, ecs.World.init(testing.allocator)) catch return error.OutOfMemory;
+    defer model.deinit();
+    var ed = Editor.init(testing.allocator, &model);
+    defer ed.deinit();
+    ed.setSceneFile("samples/level_02.zson");
+    ed.requestSaveAs();
+    try testing.expect(ed.save_as_open);
+    try testing.expectEqualStrings("samples/level_02.zson", std.mem.sliceTo(&ed.save_as_path, 0));
+    ed.save_as_open = false;
+}
+
+test "inspector lock holds a generation-checked entity" {
+    var model = Model.init(testing.allocator, ecs.World.init(testing.allocator)) catch return error.OutOfMemory;
+    defer model.deinit();
+    var ed = Editor.init(testing.allocator, &model);
+    defer ed.deinit();
+
+    // No selection: locking is refused instead of freezing "nothing".
+    ed.toggleInspectorLock();
+    try testing.expect(!ed.inspector_locked);
+
+    const e = try ed.world().spawn(.{ecs.components.Name.init("locked")});
+    ed.selection = e;
+    ed.toggleInspectorLock();
+    try testing.expect(ed.inspector_locked);
+    try testing.expectEqual(e, ed.inspector_locked_entity.?);
+
+    // Changing the selection does not change what the inspector will show.
+    const other = try ed.world().spawn(.{ecs.components.Name.init("other")});
+    ed.selection = other;
+    try testing.expectEqual(e, ed.inspector_locked_entity.?);
+
+    ed.toggleInspectorLock();
+    try testing.expect(!ed.inspector_locked);
+    try testing.expect(ed.inspector_locked_entity == null);
 }

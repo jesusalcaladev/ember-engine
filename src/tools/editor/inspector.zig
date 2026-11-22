@@ -31,6 +31,8 @@
 
 const std = @import("std");
 const ui = @import("ui");
+const fmt_compat = @import("fmt_compat");
+const type_info = @import("type_info");
 
 const ed_mod = @import("editor_state.zig");
 const Editor = ed_mod.Editor;
@@ -51,38 +53,171 @@ pub fn draw(ed: *Editor, ctx: *ui.Context) void {
     _ = ui.list.scrollable(ctx, "insp.scroll", -1, scrollBody);
 }
 
+fn onRenameEnter(arg: ?*anyopaque) void {
+    const ed: *Editor = @ptrCast(@alignCast(arg orelse return));
+    ed.commitRename();
+}
+
+fn matchesFold(text: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > text.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= text.len) : (i += 1) {
+        var hit = true;
+        for (needle, 0..) |c, j| {
+            if (std.ascii.toLower(text[i + j]) != std.ascii.toLower(c)) {
+                hit = false;
+                break;
+            }
+        }
+        if (hit) return true;
+    }
+    return false;
+}
+
+fn componentCount(ed: *Editor, e: Entity) usize {
+    const w = ed.world();
+    var n: usize = 0;
+    inline for (ecs.components.entries) |entry| {
+        if (w.has(e, entry.type)) n += 1;
+    }
+    return n;
+}
+
+/// The Lighting tab: the scene-wide Environment component, edited in one
+/// place instead of hunting for whichever actor happens to carry it. It is the
+/// same component the inspector would show inline — no second data path.
+fn drawLightingTab(ctx: *ui.Context, ed: *Editor) void {
+    const w = ed.world();
+    var it = w.query(.{ecs.components.Environment});
+    const entity = it.next() orelse {
+        ui.text.caption(ctx, "no Environment component in this scene");
+        ui.text.caption(ctx, "add one to an actor to edit fog, bloom and the grade here");
+        return;
+    };
+    var local = entity.get(ecs.components.Environment).*;
+    var changed = false;
+    ui.text.title(ctx, "Environment");
+    ui.layout.space(ctx, 0.5);
+    changed |= drawFloat(ctx, "Ambient", &local.ambient_energy, 0.05, "", 0, 10);
+    changed |= drawColor(ctx, "Ambient RGB", &local.ambient_color, true);
+    changed |= drawColor(ctx, "Clear", &local.clear_color, true);
+    ui.layout.space(ctx, 0.5);
+    changed |= drawFloat(ctx, "Bloom", &local.bloom_intensity, 0.05, "", 0, 4);
+    changed |= drawFloat(ctx, "Threshold", &local.bloom_threshold, 0.05, "", 0, 4);
+    changed |= drawBool(ctx, "light.tonemap", "Tonemap", &local.tonemap);
+    ui.layout.space(ctx, 0.5);
+    changed |= drawFloat(ctx, "Fog Near", &local.fog[0], 1, "px", 0, 100000);
+    changed |= drawFloat(ctx, "Fog Far", &local.fog[1], 1, "px", 0, 100000);
+    changed |= drawColor(ctx, "Fog Colour", &local.fog_color, true);
+    ui.layout.space(ctx, 0.5);
+    changed |= drawFloat(ctx, "Vignette", &local.vignette, 0.05, "", 0, 1);
+    changed |= drawFloat(ctx, "Grain", &local.grain, 0.01, "", 0, 1);
+    changed |= drawFloat(ctx, "Chromatic", &local.chromatic, 0.05, "", 0, 1);
+    if (changed) ed.queueSet(entity.entity(), ecs.components.Environment, local);
+}
+
 fn scrollBody(ctx: *ui.Context) void {
     const ed = drawing.?;
     const w = ed.world();
-    const e = ed.selection orelse {
-        ui.text.caption(ctx, "no entity selected");
+
+    // The Inspector / Lighting tabs and the lock live in the panel header
+    // (see `shell.zig`), so they stay visible even with no selection. Lighting
+    // is scene-wide: it must draw BEFORE the "no entity selected" check below.
+    if (ed.inspector_mode == .lighting) {
+        drawLightingTab(ctx, ed);
         return;
-    };
+    }
+
+    // Unity-style lock: the locked handle wins while it is alive, even if the
+    // hierarchy or the viewport selects something else. A dead locked handle
+    // unlocks itself rather than leaving a panel that shows nothing forever.
+    var e: Entity = undefined;
+    if (ed.inspector_locked) {
+        const held = ed.inspector_locked_entity orelse {
+            ed.inspector_locked = false;
+            ui.text.caption(ctx, "no locked entity — click the lock with a selection");
+            return;
+        };
+        if (!w.isAlive(held)) {
+            ed.inspector_locked = false;
+            ed.inspector_locked_entity = null;
+            ui.text.caption(ctx, "the locked entity no longer exists — inspector unlocked");
+            return;
+        }
+        e = held;
+    } else {
+        e = ed.selection orelse {
+            ui.text.caption(ctx, "no entity selected");
+            return;
+        };
+    }
 
     if (!w.isAlive(e)) {
         ui.text.caption(ctx, "the selected entity no longer exists");
         return;
     }
 
-    // Header: what is selected, in the same shape as a list row. Without it a
-    // scrolled inspector is a column of fields with no subject.
+    ui.layout.space(ctx, 1);
+
+    // Header: an editable name, like Unity's object field. A click starts the
+    // same rename transaction F2 uses, so the hierarchy and the inspector can
+    // never disagree about what a rename means.
     var head_buf: [96]u8 = undefined;
     const label = if (w.get(e, ecs.components.Name)) |n|
         n.slice()
     else
         std.fmt.bufPrint(&head_buf, "Entity #{d}", .{e.index}) catch "Entity";
-    ui.text.title(ctx, label);
+    if (ed.renaming != null and ed.renaming.?.index == e.index and ed.renaming.?.generation == e.generation) {
+        _ = ui.input.textField(.{
+            .ctx = ctx,
+            .id = "insp.name",
+            .buf = &ed.rename_buf,
+            .capacity = @intCast(ed.rename_buf.len - 1),
+            .placeholder = "name",
+            .width = @max(ui.draw.contentAvail().x - 4, 1),
+            .on_enter = onRenameEnter,
+            .ctx_arg = ed,
+        });
+    } else if (ui.Button(.{
+        .ctx = ctx,
+        .id = "insp.name.field",
+        .text = label,
+        .icon = .file,
+        .variant = .ghost,
+        .width = @max(ui.draw.contentAvail().x - 4, 1),
+        .tooltip = "Click to rename (F2)",
+    })) {
+        ed.beginRename(e);
+    }
     var id_buf: [48]u8 = undefined;
-    ui.text.caption(ctx, std.fmt.bufPrint(&id_buf, "id {d}:{d}", .{ e.index, e.generation }) catch "");
+    ui.text.caption(ctx, std.fmt.bufPrint(&id_buf, "id {d}:{d} · {d} components", .{
+        e.index,
+        e.generation,
+        componentCount(ed, e),
+    }) catch "");
 
+    // The component filter: typing narrows the sections, not the entity. A
+    // 29-component actor in a 200px dock is otherwise a scroll marathon.
+    ui.input.search(.{
+        .ctx = ctx,
+        .id = "insp.filter",
+        .buf = &ed.inspector_query,
+        .capacity = @intCast(ed.inspector_query.len - 1),
+        .placeholder = "Filter components…",
+    });
     ui.layout.space(ctx, 1);
 
+    const query = std.mem.sliceTo(&ed.inspector_query, 0);
     var shown: usize = 0;
     inline for (ecs.components.entries, 0..) |entry, i| {
-        if (w.has(e, entry.type)) {
+        if (w.has(e, entry.type) and matchesFold(entry.name, query)) {
             drawComponent(ctx, ed, e, entry.type, @as(u16, @intCast(i)));
             shown += 1;
         }
+    }
+    if (shown == 0 and query.len > 0) {
+        ui.text.caption(ctx, "no components match the filter");
     }
     if (shown == 0) {
         ui.text.caption(ctx, "no components");
@@ -123,8 +258,10 @@ fn drawPrefabSection(ctx: *ui.Context, ed: *Editor, e: Entity) void {
     var buf: [160]u8 = undefined;
     ui.text.caption(ctx, std.fmt.bufPrint(&buf, "prefab: {s}", .{inst.prefab}) catch "prefab");
 
-    const overrides = ed.overridesOf(e);
-    defer ed.allocator.free(overrides);
+    // A fixed buffer: the Inspector redraws every frame, and a prefab with a
+    // handful of overrides must not cost an allocation each time.
+    var override_buf: [64]@import("prefab.zig").Override = undefined;
+    const overrides = ed.overridesInto(e, &override_buf);
 
     if (overrides.len == 0) {
         ui.text.caption(ctx, "no overrides — this instance matches the prefab");
@@ -152,6 +289,38 @@ fn drawPrefabSection(ctx: *ui.Context, ed: *Editor, e: Entity) void {
     }
 }
 
+const ComponentAction = struct {
+    ed: *Editor,
+    name: []const u8,
+    id: u16,
+};
+
+/// Unity puts a `?` and a gear on every component header. They are real here:
+/// one names the reference page, the other reports the registry id — the two
+/// facts a designer asks about a component before editing its fields.
+fn drawComponentActions(ctx: *ui.Context, arg: ?*anyopaque) void {
+    const a: *ComponentAction = @ptrCast(@alignCast(arg orelse return));
+    if (ui.button.icon(.{
+        .ctx = ctx,
+        .id = "insp.help",
+        .icon = .info_,
+        .variant = .icon,
+        .tooltip = "Reference page for this component",
+    })) {
+        a.ed.log(.info, "{s}: docs/reference/components/{s}.md", .{ a.name, a.name });
+    }
+    ui.cimgui.ember_ui_same_line(0, 2);
+    if (ui.button.icon(.{
+        .ctx = ctx,
+        .id = "insp.gear",
+        .icon = .gear,
+        .variant = .icon,
+        .tooltip = "Component registry id",
+    })) {
+        a.ed.log(.info, "{s}: registry id {d}", .{ a.name, a.id });
+    }
+}
+
 fn drawComponent(ctx: *ui.Context, ed: *Editor, e: Entity, comptime T: type, id: u16) void {
     const w = drawing.?.world();
     const comp = w.get(e, T) orelse return;
@@ -162,12 +331,15 @@ fn drawComponent(ctx: *ui.Context, ed: *Editor, e: Entity, comptime T: type, id:
     var local: T = comp.*;
 
     var open = ed.insp_open[id];
+    var action_ctx = ComponentAction{ .ed = ed, .name = entryName(T), .id = id };
     _ = ui.card.collapse(.{
         .ctx = ctx,
         .id = entryName(T),
         .label = entryName(T),
         .open = &open,
         .icon = iconFor(T),
+        .actions = drawComponentActions,
+        .actions_arg = &action_ctx,
     });
     ed.insp_open[id] = open;
     if (!open) return;
@@ -402,7 +574,7 @@ fn drawMaskBits(ctx: *ui.Context, ed: *ed_mod.Editor, id: []const u8, label: []c
         var id_buf: [48]u8 = undefined;
         const cell_id = std.fmt.bufPrint(&id_buf, "{s}.{d}", .{ id, i }) catch id;
         var num_buf: [8]u8 = undefined;
-        const num = std.fmt.bufPrintZ(&num_buf, "{d}", .{i + 1}) catch "?";
+        const num = fmt_compat.bufPrintZ(&num_buf, "{d}", .{i + 1}) catch "?";
         const on = (v.* >> @intCast(i)) & 1 == 1;
         if (ui.Button(.{
             .ctx = ctx,
@@ -418,7 +590,7 @@ fn drawMaskBits(ctx: *ui.Context, ed: *ed_mod.Editor, id: []const u8, label: []c
         // name the user gave.
         if (ui.cimgui.ember_ui_is_item_hovered(ui.cimgui.HoveredFlags.None) != 0) {
             var tip_buf: [80]u8 = undefined;
-            const tip = std.fmt.bufPrintZ(&tip_buf, "bit {d} — {s}", .{ i, ed.layerName(i) }) catch "bit";
+            const tip = fmt_compat.bufPrintZ(&tip_buf, "bit {d} — {s}", .{ i, ed.layerName(i) }) catch "bit";
             ui.cimgui.ember_ui_set_tooltip(tip.ptr);
         }
     }
@@ -601,10 +773,10 @@ test "inspector: every enum label list matches its enum" {
     // The labels are positional. A list that is shorter than the enum silently
     // makes the last values unreachable; a longer one is a label for a value
     // that cannot exist. Both are compile-time-checkable here, at the source.
-    try testing.expectEqual(@typeInfo(ecs.components.SpriteShape).@"enum".fields.len, 2);
-    try testing.expectEqual(@typeInfo(ecs.components.Blend).@"enum".fields.len, 3);
-    try testing.expectEqual(@typeInfo(ecs.components.TimerType).@"enum".fields.len, 3);
-    try testing.expectEqual(@typeInfo(ecs.components.LightKind).@"enum".fields.len, 4);
-    try testing.expectEqual(@typeInfo(ecs.components.LightBlend).@"enum".fields.len, 3);
-    try testing.expectEqual(@typeInfo(ecs.components.ShadowFilter).@"enum".fields.len, 4);
+    try testing.expectEqual(type_info.enumFields(ecs.components.SpriteShape).len, 2);
+    try testing.expectEqual(type_info.enumFields(ecs.components.Blend).len, 3);
+    try testing.expectEqual(type_info.enumFields(ecs.components.TimerType).len, 3);
+    try testing.expectEqual(type_info.enumFields(ecs.components.LightKind).len, 4);
+    try testing.expectEqual(type_info.enumFields(ecs.components.LightBlend).len, 3);
+    try testing.expectEqual(type_info.enumFields(ecs.components.ShadowFilter).len, 4);
 }

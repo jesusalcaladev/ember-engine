@@ -21,6 +21,7 @@
 #include "ember_imgui_shim.h"
 
 #include "imgui.h"
+#include <cstring>
 // The user-texture API (ImTextureData) lives in the internal header: it is
 // still marked EXPERIMENTAL in 1.92, and it is the only way for an app to
 // hand ImGui a texture of its own. The official backends include this header
@@ -285,6 +286,29 @@ extern "C" void ember_ui_style_set_color(int index, float r, float g, float b, f
 
 extern "C" void ember_ui_style_set_font_size(float px) {
     ImGui::GetStyle().FontSizeBase = px;
+}
+
+extern "C" void ember_ui_set_font_scale_main(float scale) {
+    // 1.92 renamed io.FontGlobalScale to this. It is the ONE host-owned font
+    // scale; the docking branch's ConfigDpiScaleFonts (which also writes
+    // style.FontScaleDpi) is deliberately left off, so there is no second
+    // owner fighting this value.
+    ImGui::GetStyle().FontScaleMain = scale;
+}
+
+extern "C" void ember_ui_style_reset_sizes(void) {
+    // ScaleAllSizes() is multiplicative. Re-applying a theme on a DPI change
+    // has to start from a pristine ImGuiStyle or padding grows every time a
+    // window moves between monitors. Keep the colours — the theme writes all
+    // of them anyway — and reset only the metrics before scaling again.
+    ImGuiStyle& style = ImGui::GetStyle();
+    // ImVec4 is a POD, but the pinned ImGui header keeps its implicit assignment
+    // operator non-const-qualified, so a straight `a = b` does not compile here.
+    // A byte copy is the honest way to save and restore a POD colour block.
+    ImVec4 colors[ImGuiCol_COUNT];
+    std::memcpy(colors, style.Colors, sizeof(colors));
+    style = ImGuiStyle{};
+    std::memcpy(style.Colors, colors, sizeof(colors));
 }
 
 extern "C" void ember_ui_scale_all_sizes(float scale) {
@@ -653,6 +677,14 @@ extern "C" int ember_ui_begin_popup_modal(const char* id, int flags) {
 
 extern "C" int ember_ui_is_popup_open(const char* id, int flags) {
     return ImGui::IsPopupOpen(id, (ImGuiPopupFlags)flags) ? 1 : 0;
+}
+
+extern "C" void ember_ui_close_current_popup(void) {
+    // A modal is owned by a bool in the engine. When that bool goes false the
+    // popup must close in the SAME frame — otherwise the dialog outlives the
+    // state it was showing and the user can confirm an action that no longer
+    // exists. Escape/click-outside handles the other direction.
+    ImGui::CloseCurrentPopup();
 }
 
 extern "C" int ember_ui_begin_menu_bar(const char* name) {

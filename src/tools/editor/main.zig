@@ -36,8 +36,10 @@ const physics = @import("physics");
 const session = @import("session");
 const code_pane = @import("code_pane.zig");
 const tilemap_panel = @import("tilemap_panel.zig");
+const sprite_editor = @import("sprite_editor.zig");
 const editor_shell = @import("shell.zig");
 const editor_state = @import("editor_state.zig");
+const script_contexts = @import("script_contexts.zig");
 
 const Model = session.model.Model;
 const log = core.log.scoped("editor");
@@ -105,6 +107,34 @@ const Args = struct {
     smaa: bool = false,
 };
 
+// The engine's log sends every line here, so the editor's Console panel shows
+// what the engine actually said instead of a separate hand-written stream.
+// stderr still gets the line (see core/log.zig): a console must not be the only
+// copy of an error.
+var log_console: ?*editor_state.Console = null;
+
+/// The game-resolution guide is a FACT about the loaded project, never a
+/// hardcoded 1280x720. A guide that prints the wrong number is worse than no
+/// guide: the designer trusts it and ships at the wrong aspect ratio.
+fn applyDisplayConfig(ed: *editor_state.Editor, cfg: ?*project.config.Config) void {
+    const d = if (cfg) |c| c.display else project.config.Display{};
+    ed.viewport.game_resolution = .{
+        .x = @floatFromInt(@max(d.width, 1)),
+        .y = @floatFromInt(@max(d.height, 1)),
+    };
+}
+
+fn onEngineLog(level: core.log.Level, line: []const u8) void {
+    const c = log_console orelse return;
+    const mapped: editor_state.ConsoleLevel = switch (level) {
+        .err => .err,
+        .warn => .warn,
+        .info => .info,
+        .debug => .info,
+    };
+    c.push(mapped, "{s}", .{line});
+}
+
 fn parseArgs(init: std.process.Init.Minimal) Args {
     var args = Args{};
     var it = std.process.Args.Iterator.init(init.args);
@@ -127,7 +157,7 @@ fn parseArgs(init: std.process.Init.Minimal) Args {
         } else if (std.mem.eql(u8, arg, "--empty-scene")) {
             args.empty_scene = true;
         } else if (std.mem.eql(u8, arg, "--smaa")) {
-            args.smaa = onOff(arg, false);
+            if (it.next()) |v| args.smaa = onOff(v, true) else args.smaa = true;
         }
     }
     return args;
@@ -317,8 +347,19 @@ pub fn main(init: std.process.Init) !void {
     );
     var renderer = dawn.renderer();
     defer renderer.deinit();
+    // Godot-style black viewport: the scene target clears to pure black here,
+    // while an exported game keeps its own project clear colour. This is a
+    // boot-time knob, never a per-frame uniform.
+    renderer.setClearColor(.{ 0, 0, 0, 1 });
 
     var target = renderer.createOffscreenTarget(window.fb_width, window.fb_height);
+
+    // ── The script surface ───────────────────────────────────────────────────
+    // The vtables that cross from `render`/`audio` into `script` live here, by
+    // value, with `ctx` pointers to THIS editor's objects. Created before the
+    // subsystems they name, published to Lua once all of them exist.
+    var contexts = script_contexts.Contexts.init(boot_alloc, renderer);
+    defer contexts.deinit();
 
     // ── The editor's own UI (ImGui) ──────────────────────────────────────────
     //
@@ -380,8 +421,16 @@ pub fn main(init: std.process.Init) !void {
     // A real document on the real Lua lexer: type into it, Ctrl+S formats and
     // writes it, Ctrl+Space completes. It is what proves the editor's text
     // stack end to end rather than in a unit test.
-    var pane: code_pane.Pane = undefined;
-    // The pane opens on a project file when one was named, and on the built-in
+    // A POOL of panes, not one: the Script workspace has VSCode-style document
+    // tabs, and Quick Open must be able to open a second file without
+    // allocating in the frame. All eight are allocated once at boot; the
+    // editor initialises a slot the first time a document lands in it.
+    var pane_pool = boot_alloc.alloc(code_pane.Pane, editor_state.max_panes) catch |err| {
+        log.err("code pane pool allocation failed: {s}", .{@errorName(err)});
+        return err;
+    };
+    defer boot_alloc.free(pane_pool);
+    // The first pane opens on a project file when one was named, and on the built-in
     // sample otherwise — so `--project script.lua` edits a real file and a bare
     // run still shows a real document. A path of "." is the default and means
     // "none": the working directory is not a Lua file.
@@ -392,11 +441,10 @@ pub fn main(init: std.process.Init) !void {
     defer if (pane_owned) |b| boot_alloc.free(b);
     const pane_source: []const u8 = pane_owned orelse code_pane.default_sample;
     const pane_path: []const u8 = if (pane_owned != null) args.project_path else "";
-    pane.init(boot_alloc, pane_path, pane_source) catch |err| {
+    pane_pool[0].init(boot_alloc, pane_path, pane_source) catch |err| {
         log.err("code pane init failed: {s}", .{@errorName(err)});
         return err;
     };
-    defer pane.deinit();
 
     // ── TileMap panel ───────────────────────────────────────────────────────
     //
@@ -411,10 +459,15 @@ pub fn main(init: std.process.Init) !void {
     var tilemap = tilemap_panel.Panel{ .store = &tile_store };
     tilemap_panel.Panel.host_ctx = &ui_ctx;
 
-    // Seed a small checker of tiles. An editor that opens onto an empty canvas
-    // reads as broken even when it is not, and this is also what proves the
-    // palette-to-batcher path end to end on the first frame.
-    seedTilePattern(&tile_store);
+    // ── Sprite editor ───────────────────────────────────────────────────────
+    // A real pixel workspace: document, tools and PNG export. Owned here,
+    // lent to the shell's dock body the same way `ed_mod.active` is lent.
+    var sprite_panel = sprite_editor.Panel.init(boot_alloc, 32, 32) catch |err| {
+        log.err("sprite editor init failed: {s}", .{@errorName(err)});
+        return err;
+    };
+    defer sprite_panel.deinit();
+    editor_shell.active_sprite = &sprite_panel;
 
     // ── ECS World ───────────────────────────────────────────────────────────
     //
@@ -443,9 +496,41 @@ pub fn main(init: std.process.Init) !void {
     // panel and the code pane because their frame work (painting, lexing)
     // happens outside the no-allocation guard, next to the world they edit.
     var editor = editor_state.Editor.init(boot_alloc, &session_model);
+    // From here on, engine log lines land in the Console panel as well.
+    log_console = &editor.console;
+    core.log.sink = onEngineLog;
+    defer core.log.sink = null;
     defer editor.deinit();
     editor.tilemap = &tilemap;
-    editor.pane = &pane;
+    defer {
+        // Tabs are a permutation of the pool after a close: deinit the ACTIVE
+        // pointers, not the physical slots, or we free a closed pane twice
+        // and leak the one that was shifted past `pane_count`.
+        for (editor.pane_slots[0..editor.pane_count]) |maybe| {
+            if (maybe) |pane| pane.deinit();
+        }
+    }
+    editor.loadLayout();
+    // Replay the theme saved in editor.layout onto the live UI context. This
+    // has to sit after loadLayout and is the same two calls the View ▸ Theme
+    // menu makes, so boot and an interactive switch take one path.
+    ui_ctx.theme.usePreset(editor.theme_preset);
+    ui_ctx.applyTheme();
+    editor.setPanePool(pane_pool);
+    editor.pane_count = 1;
+    editor.active_pane = 0;
+    editor.pane = &pane_pool[0];
+
+    // Bind the panel to a REAL tile layer actor in this world before anything
+    // paints. The actor carries the data path into the zson scene; the store
+    // underneath is the same `ecs.tilemap.Store` the runtime and Lua read.
+    tilemap.syncLayer(world, editor.scenePath()) catch |err| {
+        log.err("tilemap layer init failed: {s}", .{@errorName(err)});
+    };
+    // Seed a small checker of tiles. An editor that opens onto an empty canvas
+    // reads as broken even when it is not, and this also proves the
+    // palette-to-batcher path end to end on the first frame.
+    seedTilePattern(&tile_store);
     // The asset browser's Owner pointer. It cannot be set inside `init`
     // because an init returns a copy; the browser double-clicks back into this
     // editor's queued Open act, and that act belongs to this address.
@@ -561,6 +646,21 @@ pub fn main(init: std.process.Init) !void {
     // allocates, and a frame may not.
     physics_sys.syncLoad(world);
 
+    // The `save.*` bindings: a real manager with the same relative directory
+    // the runtime uses, so a behavior's save survives an editor restart.
+    var save_manager = engine.script.save.Manager.init(boot_alloc, std.Io.Threaded.global_single_threaded.io(), "saves");
+    defer save_manager.deinit();
+
+    // The `ai.*` bindings rasterize the level's colliders. Built here, after
+    // the demo scene and its bodies exist, and rebuilt below whenever an edit
+    // changes the world — a grid built once at boot would send an actor
+    // through a wall the user just painted.
+    var nav_grid = engine.script.nav.Grid.build(boot_alloc, world, engine.script.nav.default_cell) catch |err| {
+        log.err("navigation grid: {s}", .{@errorName(err)});
+        return err;
+    };
+    defer nav_grid.deinit();
+
     // Set when the set of ENTITIES changed since the last sync. Rebuilding the
     // solver's bodies allocates, so it happens here — outside the frame's
     // allocation guard — rather than at the edit site, which is inside one.
@@ -598,6 +698,11 @@ pub fn main(init: std.process.Init) !void {
         .max_emitters = 256,
         .max_per_emitter = 4096,
     }) catch |err| log.warn("particle pool reserve failed: {s}", .{@errorName(err)});
+    // Same discipline as the runtime: `fixed_dt` is the interpolation step the
+    // renderer blends with, and `lock` makes an overfull pool DROP instead of
+    // allocating inside the frame guard.
+    particles.setFixedDt(fixed_dt);
+    particles.lock();
 
     var anim_system = ecs.animation.System.init(boot_alloc);
     defer anim_system.deinit();
@@ -608,6 +713,25 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
     defer assets_registry.deinit();
+
+    // The `hot_reload` half of `sprite.set_image`. The manager registers each
+    // packed path here; the render sink is what writes new pixels into the
+    // atlas. Polling happens outside the frame guard, next to the other
+    // watchers, because a reload decodes a file and uploads a texture.
+    var image_registry = assets.AssetRegistry.init(boot_alloc);
+    defer image_registry.deinit();
+    var asset_hot = assets.HotReload.init(boot_alloc, std.Io.Threaded.global_single_threaded.io(), &image_registry);
+    defer asset_hot.deinit();
+    var image_sink = render.asset_reload.ImageSink.forRenderer(renderer, &behaviors.ctx.atlas_manager);
+    var image_reloader = render.asset_reload.Reloader{ .sink = image_sink.sink() };
+    image_reloader.attach(&asset_hot);
+    var image_watcher: ?platform.DirectoryWatcher = null;
+    if (platform.watchDirectory(boot_alloc, "assets/sprites")) |w| {
+        image_watcher = w;
+    } else |err| {
+        log.info("no image asset watch: {s}", .{@errorName(err)});
+    }
+    defer if (image_watcher) |*w| w.deinit(boot_alloc);
 
     // The editor's render bridge: what turns a browser click into pixels.
     // Created AFTER both of its owners exist; the addresses here (`renderer`,
@@ -622,6 +746,7 @@ pub fn main(init: std.process.Init) !void {
     // is measuring reports a frame time that no game will ever see.
     var config_watcher: ?platform.FileWatcher = platform.watchFile(boot_alloc, project.config.default_path) catch null;
     defer if (config_watcher) |*w| w.deinit();
+    var config_probe_ticks: u32 = 0;
 
     // The scene file's watcher, for the hot reload. It is re-armed when the
     // open scene changes, so the path it watches is kept here next to it.
@@ -629,12 +754,51 @@ pub fn main(init: std.process.Init) !void {
     defer if (scene_watcher) |*w| w.deinit();
     var watched_scene_path: [256]u8 = undefined;
     var watched_scene_path_len: usize = 0;
+    // inotify is not available everywhere (containers, some network mounts).
+    // When watchFile fails, poll the file's mtime every half second instead:
+    // hot reload degrades in latency, never in capability.
+    var scene_poll_mtime_ns: i128 = 0;
+    var scene_poll_ticks: u32 = 0;
 
     // The parsed config the watcher keeps fresh. Null when there is no
     // `project.config` beside the editor yet, which is a normal way to start a
     // project — not an error.
-    const project_config: ?*project.config.Config = project.config.load(boot_alloc, project.config.default_path) catch null;
+    var project_config: ?*project.config.Config = project.config.load(boot_alloc, project.config.default_path) catch null;
     defer if (project_config) |c| c.destroy(boot_alloc);
+    applyDisplayConfig(&editor, project_config);
+
+    // The game clock: the global time scale. Owned here and published BEFORE
+    // any script starts, exactly like the runtime — a global's `start()` that
+    // calls `time.delta()` must not get the "no clock" zero answer.
+    var game_time = core.loop.GameTime.init(fixed_dt);
+    behaviors.ctx.time = &game_time;
+
+    // M8: the mixer, built from the same section the runtime reads. A missing
+    // device is a warning and a null context, not a dead editor.
+    const audio_section: project.config.Audio = if (project_config) |c| c.audio else .{};
+    const audio_system: ?*engine.audio.Audio = script_contexts.createAudio(boot_alloc, audio_section);
+    defer if (audio_system) |sys| sys.destroy();
+
+    // Publish EVERY system the editor owns to Lua in one call, BEFORE any
+    // global script's `start()` runs — the runtime publishes audio/physics/
+    // lighting first for exactly this reason. `Behaviors.init` owns the other
+    // five fields (machines, tweens, spatial, globals, actor hooks); the clock
+    // is published a few lines below, before the first frame.
+    contexts.publish(&behaviors.ctx, .{
+        .renderer = &renderer,
+        .physics = &physics_sys,
+        .physics_debug = &physics_debug,
+        .assets = &assets_registry,
+        .hot_reload = &asset_hot,
+        .lighting = &lighting,
+        .fader = &fader,
+        .particles = &particles,
+        .animations = &anim_system,
+        .saves = &save_manager,
+        .tilemap = &tile_store.backend,
+        .nav = &nav_grid,
+        .audio = audio_system,
+    });
 
     // ── Global scripts from the config ───────────────────────────────────
     // The `scripts { global "..." }` section, mounted before the first frame
@@ -668,14 +832,9 @@ pub fn main(init: std.process.Init) !void {
 
     // ── Frame loop ──────────────────────────────────────────────────────────
     var loop = core.loop.FixedLoop.init(fixed_dt);
-    // The game clock: the global time scale, shared by the simulation, the
-    // scripts and the `time.*` bindings. The editor's own Play/Stop/Step is a
-    // SEPARATE switch — it decides whether the world runs at all — while the
-    // scale decides how fast it runs when it does. A script that calls
-    // `time.pause()` in Play mode therefore freezes the world without
-    // confusing the editor's own paused state.
-    var game_time = core.loop.GameTime.init(fixed_dt);
-    behaviors.ctx.time = &game_time;
+    // The editor's Play/Stop/Step is a SEPARATE switch from the game clock:
+    // it decides whether the world runs at all, while the clock's scale decides
+    // how fast it runs when it does.
     var limiter = core.loop.FrameLimiter.init(60, false);
     var view_w: f32 = @floatFromInt(window.fb_width);
     var view_h: f32 = @floatFromInt(window.fb_height);
@@ -725,11 +884,32 @@ pub fn main(init: std.process.Init) !void {
                             log.warn("project.config reload failed: {s}", .{@errorName(err)});
                         };
                     }
+                    applyDisplayConfig(&editor, project_config);
                 }
             } else |err| {
                 log.warn("file watcher error: {s}", .{@errorName(err)});
             }
         }
+
+        // A project.config created AFTER the editor started used to stay
+        // invisible: load and watch were both one-shot at boot. Probe every
+        // half second until it appears, then arm the watcher normally.
+        if (project_config == null) {
+            config_probe_ticks +%= 1;
+            if (config_probe_ticks % 30 == 0) {
+                if (project.config.load(boot_alloc, project.config.default_path)) |cfg| {
+                    project_config = cfg;
+                    applyDisplayConfig(&editor, cfg);
+                    if (config_watcher) |*w| w.deinit();
+                    config_watcher = platform.watchFile(boot_alloc, project.config.default_path) catch null;
+                    log.info("project.config appeared after boot — loaded", .{});
+                } else |_| {}
+            }
+        }
+
+        // M6: image asset reload. Same placement as the config poll: decoding
+        // a PNG and uploading a texture belong OUTSIDE the frame guard.
+        if (image_watcher) |*w| reloadChangedImages(&asset_hot, w);
 
         // ── Scene hot-reload ────────────────────────────────────────────────
         //
@@ -751,11 +931,28 @@ pub fn main(init: std.process.Init) !void {
             if (!std.mem.eql(u8, watched, watched_scene_path[0..watched_scene_path_len])) {
                 if (scene_watcher) |*old| old.deinit();
                 scene_watcher = platform.watchFile(boot_alloc, watched) catch |err| blk: {
-                    log.warn("cannot watch {s}: {s}", .{ watched, @errorName(err) });
+                    log.info("no kernel watch for {s} ({s}) — polling every 30 frames", .{ watched, @errorName(err) });
                     break :blk null;
                 };
                 @memcpy(watched_scene_path[0..watched.len], watched);
                 watched_scene_path_len = watched.len;
+                scene_poll_mtime_ns = 0; // establish a fresh baseline for the new file
+            }
+            if (scene_watcher == null) {
+                // No kernel watch: stat every 30 frames. This runs in preFrame,
+                // outside the no-I/O guard, and one stat per half second is
+                // cheaper than losing hot reload entirely.
+                scene_poll_ticks +%= 1;
+                if (scene_poll_ticks % 30 == 0) {
+                    const io = std.Io.Threaded.global_single_threaded.io();
+                    if (std.Io.Dir.cwd().statFile(io, watched, .{})) |st| {
+                        if (scene_poll_mtime_ns == 0) scene_poll_mtime_ns = st.mtime.nanoseconds;
+                        if (st.mtime.nanoseconds != scene_poll_mtime_ns) {
+                            scene_poll_mtime_ns = st.mtime.nanoseconds;
+                            if (st.mtime.nanoseconds != editor.scene_mtime_ns) editor.notifySceneChanged();
+                        }
+                    } else |_| {}
+                }
             }
             if (scene_watcher) |*w| {
                 if (w.poll()) |changed| {
@@ -829,6 +1026,10 @@ pub fn main(init: std.process.Init) !void {
         if (physics_dirty) {
             physics_dirty = false;
             physics_sys.syncLoad(world);
+            // The navigation grid is a SNAPSHOT of the colliders a script's
+            // `ai.*` queries. A gizmo drag or a painted wall changes it, and a
+            // rebuild allocates — hence here, not inside the guard.
+            nav_grid.rebuild(world) catch |err| log.warn("navigation rebuild failed: {s}", .{@errorName(err)});
         }
 
         // The code pane's frame work is the one part of the overlay that
@@ -837,12 +1038,14 @@ pub fn main(init: std.process.Init) !void {
         // guard, and the `draw` inside the frame only reads the cache this
         // warmed. Re-lexing inside the guard is how the editor died on its
         // first keystroke with "allocation of 132 bytes outside the frame".
-        if (has_window) {
-            pane.handleInput(&window.input);
-            pane.handleText(&window.input);
+        if (editor.activePane()) |active_pane| {
+            if (has_window) {
+                active_pane.handleInput(&window.input);
+                active_pane.handleText(&window.input);
+            }
+            active_pane.applyRequests();
+            _ = active_pane.tokens() catch {};
         }
-        pane.applyRequests();
-        _ = pane.tokens() catch {};
 
         // ── TileMap brush, OUTSIDE the frame ───────────────────────────────
         //
@@ -852,7 +1055,7 @@ pub fn main(init: std.process.Init) !void {
         // left-click only while the Tiles tool is up: the cursor tool's
         // picking and gizmos share the same button and must not paint.
         if (has_window and camera_view != null and !ui_ctx.wantsMouse() and
-            editor.viewport.tool == .tile)
+            editor.workspace == .scene and editor.viewport.tool == .tile)
         {
             const m = window.input.mouse;
             // The brush belongs to the VIEWPORT, so the pointer has to be
@@ -891,7 +1094,10 @@ pub fn main(init: std.process.Init) !void {
         // world state the render this very frame will show. A drag that
         // started in the scene follows the pointer even over the docks, so
         // everything above stays the authority it claims to be.
-        if (has_window) {
+        // The Game tab is a VIEW, not an editing surface: no picking, no
+        // marquee, no gizmo drag. The scene still renders through the same
+        // camera, but the editor's hands are off it.
+        if (has_window and editor.workspace != .game) {
             editor.viewport.update(&editor, window.input.mouse, &ui_ctx, fb_w, fb_h);
         }
 
@@ -907,6 +1113,10 @@ pub fn main(init: std.process.Init) !void {
         if (editor.should_quit) break;
         if (editor.takeSceneReplaced()) {
             physics_dirty = true;
+            // `zson.replace` rebuilt the world in place: the layer actor the
+            // panel painted is a NEW entity. Rebind WITHOUT reloading — unsaved
+            // tiles must survive the Play snapshot/restore as well as Open.
+            tilemap.rebind(world, editor.scenePath());
             // A new scene is a new set of contents: the viewport frames them
             // again, unless the user has already taken the camera somewhere
             // of their own.
@@ -957,12 +1167,14 @@ pub fn main(init: std.process.Init) !void {
             // The readouts live in the region's corner, not in the toolbar:
             // a toolbar is for controls.
             editor.viewport.drawReadout(&ui_ctx);
+            editor.viewport.drawAxisGizmo(&ui_ctx);
         }
 
-        // The viewport's HUD: the tools, the gizmo modes, the toggles and the
-        // readouts. It lives INSIDE the viewport region, so it never covers a
-        // dock.
-        editor.viewport.drawHud(&ui_ctx);
+        // The viewport used to carry a floating HUD with a SECOND toolbar. It
+        // was an ImGui window sitting over the scene, so it swallowed the
+        // pointer and made the scene feel "captured" even when the user was
+        // nowhere near a button. All tools live in the main toolbar now; the
+        // viewport is left alone so picking and gizmos get every click.
 
         // ── Fixed-step simulation ──────────────────────────────────────────
         // The Play menu is not decoration: stopped means the world does not
@@ -999,6 +1211,10 @@ pub fn main(init: std.process.Init) !void {
         behaviors.sweepDestroyed();
         behaviors.vm.gcStep();
         particles.beginFrame();
+        // The 2D batcher is per-frame state: without this reset `count`,
+        // `layers` and the monotonic flags survive into the next frame, so the
+        // scene slowly turns into the union of every frame ever drawn.
+        r2d.beginFrame();
         world.signals.drain();
 
         // ── Render ─────────────────────────────────────────────────────────
@@ -1016,6 +1232,23 @@ pub fn main(init: std.process.Init) !void {
         // sprite drawn after it, on the same single-pass instance stream.
         editor.viewport.pushUnderlay(&r2d);
 
+        // M9: the CPU particles have been simulated all frame but were NEVER
+        // collected, so a `particles.burst` from a behavior was invisible.
+        // Collect them into the SAME batcher the sprites use, culled against
+        // the viewport camera — exactly the runtime's draw path.
+        particles.collect(
+            &r2d,
+            world,
+            loop.alpha(),
+            render2d.ViewRect.around(
+                camera_view.?.cx,
+                camera_view.?.cy,
+                camera_view.?.viewport_w / camera_view.?.zoom * 0.5,
+                camera_view.?.viewport_h / camera_view.?.zoom * 0.5,
+                64,
+            ),
+        );
+
         r2d.collectFiltered(
             world,
             loop.alpha(),
@@ -1028,6 +1261,15 @@ pub fn main(init: std.process.Init) !void {
             ),
             null,
         );
+
+        // `render.stats()` must report THIS editor's frame, not zeros: the loop
+        // already knows the world's entity count and the batcher's counters.
+        behaviors.ctx.render_stats = .{
+            .entities = @intCast(world.entityCount()),
+            .instances = r2d.stats.instances,
+            .culled = r2d.stats.culled,
+            .hidden = r2d.stats.hidden,
+        };
 
         // Collision overlay: push the collected quads into the same batcher the
         // sprites use, so they cost one more instanced draw rather than a
@@ -1050,6 +1292,10 @@ pub fn main(init: std.process.Init) !void {
         const tiles = tilemap.pushTiles(&r2d);
         tiles_pushed = tiles;
 
+        // Sprites, the physics overlay and the tilemap are collected from three
+        // different sources, so the batch is not layer-monotonic. Sort by layer
+        // once here; the backend then groups atlas slots WITHIN each layer.
+        r2d.sortByLayerNow();
         r2d.submit(renderer);
 
 
@@ -1111,16 +1357,33 @@ pub fn main(init: std.process.Init) !void {
     // cannot distinguish "worked" from "never started".
     if (args.frames != 0) {
         const st = renderer.stats();
-        log.info("{d} frames, {d} entities, {d} draw calls, physics overlay: {d} bodies ({d} sensors), tiles: {d}, ui: {d} verts", .{
+        log.info("{d} frames, {d} entities, {d} draw calls, physics overlay: {d} bodies ({d} sensors), tiles: {d}, instances: {d}, ui: {d} verts", .{
             frame_count,
             world.entityCount(),
             st.draw_calls,
             physics_debug.stats.bodies_drawn,
             physics_debug.stats.sensors_drawn,
             tiles_pushed,
+            r2d.stats.instances,
             ui_stats[1],
         });
         log.info("tilemap panel drew {d} frames", .{tilemap_panel.Panel.draws});
+    }
+}
+
+/// Polls the sprite directory and reloads the packed images a script actually
+/// used. Mirrors the runtime's own helper, including the extension filter and
+/// the synchronous GPU upload — the call is made outside the frame guard.
+fn reloadChangedImages(hot: *assets.HotReload, watcher: *platform.DirectoryWatcher) void {
+    var names: [16][]const u8 = undefined;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = watcher.pollNames(&names);
+    for (names[0..n]) |name| {
+        if (!platform.isImageAsset(name)) continue;
+        const path = std.fmt.bufPrint(&path_buf, "assets/sprites/{s}", .{name}) catch continue;
+        _ = hot.reloadPath(path) catch |err| {
+            log.warn("image reload of {s} failed: {s}", .{ path, @errorName(err) });
+        };
     }
 }
 
@@ -1142,7 +1405,9 @@ test {
     _ = @import("console.zig");
     _ = @import("inspector.zig");
     _ = @import("viewport.zig");
+    _ = @import("sprite_editor.zig");
     _ = @import("prefab.zig");
+    _ = @import("script_contexts.zig");
 }
 
 /// The reactive-store keys the editor's own UI keeps its state under.
