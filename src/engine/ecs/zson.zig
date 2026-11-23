@@ -34,6 +34,7 @@
 //! which is how a scene overrides one field of one prefab instance without
 //! duplicating the rest.
 
+const type_info = @import("type_info");
 const std = @import("std");
 const world_mod = @import("world.zig");
 const components = @import("components.zig");
@@ -260,7 +261,10 @@ pub fn instantiate(world: *World, text: []const u8) !usize {
 
     // Pass 1: every entity exists first, as in `decode` — nothing here knows
     // how many references point at how many articles yet.
-    var tags = Tags{ .world = world, .allocator = allocator };
+    // Built once: external scene-id references must not scan the world per ref.
+    var world_index = try SceneIndex.build(world, allocator);
+    defer world_index.deinit();
+    var tags = Tags{ .world = world, .allocator = allocator, .index = &world_index };
     defer tags.deinit();
     var created: usize = 0;
     for (doc.records.items) |*record| {
@@ -288,10 +292,12 @@ pub fn instantiate(world: *World, text: []const u8) !usize {
     // entities by those names already (the original the prefab came from, at
     // the very least). The first instantiation keeps the template's name; every
     // instance after that gets the first suffix the world does not have.
+    var names = try NameIndex.build(world, allocator);
+    defer names.deinit();
     for (doc.records.items) |*record| {
         if (world.getById(record.entity, components.componentId(components.Name))) |cell| {
             const name: *components.Name = @ptrCast(@alignCast(cell.ptr));
-            uniquifyName(world, record.entity, name);
+            uniquifyName(world, record.entity, name, &names);
         }
     }
     return created;
@@ -301,9 +307,9 @@ pub fn instantiate(world: *World, text: []const u8) !usize {
 /// names break `findByName` — a name that resolves to the wrong entity is a bug
 /// that only gets worse — so instantiate makes duplicates impossible at the
 /// source instead of asking callers to lint.
-fn uniquifyName(world: *World, e: Entity, name: *components.Name) void {
+fn uniquifyName(world: *World, e: Entity, name: *components.Name, names: *NameIndex) void {
     const base = name.slice();
-    if (world.findByName(base)) |probe| {
+    if (names.lookup(base) orelse world.findByName(base)) |probe| {
         if (probe.eql(e)) return; // found ourselves: the name is free
         // A suffix needs room next to the base: the base is kept short enough
         // that `base_999` — the widest candidate the loop's bound allows — is
@@ -314,9 +320,14 @@ fn uniquifyName(world: *World, e: Entity, name: *components.Name) void {
             var buf: [components.Name.max_len]u8 = undefined;
             const candidate = std.fmt.bufPrint(&buf, "{s}_{d}", .{ base[0..keep], n }) catch break;
             name.set(candidate);
-            if (world.findByName(name.slice())) |again| {
+            if (names.lookup(name.slice()) orelse world.findByName(name.slice())) |again| {
                 if (again.eql(e)) return;
-            } else return;
+            } else {
+                // Remember the suffix for the NEXT record: rebuilding the
+                // index per record is what made k instances O(k²·N).
+                names.add(name.slice(), e) catch {};
+                return;
+            }
         }
         // Probes exhausted (a thousand instances of one template in a row would
         // be the only way to get here): give the original name back and let the
@@ -339,11 +350,18 @@ pub fn apply(world: *World, text: []const u8) !void {
     defer doc.deinit();
     var key_ids: [max_key_ids]ComponentId = undefined;
 
+    // One walk of the world instead of one walk PER record/reference. The
+    // indices are local to this call, so they cannot go stale after an edit.
+    var world_index = try SceneIndex.build(world, allocator);
+    defer world_index.deinit();
+    var names = try NameIndex.build(world, allocator);
+    defer names.deinit();
+
     // Pass 1: decide which world entity each document entity talks about.
     // A numeric tag is a scene id, which is how the editor writes overrides.
     for (doc.records.items) |*record| {
         if (record.scene_id != 0) {
-            record.entity = world.findBySceneId(record.scene_id) orelse {
+            record.entity = world_index.lookup(world, record.scene_id) orelse {
                 scoped.warn("override for scene id {d} has no live entity", .{record.scene_id});
                 continue;
             };
@@ -352,22 +370,25 @@ pub fn apply(world: *World, text: []const u8) !void {
         // A word tag addresses a prefab instance by name: the tag itself is the
         // name (`entity enemy { ... }`), or the document spells out a Name.
         const wanted = try doc.decodeName(record) orelse record.tag;
-        if (world.findByName(wanted)) |e| {
+        if (names.lookup(wanted) orelse world.findByName(wanted)) |e| {
             record.entity = e;
             continue;
         }
         const arch_index = try findArchetypeFor(world, &doc, allocator, record, key_ids[0..]);
         record.entity = (try world.createRow(arch_index, 0)).entity; // fresh identity
+        // Later records may address this brand-new entity by name.
+        try names.add(wanted, record.entity);
     }
 
-    var index = SceneIndex{ .allocator = allocator };
-    defer index.deinit();
-    var tags = Tags{ .world = world, .allocator = allocator, .index = &index };
+    // The document's own numeric ids are added to the SAME index below; they
+    // overwrite world ids, which preserves the "fresh instance wins" rule in
+    // `Tags.resolve` without a second lookup table.
+    var tags = Tags{ .world = world, .allocator = allocator, .index = &world_index };
     defer tags.deinit();
     for (doc.records.items) |*record| {
         try tags.put(record);
         if (record.scene_id != 0 and !record.entity.isInvalid()) {
-            try index.add(record.scene_id, record.entity);
+            try world_index.add(record.scene_id, record.entity);
         }
     }
 
@@ -445,7 +466,10 @@ pub fn instantiateInto(world: *World, text: []const u8, out: []Entity) !usize {
 
     // Pass 1: every entity exists first, as in `decode` — nothing here knows
     // how many references point at how many articles yet.
-    var tags = Tags{ .world = world, .allocator = allocator };
+    // Built once: external scene-id references must not scan the world per ref.
+    var world_index = try SceneIndex.build(world, allocator);
+    defer world_index.deinit();
+    var tags = Tags{ .world = world, .allocator = allocator, .index = &world_index };
     defer tags.deinit();
     var created: usize = 0;
     for (doc.records.items) |*record| {
@@ -475,10 +499,12 @@ pub fn instantiateInto(world: *World, text: []const u8, out: []Entity) !usize {
     // entities by those names already (the original the prefab came from, at
     // the very least). The first instantiation keeps the template's name; every
     // instance after that gets the first suffix the world does not have.
+    var names = try NameIndex.build(world, allocator);
+    defer names.deinit();
     for (doc.records.items) |*record| {
         if (world.getById(record.entity, components.componentId(components.Name))) |cell| {
             const name: *components.Name = @ptrCast(@alignCast(cell.ptr));
-            uniquifyName(world, record.entity, name);
+            uniquifyName(world, record.entity, name, &names);
         }
     }
     return created;
@@ -518,7 +544,7 @@ pub fn fieldNames(id: ComponentId, out: [][]const u8) [][]const u8 {
     var count: usize = 0;
     inline for (components.entries, 0..) |entry, i| {
         if (i == id) {
-            inline for (@typeInfo(entry.type).@"struct".fields) |f| {
+            inline for (type_info.fields(entry.type)) |f| {
                 if (count < out.len) {
                     out[count] = f.name;
                     count += 1;
@@ -561,7 +587,7 @@ fn encodeFieldOf(
         if (i == comptime_id) {
             const T = entry.type;
             const value: *const T = @ptrCast(@alignCast(bytes.ptr));
-            inline for (@typeInfo(T).@"struct".fields) |f| {
+            inline for (type_info.fields(T)) |f| {
                 if (std.mem.eql(u8, f.name, field)) {
                     const fv = @field(value.*, f.name);
                     return encodeValue(@TypeOf(fv), w, world, std.mem.asBytes(&fv));
@@ -594,7 +620,7 @@ pub fn decodeField(
     inline for (components.entries, 0..) |entry, i| {
         if (i == id) {
             const T = entry.type;
-            inline for (@typeInfo(T).@"struct".fields) |f| {
+            inline for (type_info.fields(T)) |f| {
                 if (std.mem.eql(u8, f.name, field)) {
                     const fv: *@TypeOf(@field(@as(T, undefined), f.name)) =
                         @ptrCast(@alignCast(bytes.ptr + @offsetOf(T, f.name)));
@@ -659,9 +685,9 @@ fn encodeValue(comptime T: type, w: *Writer, world: *World, bytes: []const u8) !
             }
             try w.writeByte(']');
         },
-        .@"struct" => |info| {
+        .@"struct" => {
             try w.writeByte('{');
-            inline for (info.fields, 0..) |field, i| {
+            inline for (type_info.fields(T), 0..) |field, i| {
                 if (i != 0) try w.writeAll(", ");
                 try w.print("{s}: ", .{field.name});
                 try encodeValue(field.type, w, world, bytes[offsetOf(T, field.name)..][0..@sizeOf(field.type)]);
@@ -745,7 +771,7 @@ fn decodeValue(comptime T: type, cursor: *Cursor, bytes: []u8, tags: *Tags) !voi
         .@"enum" => {
             const value: *T = @ptrCast(@alignCast(bytes.ptr));
             const token = try cursor.identifier();
-            inline for (@typeInfo(T).@"enum".fields) |field| {
+            inline for (type_info.enumFields(T)) |field| {
                 if (std.mem.eql(u8, field.name, token)) {
                     value.* = @enumFromInt(field.value);
                     return;
@@ -784,14 +810,14 @@ fn decodeValue(comptime T: type, cursor: *Cursor, bytes: []u8, tags: *Tags) !voi
             }
             try cursor.expect(']');
         },
-        .@"struct" => |info| {
+        .@"struct" => {
             try cursor.expect('{');
             if (try cursor.eat('}')) return;
             while (true) {
                 const name = try cursor.identifier();
                 try cursor.expect(':');
                 var matched = false;
-                inline for (info.fields) |field| {
+                inline for (type_info.fields(T)) |field| {
                     if (std.mem.eql(u8, field.name, name)) {
                         try decodeValue(
                             field.type,
@@ -858,7 +884,7 @@ fn findArchetypeFor(
     out: []ComponentId,
 ) !u32 {
     const ids = try doc.sortedIds(allocator, record, out);
-    var mask = Mask.initEmpty();
+    var mask = Mask.empty;
     for (ids) |id| mask.set(id);
     return world.findOrCreateArchetype(.{ .mask = mask, .ids = ids });
 }
@@ -996,7 +1022,50 @@ fn skipValue(cursor: *Cursor) !void {
     }
 }
 
-// ── Scene-id index ─────────────────────────────────────────────────────────
+// ── Load-time lookup indices ───────────────────────────────────────────────
+//
+// These are BUILT ONCE per document, at load time, where an allocator is legal.
+// Walking the whole world once to build them turns the old O(records × slots)
+// lookups into O(records). They are deliberately NOT kept on `World`: the
+// canonical data stays the slot array, and a stale index would be a correctness
+// bug, not just a slow one.
+
+/// Name -> entity, preserving "first live slot wins" so `findByName` semantics
+/// do not change. Keys are owned: a Name component stores its bytes inline, so
+/// a slice into it would mutate when the entity is renamed.
+const NameIndex = struct {
+    allocator: Allocator,
+    map: std.StringHashMapUnmanaged(Entity) = .{},
+
+    fn build(world: *World, allocator: Allocator) !NameIndex {
+        var index = NameIndex{ .allocator = allocator };
+        var slot: usize = 0;
+        while (slot < world.slotCount()) : (slot += 1) {
+            const e = world.entityAtSlot(slot) orelse continue;
+            const cell = world.getById(e, components.componentId(components.Name)) orelse continue;
+            const name: *const components.Name = @ptrCast(@alignCast(cell.ptr));
+            try index.add(name.slice(), e);
+        }
+        return index;
+    }
+
+    fn add(self: *NameIndex, name: []const u8, e: Entity) !void {
+        if (self.map.contains(name)) return;
+        const owned = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned);
+        try self.map.put(self.allocator, owned, e);
+    }
+
+    fn lookup(self: *const NameIndex, name: []const u8) ?Entity {
+        return self.map.get(name);
+    }
+
+    fn deinit(self: *NameIndex) void {
+        var it = self.map.keyIterator();
+        while (it.next()) |key| self.allocator.free(key.*);
+        self.map.deinit(self.allocator);
+    }
+};
 
 /// Scene id -> entity. Documents reference entities by id, and a linear scan
 /// per reference would make loading O(n^2): a 10k-parent scene would spend
@@ -1007,6 +1076,20 @@ const SceneIndex = struct {
 
     fn add(self: *SceneIndex, id: SceneId, e: Entity) !void {
         try self.map.put(self.allocator, id, e);
+    }
+
+    /// Every live world entity, so a document that references entities outside
+    /// itself never falls back to `World.findBySceneId` per reference.
+    fn build(world: *World, allocator: Allocator) !SceneIndex {
+        var index = SceneIndex{ .allocator = allocator };
+        var slot: usize = 0;
+        while (slot < world.slotCount()) : (slot += 1) {
+            const e = world.entityAtSlot(slot) orelse continue;
+            const id = world.sceneIdOf(e);
+            if (id == 0) continue;
+            try index.add(id, e);
+        }
+        return index;
     }
 
     fn lookup(self: *const SceneIndex, world: *World, id: SceneId) ?Entity {

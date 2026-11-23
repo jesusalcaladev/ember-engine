@@ -144,11 +144,15 @@ pub const Hierarchy = struct {
         }
 
         var transform_count: usize = 0;
+        // `starts` is also read for every ROOT (see the BFS below), so the
+        // prefix sum has to cover transform slots too, not just parent slots.
+        var max_transform_slot: usize = 0;
         var q = world.query(.{components.Transform});
         while (q.nextBatch()) |batch| {
             const locals = batch.slice(components.Transform);
             const entities = batch.entitySlice();
             transform_count += locals.len;
+            for (entities) |e| max_transform_slot = @max(max_transform_slot, e.index + 1);
             for (entities, locals) |e, local| self.world[e.index] = .{
                 .position = local.position,
                 .rotation = local.rotation,
@@ -158,6 +162,10 @@ pub const Hierarchy = struct {
 
         // Count children per parent and mark the children with this stamp.
         var edge_count: usize = 0;
+        // Only slots that are actually a parent need a prefix sum. Walking all
+        // slots makes a world with churn (many dead slots) pay for its history
+        // on every resolve, even when it has a handful of Parent components.
+        var max_parent_slot: usize = 0;
         var parents = world.query(.{ components.Parent, components.Transform });
         while (parents.nextBatch()) |batch| {
             const parent_components = batch.slice(components.Parent);
@@ -166,6 +174,7 @@ pub const Hierarchy = struct {
                 if (!world.isAlive(link.parent) or link.parent.eql(e)) continue;
                 if (world.get(link.parent, components.Transform) == null) continue;
                 const p = link.parent.index;
+                max_parent_slot = @max(max_parent_slot, p + 1);
                 self.child_stamp[e.index] = self.stamp_now; // e is somebody's child
                 if (self.parent_stamp[p] != self.stamp_now) {
                     self.parent_stamp[p] = self.stamp_now;
@@ -178,7 +187,7 @@ pub const Hierarchy = struct {
 
         // Descending prefix sums: starts[p] becomes the exclusive end and
         // starts[p+1] the first child, which makes the queue walk below trivial.
-        const used = @min(world.slotCount(), self.starts.len - 1);
+        const used = @min(@max(max_parent_slot, max_transform_slot), self.starts.len - 1);
         self.starts[used] = 0;
         var p: usize = used;
         while (p > 0) {
