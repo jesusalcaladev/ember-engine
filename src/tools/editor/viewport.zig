@@ -137,17 +137,20 @@ const rotate_snap: f32 = std.math.pi / 12.0;
 const debug_slot: u8 = 255;
 const grid_layer: u16 = 0;
 
-/// Grid colors. Literal, like the physics overlay's, because a gizmo color
-/// is an editor decision the runtime theme has no stake in.
+/// Grid colors. Neutral grey only — the user asked for a black, OpenAI-like
+/// chrome, and a blue grid was the last hue left in the surface. Three weights,
+/// like Godot's: faint minors, brighter majors, and an emphasized line every
+/// eight cells. Hierarchy is carried by ALPHA, not by hue, so the grid still
+/// reads as measured space without tinting the scene. X/Y stay red/green.
 ///
-/// The GRID is the quietest thing on screen: it is a ruler, not an object.
-/// The minor lines are barely there (8 % alpha) and the major ones are
-/// twice that — enough to measure against, not enough to compete with the
-/// art. A grid you notice is a grid you are reading instead of the scene.
-const col_grid_minor = [4]u8{ 126, 140, 162, 20 };
-const col_grid_major = [4]u8{ 150, 166, 192, 38 };
-const col_axis_x = [4]u8{ 232, 86, 86, 120 };
-const col_axis_y = [4]u8{ 96, 220, 128, 120 };
+/// Alpha stays low on purpose: a grid you notice is a grid you are reading
+/// instead of the scene. The COLOR carries the hierarchy now, not thickness —
+/// every line is one screen pixel wide no matter how far you zoom.
+const col_grid_minor = [4]u8{ 110, 110, 110, 7 };
+const col_grid_major = [4]u8{ 130, 130, 130, 15 };
+const col_grid_emphasis = [4]u8{ 155, 155, 155, 28 };
+const col_axis_x = [4]u8{ 232, 86, 86, 74 };
+const col_axis_y = [4]u8{ 96, 220, 128, 74 };
 
 /// The rectangle of the editor window the scene is drawn in.
 pub const Region = struct {
@@ -199,6 +202,20 @@ pub const Viewport = struct {
     /// Which gizmo the cursor tool shows.
     gizmo: Gizmo = .move,
     show_grid: bool = true,
+    /// Grid contrast multiplier. The grid is a measuring aid, not scenery: at
+    /// the default it recedes behind the sprites, and the slider next to the
+    /// grid toggle lets you make it quieter still or bring it back while
+    /// placing tiles. Never affects snapping — the pitch is independent.
+    grid_opacity: f32 = 0.42,
+    /// The game's target resolution, in GAME pixels — not editor pixels. Drawn
+    /// as a centred safe-frame so "what will the player see" is a question the
+    /// viewport answers instead of one you calculate in your head.
+    game_resolution: Vec2 = .{ .x = 1280, .y = 720 },
+    /// Game pixels per world unit for the safe-frame. Two means a 1280x720
+    /// game occupies a 640x360 world-unit frame, which sits comfortably next
+    /// to the demo scene's 400-unit floor.
+    game_px_per_unit: f32 = 2.0,
+    show_resolution: bool = true,
     /// Whether a drag snaps to the grid. Ctrl holds the override, so this is
     /// the default rather than a lock.
     snap: bool = true,
@@ -860,12 +877,12 @@ pub const Viewport = struct {
         while (gx <= bounds.max.x) : (gx += cell) {
             if (quads >= cap) break;
             if (!isOriginLine(gx, thin)) {
-                const major = @abs(@rem(gx, major_every)) < thin;
+                const color = gridColor(gx, major_every, emphasis_every, thin);
                 _ = r2d.pushInstance(.{
                     .pos = .{ gx, vp.cam.cy },
                     .half = .{ thin, vp.cam.viewport_h / zoom },
                     .uv = .{ 0, 0, std.math.maxInt(u16), std.math.maxInt(u16) },
-                    .color = if (major) col_grid_major else col_grid_minor,
+                    .color = withGridOpacity(color, vp.grid_opacity),
                     .slot = debug_slot,
                     .shape = 0,
                     .layer = grid_layer,
@@ -878,12 +895,12 @@ pub const Viewport = struct {
         while (gy >= bounds.min.y) : (gy -= cell) {
             if (quads >= cap) break;
             if (!isOriginLine(gy, thin)) {
-                const major = @abs(@rem(gy, major_every)) < thin;
+                const color = gridColor(gy, major_every, emphasis_every, thin);
                 _ = r2d.pushInstance(.{
                     .pos = .{ vp.cam.cx, gy },
                     .half = .{ vp.cam.viewport_w / zoom, thin },
                     .uv = .{ 0, 0, std.math.maxInt(u16), std.math.maxInt(u16) },
-                    .color = if (major) col_grid_major else col_grid_minor,
+                    .color = withGridOpacity(color, vp.grid_opacity),
                     .slot = debug_slot,
                     .shape = 0,
                     .layer = grid_layer,
@@ -901,7 +918,7 @@ pub const Viewport = struct {
             .pos = .{ vp.cam.cx, 0 },
             .half = .{ vp.cam.viewport_w / zoom, thin },
             .uv = .{ 0, 0, std.math.maxInt(u16), std.math.maxInt(u16) },
-            .color = col_axis_x,
+            .color = withGridOpacity(col_axis_x, vp.grid_opacity),
             .slot = debug_slot,
             .shape = 0,
             .layer = grid_layer,
@@ -910,11 +927,45 @@ pub const Viewport = struct {
             .pos = .{ 0, vp.cam.cy },
             .half = .{ thin, vp.cam.viewport_h / zoom },
             .uv = .{ 0, 0, std.math.maxInt(u16), std.math.maxInt(u16) },
-            .color = col_axis_y,
+            .color = withGridOpacity(col_axis_y, vp.grid_opacity),
             .slot = debug_slot,
             .shape = 0,
             .layer = grid_layer,
         });
+    }
+
+    /// The game-resolution safe-frame: a dashed rectangle centred on the
+    /// origin, the size the GAME renders at. It is a guide, not geometry —
+    /// dashed, low contrast, and labelled with the resolution — so it answers
+    /// "what will the player see" without being mistaken for a sprite.
+    fn drawResolutionGuide(vp: *Viewport, list: ui.draw.List, t: *const ui.Theme) void {
+        const ppu = @max(vp.game_px_per_unit, 0.01);
+        const hw = vp.game_resolution.x / (2.0 * ppu);
+        const hh = vp.game_resolution.y / (2.0 * ppu);
+        const a = drawVec(vp.cam.worldToTarget(.{ .x = -hw, .y = hh }));
+        const b = drawVec(vp.cam.worldToTarget(.{ .x = hw, .y = -hh }));
+        const r = ui.draw.rect(a.x, a.y, b.x, b.y);
+
+        drawDashedRect(list, r, t.colors.accent.withAlpha(0.28), 1.0, 6.0, 5.0);
+
+        var buf: [96]u8 = undefined;
+        // The px/unit scale is an EDITOR guide for mapping game pixels into a
+        // 2D world, not a project setting. Printing it next to the resolution
+        // stops the frame from implying the scale came from the game.
+        const label = std.fmt.bufPrint(&buf, "{d} x {d}  ·  {d} px/u guide", .{
+            @as(i32, @intFromFloat(@max(vp.game_resolution.x, 0))),
+            @as(i32, @intFromFloat(@max(vp.game_resolution.y, 0))),
+            @as(i32, @intFromFloat(@max(ppu, 0))),
+        }) catch return;
+        const size = ui.draw.textSize(label);
+        const lx = r.min.x + 6;
+        const ly = r.min.y - size.y - 7;
+        list.rect(
+            ui.draw.rect(lx - 5, ly - 3, lx + size.x + 5, ly + size.y + 3),
+            t.colors.bg.withAlpha(0.85),
+            2,
+        );
+        list.text(.{ .x = lx, .y = ly }, t.colors.text_dim, label);
     }
 
     /// The gizmo, the selection box and the hover ghost.
@@ -1002,10 +1053,16 @@ pub const Viewport = struct {
         const col = if (hot) t.colors.accent_hover else t.colors.accent;
         list.circleOutline(drawVec(box.centre), box.ring_radius, col.withAlpha(0.75), 1.5);
 
-        // The knob: where the pointer was at the grab, or at the top when
-        // nothing is being dragged. It is the handle, so it is where the
-        // user expects to grab it.
-        const angle = if (vp.grabbed == .rotate) vp.grab_angle else std.math.pi * 0.5;
+        // The knob must FOLLOW the pointer around the ring. Freezing it at the
+        // grab angle made the handle look stuck while the entity rotated (the
+        // position never moved — the pivot is Transform.position — but the
+        // frozen knob made it look like the pivot had been left behind).
+        // `dragTo` computes rotation as grabbed_rot + wrap(pointer - grab), so
+        // adding the SAME delta back to grab_angle recovers the live angle.
+        const angle = if (vp.grabbed == .rotate)
+            vp.grab_angle + wrapPi(box.rotation - vp.grabbed_rot)
+        else
+            std.math.pi * 0.5;
         const knob = Vec2{
             .x = box.centre.x + @cos(angle) * box.ring_radius,
             .y = box.centre.y - @sin(angle) * box.ring_radius,
@@ -1286,6 +1343,90 @@ fn isOriginLine(v: f32, thin: f32) bool {
     return @abs(v) < thin;
 }
 
+/// The weight of a grid line at world coordinate `v`. Three levels, so the
+/// eye can count cells without counting pixels: plain, major, emphasized.
+///
+/// The tolerance is the line's own world thickness — a line is emphasized if
+/// the anchor passes through it, even when rounding put the coordinate a
+/// fraction of a pixel off.
+fn gridColor(v: f32, major_every: f32, emphasis_every: f32, thin: f32) [4]u8 {
+    if (@abs(@rem(v, emphasis_every)) < thin) return col_grid_emphasis;
+    if (@abs(@rem(v, major_every)) < thin) return col_grid_major;
+    return col_grid_minor;
+}
+
+/// Applies the user's grid-opacity to a line colour. The RGB stays put — the
+/// grid is neutral grey in every theme — and only its alpha moves, so lowering
+/// contrast never introduces a hue. Clamped so an out-of-range value (an old
+/// layout file, a bad drag) cannot wrap the byte.
+fn withGridOpacity(color: [4]u8, opacity: f32) [4]u8 {
+    var out = color;
+    const a = @as(f32, @floatFromInt(color[3])) * std.math.clamp(opacity, 0.0, 1.0);
+    out[3] = @intFromFloat(@round(a));
+    return out;
+}
+
+/// A dashed line, in screen pixels. Used for the game-resolution frame: a
+/// solid box would read as another sprite, while a dash says "guide, not
+/// geometry" the way a camera safe-frame does in every 2D editor.
+fn drawDashedLine(
+    list: ui.draw.List,
+    a: ui.cimgui.Vec2,
+    b: ui.cimgui.Vec2,
+    col: ui.Rgba,
+    thickness: f32,
+    dash: f32,
+    gap: f32,
+) void {
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = @sqrt(dx * dx + dy * dy);
+    if (len < 0.001) return;
+    const ux = dx / len;
+    const uy = dy / len;
+    // A 1280x720 guide at extreme zoom can span tens of thousands of screen
+    // pixels. A fixed dash size would emit thousands of primitives per frame
+    // for a line ImGui clips at raster time anyway. Cap the count and widen
+    // the rhythm instead: a coarser dash reads the same at that scale.
+    const max_dashes: usize = 256;
+    var period = @max(dash + gap, 0.001);
+    var on = dash;
+    if (len / period > @as(f32, @floatFromInt(max_dashes))) {
+        period = len / @as(f32, @floatFromInt(max_dashes));
+        on = period * 0.5;
+    }
+    var t: f32 = 0;
+    var emitted: usize = 0;
+    while (t < len and emitted < max_dashes) : (emitted += 1) {
+        const end = @min(t + on, len);
+        list.line(
+            .{ .x = a.x + ux * t, .y = a.y + uy * t },
+            .{ .x = a.x + ux * end, .y = a.y + uy * end },
+            col,
+            thickness,
+        );
+        t += period;
+    }
+}
+
+fn drawDashedRect(
+    list: ui.draw.List,
+    r: ui.cimgui.Rect,
+    col: ui.Rgba,
+    thickness: f32,
+    dash: f32,
+    gap: f32,
+) void {
+    const a = ui.cimgui.Vec2{ .x = r.min.x, .y = r.min.y };
+    const b = ui.cimgui.Vec2{ .x = r.max.x, .y = r.min.y };
+    const c = ui.cimgui.Vec2{ .x = r.max.x, .y = r.max.y };
+    const d = ui.cimgui.Vec2{ .x = r.min.x, .y = r.max.y };
+    drawDashedLine(list, a, b, col, thickness, dash, gap);
+    drawDashedLine(list, b, c, col, thickness, dash, gap);
+    drawDashedLine(list, c, d, col, thickness, dash, gap);
+    drawDashedLine(list, d, a, col, thickness, dash, gap);
+}
+
 /// The entities whose box the rectangle TOUCHES, in world units.
 ///
 /// It touches rather than contains: a marquee that only caught the entities
@@ -1370,11 +1511,23 @@ test "viewport: wrapPi unwraps a rotation so 359°→1° spins the short way" {
     try testing.expectApproxEqAbs(@as(f32, 0.5), wrapPi(0.5), 0.001);
 }
 
+test "viewport: grid opacity only moves alpha, never hue, and clamps" {
+    const base = col_grid_major;
+    const half = withGridOpacity(base, 0.5);
+    try testing.expectEqual(base[0], half[0]);
+    try testing.expectEqual(base[1], half[1]);
+    try testing.expectEqual(base[2], half[2]);
+    try testing.expect(half[3] < base[3]);
+    const zero = withGridOpacity(base, -3);
+    try testing.expectEqual(@as(u8, 0), zero[3]);
+    const full = withGridOpacity(base, 9);
+    try testing.expectEqual(base[3], full[3]);
+}
+
 test "viewport: grid cell widens as the camera zooms out" {
     // Zoomed IN, the cell HALVES once the lines would be further apart than
-    // `grid_max_px`: a 32-unit cell at zoom 8 is 256 px apart, which is not a
-    // grid but three lonely lines. The cell adapts in both directions, and
-    // this is the direction that matters.
+    // `grid_max_px` (96 px): the base 16-unit cell at zoom 8 would be 128 px
+    // apart, which is not a grid but three lonely lines. It adapts both ways.
     const vp = Viewport{ .cam = .{ .zoom = 8 } };
     try testing.expectEqual(grid_base / 2, vp.gridCell());
     try testing.expect(vp.gridCell() * vp.cam.zoom <= grid_max_px);
@@ -1382,11 +1535,30 @@ test "viewport: grid cell widens as the camera zooms out" {
     // eagerly is a grid that is never still.
     const mid = Viewport{ .cam = .{ .zoom = 4 } };
     try testing.expectEqual(grid_base, mid.gridCell());
-    // Zoomed far out, lines every 32 world units would be sub-pixel soup:
+    // Zoomed far out, lines every 16 world units would be sub-pixel soup:
     // the cell must double until it clears the minimum screen spacing.
     var vp_out = Viewport{ .cam = .{ .zoom = 0.3 } };
     try testing.expect(vp_out.gridCell() > grid_base);
     try testing.expect(vp_out.gridCell() * vp_out.cam.zoom >= grid_min_px);
+}
+
+test "viewport: the finer grid stays readable at both zoom extremes" {
+    // The adaptive cell must hold its screen spacing at the limits of the
+    // zoom range, or the grid turns into a smear (zoomed out) or three lonely
+    // lines (zoomed in) exactly when you need it most.
+    const vp_near = Viewport{ .cam = .{ .zoom = max_zoom } };
+    try testing.expect(vp_near.gridCell() * vp_near.cam.zoom <= grid_max_px);
+    const vp_far = Viewport{ .cam = .{ .zoom = min_zoom } };
+    try testing.expect(vp_far.gridCell() * vp_far.cam.zoom >= grid_min_px);
+    try testing.expect(vp_far.gridCell() > grid_base);
+}
+
+test "viewport: grid lines get one of three weights" {
+    const major: f32 = 4.0 * grid_base;
+    const emphasis: f32 = 8.0 * grid_base;
+    try testing.expectEqual(col_grid_minor, gridColor(grid_base, major, emphasis, 0.1));
+    try testing.expectEqual(col_grid_major, gridColor(major, major, emphasis, 0.1));
+    try testing.expectEqual(col_grid_emphasis, gridColor(emphasis, major, emphasis, 0.1));
 }
 
 test "viewport: the origin line is never drawn twice" {
