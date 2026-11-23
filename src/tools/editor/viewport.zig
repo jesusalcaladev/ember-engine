@@ -114,15 +114,26 @@ pub const Handle = enum {
 
 const min_zoom: f32 = 0.1;
 const max_zoom: f32 = 12.0;
+/// Touchpad gesture tuning. Two fingers pan; Ctrl + two fingers zooms around
+/// the cursor. All values are per-frame and allocation-free.
+const scroll_max_step: f32 = 48.0;
+const scroll_smoothing: f32 = 0.35;
+const scroll_deadzone: f32 = 0.25;
+const scroll_zoom_per_unit: f32 = 0.005;
 /// Base grid pitch in world units. The DRAWN grid adapts to zoom (so lines are
-/// never tighter than the minimum screen spacing below), and the MOVE SNap
+/// never tighter than the minimum screen spacing below), and the Move snap
 /// follows the drawn cell, so what you snap to is exactly what you see.
-const grid_base: f32 = 32.0;
+///
+/// The cell is deliberately FINE: a 16-unit base with a 12 px floor gives a
+/// denser ruler than the old 32/24 pair, which read as four thick bands on a
+/// laptop screen. Ceiling drops to 96 px so the grid halves sooner when you
+/// zoom in — a grid that turns into three lonely lines is not a grid.
+const grid_base: f32 = 16.0;
 /// A grid line is never drawn closer together than this on screen (pixels).
-const grid_min_px: f32 = 24.0;
+const grid_min_px: f32 = 12.0;
 /// ...and never FURTHER apart than this, or a zoomed-in view is three lonely
 /// lines instead of a grid.
-const grid_max_px: f32 = 140.0;
+const grid_max_px: f32 = 96.0;
 /// Handle hit radius, in screen pixels.
 const handle_hit_px: f32 = 11.0;
 /// How long the move arrows are, in screen pixels.
@@ -277,6 +288,11 @@ pub const Viewport = struct {
     /// somebody pans or zooms, the view is THEIRS and a resize leaves it
     /// alone.
     camera_touched: bool = false,
+    /// Undrained touchpad scroll, in device units. A flick can deliver hundreds
+    /// of pixels in one frame; damping it over a few frames is what turns a
+    /// jump into a gesture. Capped below so a stalled event cannot accumulate.
+    scroll_pending_x: f32 = 0,
+    scroll_pending_y: f32 = 0,
     /// The region's size last frame, so a resize is noticed.
     last_region: Vec2 = .{},
 
@@ -443,10 +459,51 @@ pub const Viewport = struct {
             vp.frameAll(ed);
         }
 
+        // Touchpad scroll (two fingers = pan, Ctrl + two fingers = zoom).
+        // A single flick can deliver a large delta in one frame, so clamp it
+        // and drain a FRACTION per frame. The leftover is capped too: a stalled
+        // gesture must not keep panning after the fingers leave the pad.
+        if (m.scroll_fine and !over_ui and in_region and
+            (m.wheel_x != 0 or m.wheel_y != 0 or vp.scroll_pending_x != 0 or vp.scroll_pending_y != 0))
+        {
+            const dx = std.math.clamp(m.wheel_x, -scroll_max_step, scroll_max_step);
+            const dy = std.math.clamp(m.wheel_y, -scroll_max_step, scroll_max_step);
+            vp.scroll_pending_x = std.math.clamp(vp.scroll_pending_x + dx, -3 * scroll_max_step, 3 * scroll_max_step);
+            vp.scroll_pending_y = std.math.clamp(vp.scroll_pending_y + dy, -3 * scroll_max_step, 3 * scroll_max_step);
+            const ax = vp.scroll_pending_x * scroll_smoothing;
+            const ay = vp.scroll_pending_y * scroll_smoothing;
+            vp.scroll_pending_x -= ax;
+            vp.scroll_pending_y -= ay;
+
+            if (@abs(ax) > scroll_deadzone or @abs(ay) > scroll_deadzone) {
+                if (m.ctrl) {
+                    const anchor = vp.cursor_world;
+                    vp.cam.zoom = std.math.clamp(
+                        vp.cam.zoom * @exp(-ay * scroll_zoom_per_unit),
+                        min_zoom,
+                        max_zoom,
+                    );
+                    const half = vp.cam.halfExtents();
+                    vp.cam.cx = anchor.x + half.x - local.x / vp.cam.zoom;
+                    vp.cam.cy = anchor.y - half.y + local.y / vp.cam.zoom;
+                } else {
+                    vp.cam.cx -= ax / vp.cam.zoom;
+                    // Screen Y grows down, world Y grows up.
+                    vp.cam.cy += ay / vp.cam.zoom;
+                }
+                vp.camera_touched = true;
+            }
+        } else {
+            // Never let a gesture that ended over a dock resume over the scene.
+            vp.scroll_pending_x = 0;
+            vp.scroll_pending_y = 0;
+        }
+
         // Wheel zoom: multiplicative (so the same wheel travel feels the same
-        // at any depth), anchored at the cursor (the world point under it
-        // stays under it), and it only plays over the scene.
-        if (!over_ui and in_region and m.wheel_y != 0) {
+        // at any depth), anchored at the cursor, and only over the scene. A
+        // discrete wheel click keeps the original behaviour; smooth deltas are
+        // handled above.
+        if (!m.scroll_fine and !over_ui and in_region and m.wheel_y != 0) {
             const anchor = vp.cursor_world;
             vp.cam.zoom *= std.math.pow(f32, 2, m.wheel_y * 0.25);
             vp.cam.zoom = std.math.clamp(vp.cam.zoom, min_zoom, max_zoom);

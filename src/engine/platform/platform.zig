@@ -45,12 +45,17 @@ pub const Mouse = struct {
     dx: f32 = 0,
     dy: f32 = 0,
     /// Per-button state, indexed by GLFW's zero-based button number.
-    buttons: [8]bool = [_]bool{false} ** 8,
+    buttons: [8]bool = @as([8]bool, @splat(false)),
     /// Per-button "went down this frame", same indexing.
-    pressed: [8]bool = [_]bool{false} ** 8,
+    pressed: [8]bool = @as([8]bool, @splat(false)),
     /// Wheel clicks since the last frame. X is horizontal (trackpad swipe).
     wheel_x: f32 = 0,
     wheel_y: f32 = 0,
+    /// Fractional scroll from a smooth/touchpad source, in device units.
+    /// A mouse wheel reports exact +/-1 clicks; anything finer is a gesture.
+    /// Both are delivered by the same GLFW callback, so the source is inferred
+    /// from the magnitude until the backend exposes an explicit one.
+    scroll_fine: bool = false,
     /// True while the cursor is inside the window. A drag that leaves the
     /// window and comes back is common, and without this the button is stuck
     /// down for the whole excursion.
@@ -126,8 +131,8 @@ pub const TextInput = struct {
 
 pub const Input = struct {
     /// GLFW_KEY_LAST = 348 -> 352 for safety.
-    keys: [352]u8 = [_]u8{0} ** 352,
-    presses: [352]u8 = [_]u8{0} ** 352,
+    keys: [352]u8 = @as([352]u8, @splat(0)),
+    presses: [352]u8 = @as([352]u8, @splat(0)),
     /// The mouse and the typed text. See `Mouse` for why they are not folded
     /// into the two arrays above.
     mouse: Mouse = .{},
@@ -171,9 +176,10 @@ pub const Input = struct {
     /// Call ONCE at the end of the frame.
     pub fn endFrame(self: *Input) void {
         @memset(&self.presses, 0);
-        self.mouse.pressed = [_]bool{false} ** 8;
+        self.mouse.pressed = @as([8]bool, @splat(false));
         self.mouse.wheel_x = 0;
         self.mouse.wheel_y = 0;
+        self.mouse.scroll_fine = false;
         self.text.clear();
     }
 };
@@ -183,6 +189,11 @@ pub const Window = struct {
     input: Input = .{},
     fb_width: u32 = 0,
     fb_height: u32 = 0,
+    /// Logical window size in screen points. GLFW reports cursor coordinates
+    /// in these units but ImGui is fed framebuffer pixels, so the UI scales
+    /// input by `dpiScale()` — and scales its fonts/padding by the same number.
+    win_width: u32 = 0,
+    win_height: u32 = 0,
     resized: bool = false,
 
     pub fn create(desc: WindowDesc) !Window {
@@ -202,9 +213,13 @@ pub const Window = struct {
         glfw.glfwGetFramebufferSize(handle, &w, &h);
         self.fb_width = @intCast(w);
         self.fb_height = @intCast(h);
+        glfw.glfwGetWindowSize(handle, &w, &h);
+        self.win_width = @intCast(@max(1, w));
+        self.win_height = @intCast(@max(1, h));
 
         _ = glfw.glfwSetKeyCallback(handle, keyCallback);
         _ = glfw.glfwSetFramebufferSizeCallback(handle, fbSizeCallback);
+        _ = glfw.glfwSetWindowSizeCallback(handle, winSizeCallback);
         // The M5 set: everything the editor's UI needs that the game does not.
         // Installed here rather than by the UI layer on purpose — a second
         // owner calling `glfwSetCursorPosCallback` would silently REPLACE this
@@ -216,6 +231,11 @@ pub const Window = struct {
         _ = glfw.glfwSetCharCallback(handle, charCallback);
         _ = glfw.glfwSetCursorEnterCallback(handle, cursorEnterCallback);
         _ = glfw.glfwSetWindowFocusCallback(handle, focusCallback);
+        // The OS pointer must stay visible: the editor has no platform backend
+        // that draws one, so a hidden GLFW cursor means the user cannot see
+        // where they are clicking. Set it explicitly instead of assuming the
+        // window hint default survived every focus change.
+        glfw.glfwSetInputMode(handle, glfw.CURSOR, glfw.CURSOR_NORMAL);
         return self;
     }
 
@@ -234,6 +254,17 @@ pub const Window = struct {
 
     pub fn framebufferSize(self: *const Window) struct { w: u32, h: u32 } {
         return .{ .w = self.fb_width, .h = self.fb_height };
+    }
+
+    /// Framebuffer pixels per logical point. 1 on a normal display, 2 on a
+    /// Retina one. Headless windows have no logical size and read as 1.
+    pub fn dpiScale(self: *const Window) f32 {
+        if (self.win_width == 0 or self.fb_width == 0) return 1.0;
+        return std.math.clamp(
+            @as(f32, @floatFromInt(self.fb_width)) / @as(f32, @floatFromInt(self.win_width)),
+            1.0,
+            4.0,
+        );
     }
 
     pub fn nativeHandle(self: *const Window) NativeHandle {
@@ -266,6 +297,16 @@ pub const Window = struct {
         self.resized = true;
     }
 
+    fn winSizeCallback(win: ?*glfw.GLFWwindow, w: c_int, h: c_int) callconv(.c) void {
+        const self: *Window = @ptrCast(@alignCast(userPointer(win).?));
+        self.win_width = @intCast(@max(1, w));
+        self.win_height = @intCast(@max(1, h));
+        // Moving between monitors with different DPI changes the ratio without
+        // changing the logical size. GLFW fires both callbacks in that case;
+        // marking resized is what tells Context to re-apply the scaled theme.
+        self.resized = true;
+    }
+
     // ── M5: the input the editor's UI needs ──────────────────────────────
     //
     // Every one of these recovers the Window from the GLFW user pointer the
@@ -276,8 +317,12 @@ pub const Window = struct {
     fn cursorPosCallback(win: ?*glfw.GLFWwindow, x: f64, y: f64) callconv(.c) void {
         const self: *Window = @ptrCast(@alignCast(userPointer(win).?));
         const m = &self.input.mouse;
-        const nx: f32 = @floatCast(x);
-        const ny: f32 = @floatCast(y);
+        // GLFW reports points; the whole UI — docks, viewport, pick rays — works
+        // in framebuffer pixels. Convert at the boundary so hover, gizmos and
+        // tile brushes all land under the real cursor on a HiDPI display.
+        const dpi = self.dpiScale();
+        const nx: f32 = @as(f32, @floatCast(x)) * dpi;
+        const ny: f32 = @as(f32, @floatCast(y)) * dpi;
         m.dx += nx - m.x;
         m.dy += ny - m.y;
         m.x = nx;
@@ -296,6 +341,13 @@ pub const Window = struct {
 
     fn scrollCallback(win: ?*glfw.GLFWwindow, xoff: f64, yoff: f64) callconv(.c) void {
         const self: *Window = @ptrCast(@alignCast(userPointer(win).?));
+        // GLFW's X11 backend reports wheel notches as exact +/-1.0. A touchpad
+        // (or a smooth-scroll valuator from another backend) sends fractions;
+        // keeping the raw value and the source flag lets the viewport apply a
+        // different gesture without losing the wheel's old zoom behaviour.
+        const ax = @abs(xoff);
+        const ay = @abs(yoff);
+        if ((ax > 0 and ax < 1.0) or (ay > 0 and ay < 1.0)) self.input.mouse.scroll_fine = true;
         self.input.mouse.wheel_x += @floatCast(xoff);
         self.input.mouse.wheel_y += @floatCast(yoff);
     }
@@ -315,7 +367,7 @@ pub const Window = struct {
         if (!m.inside) {
             // Leaving the window RELEASES every button, which is the only way
             // a drag that ends outside the window ever ends.
-            m.buttons = [_]bool{false} ** 8;
+            m.buttons = @as([8]bool, @splat(false));
         }
     }
 
@@ -323,8 +375,11 @@ pub const Window = struct {
         const self: *Window = @ptrCast(@alignCast(userPointer(win).?));
         const m = &self.input.mouse;
         m.focused = focused != 0;
+        // A focus cycle can leave the pointer hidden if anything ever changed
+        // the input mode. Reclaim a visible arrow on the way back in.
+        if (m.focused) glfw.glfwSetInputMode(self.handle, glfw.CURSOR, glfw.CURSOR_NORMAL);
         if (!m.focused) {
-            m.buttons = [_]bool{false} ** 8;
+            m.buttons = @as([8]bool, @splat(false));
             // Modifiers are the classic stuck-key bug: alt-tab away holding
             // Ctrl, come back, and every menu keeps opening shortcuts.
             m.shift = false;
