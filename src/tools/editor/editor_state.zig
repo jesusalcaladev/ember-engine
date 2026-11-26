@@ -38,6 +38,7 @@ const tilemap_panel = @import("tilemap_panel.zig");
 const code_pane = @import("code_pane.zig");
 const viewport_mod = @import("viewport.zig");
 const prefab_mod = @import("prefab.zig");
+const curve_panel = @import("curve_panel.zig");
 
 pub const Entity = ecs.Entity;
 pub const Model = session.model.Model;
@@ -98,7 +99,7 @@ pub const RenderBridge = struct {
 /// The centre of the editor. One tab bar, and switching a tab swaps ONLY the
 /// centre — the docks stay put, and the selection, the open scene and the undo
 /// history belong to the editor and survive the switch (ROADMAP M5.7).
-pub const Workspace = enum { scene, game, script, sprite };
+pub const Workspace = enum { scene, game, script, sprite, curve };
 
 /// The bottom dock is ONE strip with two tabs, the way Unity's is: the project
 /// files and the log share a region instead of fighting for screen space. This
@@ -177,6 +178,13 @@ pub const TransformSpace = enum { local, global };
 /// an unbounded editor. The panes are allocated once in `main` (spec §3.1).
 pub const max_panes = 8;
 
+/// Reactive-store keys used by BOTH the editor's UI and its render path. They
+/// used to be duplicated in `main.zig` and `shell.zig`, which meant a rename in
+/// one file silently left the other writing a key nobody read.
+pub const store_keys = struct {
+    pub const physics_debug = "editor.physics_debug";
+};
+
 pub const Editor = struct {
     allocator: std.mem.Allocator,
     model: *Model,
@@ -243,6 +251,8 @@ pub const Editor = struct {
     /// performs dispatches their `on_destroy` and frees their refs.
     behaviors: ?*script.Behaviors = null,
     workspace: Workspace = .scene,
+    /// The Bézier curve workspace. Pure editor state: it never edits a scene.
+    curve_panel: curve_panel.Panel = .{},
     /// Which side of the bottom dock is showing. Saved with the layout because
     /// a designer who lives in the console should not be sent back to Project
     /// every time the editor opens.

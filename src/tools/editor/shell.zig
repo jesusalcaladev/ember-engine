@@ -556,6 +556,9 @@ fn drawBottomBody(ctx: *ui.Context, index: usize) void {
         }
         n += 1;
     }
+    // A panel was hidden between the tab strip and the body (a queued action
+    // can do that). Leave an explanation rather than an unexplained blank.
+    ui.text.caption(ctx, "no visible panel");
 }
 
 fn drawTilemap(ctx: *ui.Context) void {
@@ -584,6 +587,18 @@ fn drawSprite(ctx: *ui.Context) void {
     } else {
         ui.text.caption(ctx, "sprite editor unavailable");
     }
+}
+
+/// The left column's lower half: a file tree that stays visible in every
+/// workspace. VS Code keeps the explorer beside the code, not in a bottom dock
+/// you have to switch to; the same `AssetBrowser` powers both views.
+fn drawExplorer(ctx: *ui.Context) void {
+    ed_mod.active.?.assets.drawSidebar(ctx);
+}
+
+fn drawCurve(ctx: *ui.Context) void {
+    const ed = ed_mod.active.?;
+    ed.curve_panel.draw(ctx);
 }
 
 fn drawPane(ctx: *ui.Context) void {
@@ -724,14 +739,32 @@ pub fn draw(ed: *Editor, ctx: *ui.Context, fb_w: u32, g: Geometry) void {
         .extra_flags = no_scroll,
     }, drawWorkspaceTabs);
 
-    // ── Left column: the hierarchy owns the whole height now ──────────────
+    // ── Left column: hierarchy above, file explorer below ────────────────
+    // `Layout.split` existed in the saved layout but nothing used it. It is
+    // the share of the column the hierarchy takes; the rest is the explorer,
+    // so an editor has its files next to its code instead of behind a tab.
     if (ed.panels.hierarchy) {
+        const share = std.math.clamp(ed.layout.split, 0.25, 0.75);
+        const hier_h = @min(@max(g.center_h * share, 80), @max(g.center_h - 80, 80));
         dock(ctx, "editor.hierarchy", .{
             .x = 0,
             .y = g.y0,
             .w = g.left,
-            .h = g.center_h,
+            .h = hier_h,
         }, drawHierarchy);
+        dock(ctx, "editor.explorer", .{
+            .x = 0,
+            .y = g.y0 + hier_h,
+            .w = g.left,
+            .h = @max(g.center_h - hier_h, 1),
+        }, drawExplorer);
+    } else {
+        dock(ctx, "editor.explorer", .{
+            .x = 0,
+            .y = g.y0,
+            .w = g.left,
+            .h = g.center_h,
+        }, drawExplorer);
     }
 
     // ── Centre: the active workspace ──────────────────────────────────────
@@ -758,6 +791,14 @@ pub fn draw(ed: *Editor, ctx: *ui.Context, fb_w: u32, g: Geometry) void {
             .w = g.center_w,
             .h = content_h,
         }, drawSprite);
+    }
+    if (ed.workspace == .curve) {
+        dock(ctx, "editor.curve", .{
+            .x = g.center_x,
+            .y = content_y,
+            .w = g.center_w,
+            .h = content_h,
+        }, drawCurve);
     }
 
     // ── Right column: inspector ───────────────────────────────────────────
@@ -816,6 +857,25 @@ pub fn draw(ed: *Editor, ctx: *ui.Context, fb_w: u32, g: Geometry) void {
             .value = &ed.layout.left,
             .min = 150,
             .max = @max(w - g.right - min_center, 150),
+        });
+    }
+    // Hierarchy / Explorer share of the left column. `Layout.split` has been
+    // in the saved layout since forever but had no UI until the explorer was
+    // added — now the seam you see is the seam you can actually drag.
+    if (ed.panels.hierarchy and g.left > 0 and g.center_h > 160) {
+        const share = std.math.clamp(ed.layout.split, 0.25, 0.75);
+        const hier_h = @min(@max(g.center_h * share, 80), @max(g.center_h - 80, 80));
+        grip(ctx, .{
+            .id = "editor.seam.explorer",
+            .x = 0,
+            .y = g.y0 + hier_h - grip_w * 0.5,
+            .w = g.left,
+            .h = grip_w,
+            .axis = .horizontal,
+            .value = &ed.layout.split,
+            .scale = 1.0 / @max(g.center_h, 1),
+            .min = 0.25,
+            .max = 0.75,
         });
     }
     if (g.right > 0) {
@@ -1049,6 +1109,7 @@ fn drawWorkspaceTabs(ctx: *ui.Context) void {
         .game => 1,
         .script => 2,
         .sprite => 3,
+        .curve => 4,
     };
 
     // A dot rather than " *": a label that changes width makes a tab row jump
@@ -1058,13 +1119,15 @@ fn drawWorkspaceTabs(ctx: *ui.Context) void {
         .{ .id = "wstab.game", .label = "Game", .icon = .play },
         .{ .id = "wstab.script", .label = "Script", .icon = .file },
         .{ .id = "wstab.sprite", .label = "Sprite", .icon = .layers },
+        .{ .id = "wstab.curve", .label = "Curve", .icon = .link },
     };
     drawTabStrip(ctx, &tabs, &selected, tabs_h, true);
     ed.workspace = switch (selected) {
         0 => .scene,
         1 => .game,
         2 => .script,
-        else => .sprite,
+        3 => .sprite,
+        else => .curve,
     };
 }
 
@@ -1277,7 +1340,21 @@ fn drawStatus(ctx: *ui.Context) void {
         ed.model.entityCount(),
         @tagName(ed.workspace),
     }) catch "editor";
-    list.text(.{ .x = bar.min.x, .y = y }, t.colors.text_dim, left);
+
+    // VS Code puts the caret position in the status bar. The code pane already
+    // prints it in its own footer, but the footer is not visible when the
+    // console is the active bottom tab — the status bar always is.
+    var left_full: [256]u8 = undefined;
+    var caret_buf: [64]u8 = undefined;
+    var left_text = left;
+    if (ed.workspace == .script) {
+        if (ed.activePane()) |pane| {
+            const lc = pane.buffer.lineColOfOffset(pane.cursor.pos);
+            const extra = std.fmt.bufPrint(&caret_buf, "   ·   Ln {d}, Col {d}", .{ lc.line + 1, lc.col + 1 }) catch "";
+            left_text = std.fmt.bufPrint(&left_full, "{s}{s}", .{ left, extra }) catch left;
+        }
+    }
+    list.text(.{ .x = bar.min.x, .y = y }, t.colors.text_dim, left_text);
 
     // Right cluster, measured and drawn right to left from the bar's edge.
     var tail_buf: [160]u8 = undefined;
@@ -1702,6 +1779,7 @@ fn drawMenuBar(ctx: *ui.Context) void {
         if (menuItem("Game", "", ed.workspace != .game)) ed.workspace = .game;
         if (menuItem("Script", "", ed.workspace != .script)) ed.workspace = .script;
         if (menuItem("Sprite Editor", "", ed.workspace != .sprite)) ed.workspace = .sprite;
+        if (menuItem("Curve Editor", "", ed.workspace != .curve)) ed.workspace = .curve;
         _ = cimgui.ember_ui_separator();
         if (menuItem("Save Layout", "", true)) ed.requestSaveLayout();
         if (menuItem("Load Layout", "", true)) ed.requestLoadLayout();
@@ -1774,9 +1852,7 @@ fn menuItem(label: []const u8, shortcut: []const u8, enabled: bool) bool {
 /// The reactive store keys the editor's own view state lives under. Constants
 /// rather than literals at each use, so a rename is one line and a typo is a
 /// second, silently independent checkbox.
-const ui_stores = struct {
-    pub const physics_debug = "editor.physics_debug";
-};
+const ui_stores = ed_mod.store_keys;
 
 /// A checkbox item whose value is a `reactive.Store` bool. Used for state that
 /// the RENDER path reads directly, where a field on `Editor` would be a second

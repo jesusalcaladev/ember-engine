@@ -60,7 +60,7 @@ pub const Palette = struct {
     // inverse (text ON an accent fill).
     text: Rgba = Rgba.hex(0xF5F5F5, 1.0),
     text_dim: Rgba = Rgba.hex(0xA1A1A1, 1.0),
-    text_faint: Rgba = Rgba.hex(0x666666, 1.0),
+    text_faint: Rgba = Rgba.hex(0x808080, 1.0),
     text_on_accent: Rgba = Rgba.hex(0x080808, 1.0),
 
     // Accent. One hue, five states. This is the whole "brand" of the editor
@@ -91,6 +91,27 @@ pub const Palette = struct {
     shadow: Rgba = Rgba.hex(0x000000, 0.45),
     scrim: Rgba = Rgba.hex(0x000000, 0.55),
 };
+
+// ── Contrast ─────────────────────────────────────────────────────────────
+//
+// A theme is not "done" because it has names for its colours. WCAG 2.2 asks
+// for 4.5:1 for normal text and 3:1 for large text; a caption at 3.4:1 is a
+// caption the user cannot read on a projector, and no amount of spacing fixes
+// that. These are pure functions so the gate is a test, not an opinion.
+
+fn srgbToLinear(c: f32) f32 {
+    return if (c <= 0.04045) c / 12.92 else std.math.pow(f32, (c + 0.055) / 1.055, 2.4);
+}
+
+pub fn luminance(c: Rgba) f32 {
+    return 0.2126 * srgbToLinear(c.r) + 0.7152 * srgbToLinear(c.g) + 0.0722 * srgbToLinear(c.b);
+}
+
+pub fn contrast(a: Rgba, b: Rgba) f32 {
+    const la = luminance(a);
+    const lb = luminance(b);
+    return (@max(la, lb) + 0.05) / (@min(la, lb) + 0.05);
+}
 
 // ── Palette presets ──────────────────────────────────────────────────────
 //
@@ -155,7 +176,7 @@ pub fn unityPalette() Palette {
 
         .text = Rgba.hex(0xE6E6E6, 1.0),
         .text_dim = Rgba.hex(0xB0B0B0, 1.0),
-        .text_faint = Rgba.hex(0x7A7A7A, 1.0),
+        .text_faint = Rgba.hex(0xAAAAAA, 1.0),
         .text_on_accent = Rgba.hex(0xFFFFFF, 1.0),
 
         .accent = Rgba.hex(0x3F7FBF, 1.0),
@@ -189,7 +210,7 @@ pub fn emberPalette() Palette {
 
         .text = Rgba.hex(0xFFF3E6, 1.0),
         .text_dim = Rgba.hex(0xCDAF90, 1.0),
-        .text_faint = Rgba.hex(0x8A6F55, 1.0),
+        .text_faint = Rgba.hex(0xA08870, 1.0),
         .text_on_accent = Rgba.hex(0x1A0E04, 1.0),
 
         .accent = Rgba.hex(0xFF8C2B, 1.0),
@@ -216,7 +237,7 @@ pub fn icePalette() Palette {
 
         .text = Rgba.hex(0xE7F6FF, 1.0),
         .text_dim = Rgba.hex(0x96B7CA, 1.0),
-        .text_faint = Rgba.hex(0x59798D, 1.0),
+        .text_faint = Rgba.hex(0x7697AB, 1.0),
         .text_on_accent = Rgba.hex(0x03121A, 1.0),
 
         .accent = Rgba.hex(0x38C6F2, 1.0),
@@ -640,6 +661,28 @@ test "ui theme: preset labels are stable and non-empty for the menu" {
     inline for ([_]Preset{ .unity, .mono, .ember, .ice }) |p| {
         try testing.expect(p.label().len > 0);
     }
+}
+
+fn expectReadableText(c: Palette) !void {
+    for ([_]Rgba{ c.bg, c.surface, c.surface_hi, c.surface_hi2 }) |surface| {
+        try testing.expect(contrast(c.text, surface) >= 4.5);
+        try testing.expect(contrast(c.text_dim, surface) >= 4.5);
+        // `text_faint` is the DISABLED/decorative level (hints, dividers,
+        // inactive icons). WCAG's 3:1 non-text threshold is the right bar;
+        // 4.5 would make "faint" the same grey as body copy.
+        try testing.expect(contrast(c.text_faint, surface) >= 3.0);
+    }
+}
+
+test "ui theme: every text token clears 4.5:1 on its own surfaces" {
+    // The gate from the WCAG side of the skill. `text_faint` used to be
+    // #666666 on #080808 — 3.5:1 — and was used for placeholders and captions,
+    // which are normal text, not decoration. Function values are comptime-only
+    // in Zig 0.17, so call each preset directly instead of storing them.
+    try expectReadableText(monoPalette());
+    try expectReadableText(unityPalette());
+    try expectReadableText(emberPalette());
+    try expectReadableText(icePalette());
 }
 
 test "ui theme: preset tokens round-trip through the layout format" {

@@ -1097,7 +1097,7 @@ pub fn main(init: std.process.Init) !void {
         // The Game tab is a VIEW, not an editing surface: no picking, no
         // marquee, no gizmo drag. The scene still renders through the same
         // camera, but the editor's hands are off it.
-        if (has_window and editor.workspace != .game) {
+        if (has_window and editor.workspace != .game and editor.workspace != .curve) {
             editor.viewport.update(&editor, window.input.mouse, &ui_ctx, fb_w, fb_h);
         }
 
@@ -1146,6 +1146,9 @@ pub fn main(init: std.process.Init) !void {
         // The status bar reads the same number the simulation does, so "60 fps"
         // in the corner and the fixed-step accumulator cannot disagree.
         editor.frame_dt = real_dt;
+        // The curve preview runs on wall-clock time, outside the allocation
+        // guard and before the shell draws the curve field.
+        editor.curve_panel.update(real_dt);
         const steps = loop.addTime(game_time.beginFrame(real_dt));
 
         // ── Editor overlay ─────────────────────────────────────────────────
@@ -1414,9 +1417,7 @@ test {
 ///
 /// Constants rather than literals at each use, so a rename is one line and a
 /// typo is a compile error instead of a second, silently independent checkbox.
-const ui_stores = struct {
-    pub const physics_debug = "editor.physics_debug";
-};
+const ui_stores = editor_state.store_keys;
 
 /// Whether the overlay is on THIS frame. The View menu writes the store; this
 /// is the single read that decides it, which is what keeps the command line and
