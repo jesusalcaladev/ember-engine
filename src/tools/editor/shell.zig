@@ -713,6 +713,11 @@ fn drawCurve(ctx: *ui.Context) void {
     ed.curve_panel.draw(ctx);
 }
 
+fn drawAudio(ctx: *ui.Context) void {
+    const ed = ed_mod.active.?;
+    ed.audio_panel.draw(ctx, ed.audio.audio);
+}
+
 fn drawPane(ctx: *ui.Context) void {
     const ed = ed_mod.active.?;
     if (ed.pane_count == 0) {
@@ -911,6 +916,14 @@ pub fn draw(ed: *Editor, ctx: *ui.Context, fb_w: u32, g: Geometry) void {
             .w = g.center_w,
             .h = content_h,
         }, drawCurve);
+    }
+    if (ed.workspace == .audio) {
+        dock(ctx, "editor.audio", .{
+            .x = g.center_x,
+            .y = content_y,
+            .w = g.center_w,
+            .h = content_h,
+        }, drawAudio);
     }
 
     // ── Right column: inspector ───────────────────────────────────────────
@@ -1222,6 +1235,7 @@ fn drawWorkspaceTabs(ctx: *ui.Context) void {
         .script => 2,
         .sprite => 3,
         .curve => 4,
+        .audio => 5,
     };
 
     // A dot rather than " *": a label that changes width makes a tab row jump
@@ -1232,6 +1246,7 @@ fn drawWorkspaceTabs(ctx: *ui.Context) void {
         .{ .id = "wstab.script", .label = "Script", .icon = .file },
         .{ .id = "wstab.sprite", .label = "Sprite", .icon = .layers },
         .{ .id = "wstab.curve", .label = "Curve", .icon = .link },
+        .{ .id = "wstab.audio", .label = "Audio", .icon = .info_ },
     };
     drawTabStrip(ctx, &tabs, &selected, tabs_h, true);
     ed.workspace = switch (selected) {
@@ -1239,7 +1254,8 @@ fn drawWorkspaceTabs(ctx: *ui.Context) void {
         1 => .game,
         2 => .script,
         3 => .sprite,
-        else => .curve,
+        4 => .curve,
+        else => .audio,
     };
 }
 
@@ -1564,6 +1580,18 @@ fn cmdStop(ed: *ed_mod.Editor) void { if (ed.play != .stopped) ed.stop(); }
 fn cmdStep(ed: *ed_mod.Editor) void { ed.step(); }
 fn cmdInstantiatePrefab(ed: *ed_mod.Editor) void { ed.requestPrefabPicker(); }
 fn cmdLayerNames(ed: *ed_mod.Editor) void { ed.layer_names_open = true; }
+fn cmdCurveEditor(ed: *ed_mod.Editor) void { ed.workspace = .curve; }
+fn cmdAudioMixer(ed: *ed_mod.Editor) void { ed.workspace = .audio; }
+fn cmdSceneView(ed: *ed_mod.Editor) void { ed.workspace = .scene; }
+fn cmdGameView(ed: *ed_mod.Editor) void { ed.workspace = .game; }
+fn cmdShowConsole(ed: *ed_mod.Editor) void {
+    ed.panels.console = true;
+    ed.bottom_tab = .console;
+}
+fn cmdShowProject(ed: *ed_mod.Editor) void {
+    ed.panels.assets = true;
+    ed.bottom_tab = .project;
+}
 
 const commands = [_]Command{
     .{ .title = "New Scene", .path = "File > New Scene", .run = cmdNewScene },
@@ -1579,6 +1607,12 @@ const commands = [_]Command{
     .{ .title = "Step One Frame", .path = "View > Step", .run = cmdStep },
     .{ .title = "Instantiate Prefab…", .path = "Asset > Instantiate Prefab", .run = cmdInstantiatePrefab },
     .{ .title = "Edit Collision Layers", .path = "Edit > Layer Names", .run = cmdLayerNames },
+    .{ .title = "Curve Editor", .path = "View > Curve Editor", .run = cmdCurveEditor },
+    .{ .title = "Audio Mixer", .path = "View > Audio Mixer", .run = cmdAudioMixer },
+    .{ .title = "Scene View", .path = "View > Scene", .run = cmdSceneView },
+    .{ .title = "Game View", .path = "View > Game", .run = cmdGameView },
+    .{ .title = "Show Console", .path = "View > Console", .run = cmdShowConsole },
+    .{ .title = "Show Project", .path = "View > Asset Browser", .run = cmdShowProject },
 };
 
 /// Case-insensitive substring, the way a fuzzy command search should behave:
@@ -1899,6 +1933,7 @@ fn drawMenuBar(ctx: *ui.Context) void {
         if (menuItem("Script", "", ed.workspace != .script)) ed.workspace = .script;
         if (menuItem("Sprite Editor", "", ed.workspace != .sprite)) ed.workspace = .sprite;
         if (menuItem("Curve Editor", "", ed.workspace != .curve)) ed.workspace = .curve;
+        if (menuItem("Audio Mixer", "", ed.workspace != .audio)) ed.workspace = .audio;
         _ = cimgui.ember_ui_separator();
         if (menuItem("Save Layout", "", true)) ed.requestSaveLayout();
         if (menuItem("Load Layout", "", true)) ed.requestLoadLayout();

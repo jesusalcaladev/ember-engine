@@ -39,6 +39,7 @@ const code_pane = @import("code_pane.zig");
 const viewport_mod = @import("viewport.zig");
 const prefab_mod = @import("prefab.zig");
 const curve_panel = @import("curve_panel.zig");
+const audio_panel = @import("audio_panel.zig");
 
 pub const Entity = ecs.Entity;
 pub const Model = session.model.Model;
@@ -99,7 +100,13 @@ pub const RenderBridge = struct {
 /// The centre of the editor. One tab bar, and switching a tab swaps ONLY the
 /// centre — the docks stay put, and the selection, the open scene and the undo
 /// history belong to the editor and survive the switch (ROADMAP M5.7).
-pub const Workspace = enum { scene, game, script, sprite, curve };
+pub const Workspace = enum { scene, game, script, sprite, curve, audio };
+
+/// The live mixer is owned by `main`; the panel only borrows it. A pointer
+/// rather than a copy keeps the device thread's state single-owned.
+pub const AudioBridge = struct {
+    audio: ?*engine.audio.Audio = null,
+};
 
 /// The bottom dock is ONE strip with two tabs, the way Unity's is: the project
 /// files and the log share a region instead of fighting for screen space. This
@@ -253,6 +260,9 @@ pub const Editor = struct {
     workspace: Workspace = .scene,
     /// The Bézier curve workspace. Pure editor state: it never edits a scene.
     curve_panel: curve_panel.Panel = .{},
+    /// Borrowed mixer, set once by `main` after the audio system is created.
+    audio: AudioBridge = .{},
+    audio_panel: audio_panel.Panel = .{},
     /// Which side of the bottom dock is showing. Saved with the layout because
     /// a designer who lives in the console should not be sent back to Project
     /// every time the editor opens.
@@ -778,7 +788,14 @@ pub const Editor = struct {
         while (i + 1 < self.pane_count) : (i += 1) self.pane_slots[i] = self.pane_slots[i + 1];
         self.pane_slots[self.pane_count - 1] = freed;
         self.pane_count -= 1;
-        if (self.active_pane >= self.pane_count) self.active_pane = if (self.pane_count > 0) self.pane_count - 1 else 0;
+        // The surviving pointers shift LEFT. With [A,B,C] and B active, closing
+        // A used to leave active_pane = 1, which was now C. The active document
+        // must follow its own tab, not its old index.
+        if (index < self.active_pane) {
+            self.active_pane -= 1;
+        } else if (self.active_pane >= self.pane_count) {
+            self.active_pane = if (self.pane_count > 0) self.pane_count - 1 else 0;
+        }
         self.pane = self.activePane();
     }
 

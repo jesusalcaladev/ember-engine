@@ -124,6 +124,11 @@ fn applyDisplayConfig(ed: *editor_state.Editor, cfg: ?*project.config.Config) vo
     };
 }
 
+/// The editor has no ECS signal bus for sound events yet. Draining with a
+/// no-op sink is still correct: the ring stays empty and the audio system can
+/// finish voices, instead of counting dropped events forever.
+fn audioEventIgnored(_: ?*anyopaque, _: engine.audio.events.Kind, _: engine.audio.events.SoundSignal) void {}
+
 fn onEngineLog(level: core.log.Level, line: []const u8) void {
     const c = log_console orelse return;
     const mapped: editor_state.ConsoleLevel = switch (level) {
@@ -778,6 +783,9 @@ pub fn main(init: std.process.Init) !void {
     const audio_section: project.config.Audio = if (project_config) |c| c.audio else .{};
     const audio_system: ?*engine.audio.Audio = script_contexts.createAudio(boot_alloc, audio_section);
     defer if (audio_system) |sys| sys.destroy();
+    // The mixer panel borrows this exact system. Like the asset browser's owner
+    // pointer, it is set here rather than in `init`, which returns a copy.
+    editor.audio.audio = audio_system;
 
     // Publish EVERY system the editor owns to Lua in one call, BEFORE any
     // global script's `start()` runs — the runtime publishes audio/physics/
@@ -1038,13 +1046,19 @@ pub fn main(init: std.process.Init) !void {
         // guard, and the `draw` inside the frame only reads the cache this
         // warmed. Re-lexing inside the guard is how the editor died on its
         // first keystroke with "allocation of 132 bytes outside the frame".
-        if (editor.activePane()) |active_pane| {
-            if (has_window) {
-                active_pane.handleInput(&window.input);
-                active_pane.handleText(&window.input);
+        // The Lua buffer is NOT the whole window's keyboard. Typing in the
+        // command palette, a rename box, Save As or the console used to edit
+        // the open document too, because the pane got raw input regardless of
+        // workspace or ImGui's capture flags.
+        if (editor.workspace == .script and ui_ctx.shortcutAllowed() and !ui_ctx.wantsKeyboard()) {
+            if (editor.activePane()) |active_pane| {
+                if (has_window) {
+                    active_pane.handleInput(&window.input);
+                    active_pane.handleText(&window.input);
+                }
+                active_pane.applyRequests();
+                _ = active_pane.tokens() catch {};
             }
-            active_pane.applyRequests();
-            _ = active_pane.tokens() catch {};
         }
 
         // ── TileMap brush, OUTSIDE the frame ───────────────────────────────
@@ -1097,7 +1111,7 @@ pub fn main(init: std.process.Init) !void {
         // The Game tab is a VIEW, not an editing surface: no picking, no
         // marquee, no gizmo drag. The scene still renders through the same
         // camera, but the editor's hands are off it.
-        if (has_window and editor.workspace != .game and editor.workspace != .curve) {
+        if (has_window and editor.workspace != .game and editor.workspace != .curve and editor.workspace != .audio) {
             editor.viewport.update(&editor, window.input.mouse, &ui_ctx, fb_w, fb_h);
         }
 
@@ -1130,6 +1144,14 @@ pub fn main(init: std.process.Init) !void {
         // allocation guard forbids that inside the frame. The queued act runs
         // in the next `preFrame`, on the safe side.
         _ = editor.tickAutosave(editor.frame_dt);
+
+        // The editor's mixer is a preview surface: it needs the same clock and
+        // event drain as the runtime, or streaming sounds stall and the event
+        // ring fills with drops. Both run BEFORE the no-allocation guard.
+        if (audio_system) |sys| {
+            sys.beginFrame(frame_count);
+            sys.drainEvents(.{ .ctx = null, .fire = audioEventIgnored });
+        }
 
         // ── The allocation-guarded frame ───────────────────────────────────
         tracker.beginFrame(); // from here on: no allocations outside the arena
