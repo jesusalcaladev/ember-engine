@@ -895,80 +895,58 @@ pub const Pane = struct {
         const avail = ui.draw.contentAvail();
 
         // ── Header ─────────────────────────────────────────────────────────
-        const header_h: f32 = 40.0;
+        const header_h: f32 = 28.0;
         const bar = ui.draw.rect(origin.x, origin.y, origin.x + avail.x, origin.y + header_h);
-        list.rect(bar, t.colors.surface, 0);
+        list.rect(bar, t.colors.bg, 0);
         list.separator(ui.draw.rect(bar.min.x, bar.max.y - 1, bar.max.x, bar.max.y), t.colors.border);
 
-        ui.draw.setCursorPos(.{ .x = local.x + m.panel_pad(), .y = local.y + 8 });
-        const name = if (self.path.len > 0) std.fs.path.basename(self.path) else "(unsaved)";
-        var title_buf: [160]u8 = undefined;
-        const title = std.fmt.bufPrint(&title_buf, "{s}{s}", .{ name, if (self.buffer.isDirty()) " *" else "" }) catch name;
-        list.text(.{ .x = origin.x + m.panel_pad(), .y = origin.y + 12 }, t.colors.text, title);
+        // The document name is already ON THE TAB above this pane. Repeating
+        // it here with a second dirty asterisk ("(unsaved) *") was duplicate
+        // chrome; what is left is a breadcrumb, like VSCode's.
+        const act_w = m.icon_btn();
+        const act_gap: f32 = 2.0;
+        const actions_total = act_w * 4 + act_gap * 3;
+        const show_actions = avail.x > actions_total + 120;
+        const text_right = if (show_actions) origin.x + avail.x - actions_total - m.panel_pad() * 2 else origin.x + avail.x - m.panel_pad();
 
-        // A breadcrumb, the way every code editor shows where the file lives.
-        // Two files called `main.lua` in different folders are indistinguishable
-        // from the basename alone, which is the exact moment a developer opens
-        // the wrong one.
+        list.pushClip(ui.draw.rect(bar.min.x, bar.min.y, text_right, bar.max.y), true);
         if (self.path.len > 0) {
-            if (std.fs.path.dirname(self.path)) |dir| {
-                if (dir.len > 0) {
-                    const tx = origin.x + m.panel_pad() + ui.draw.textSize(title).x + m.gap();
-                    list.text(.{ .x = tx, .y = origin.y + 12 }, t.colors.text_faint, dir);
-                }
+            const base = std.fs.path.basename(self.path);
+            const dir = std.fs.path.dirname(self.path) orelse "";
+            var tx = origin.x + m.panel_pad();
+            if (dir.len > 0) {
+                list.text(.{ .x = tx, .y = origin.y + 6 }, t.colors.text_faint, dir);
+                tx += ui.draw.textSize(dir).x + 4;
+                list.text(.{ .x = tx, .y = origin.y + 6 }, t.colors.text_faint, "›");
+                tx += ui.draw.textSize("›").x + 4;
             }
+            list.text(.{ .x = tx, .y = origin.y + 6 }, if (self.buffer.isDirty()) t.colors.accent_text else t.colors.text, base);
+        } else {
+            list.text(.{ .x = origin.x + m.panel_pad(), .y = origin.y + 6 }, t.colors.text_faint, "Unsaved document");
         }
+        list.popClip();
 
-        // Buttons, drawn with the framework's own component. The labels carry
-        // their shortcut, which is the cheapest documentation an editor has.
-        //
-        // The title above is a DRAW-LIST text, not an ImGui item, so it does not
-        // advance the layout cursor — each button still needs an explicit
-        // `setCursorPos`. The positions are measured from the RIGHT edge now,
-        // though: the old fixed offsets (240/380/490/578) put Redo 578px into a
-        // dock that can legally be 260px wide, so the actions vanished or drew
-        // on top of the inspector. Drop actions from the right when the title
-        // and the buttons cannot both fit.
-        const btn_y = local.y + 6;
-        const btn_gap = m.gap();
-        const action_text = [_][]const u8{ "Save (Ctrl+S)", "Format", "Undo", "Redo" };
-        var action_w: [action_text.len]f32 = undefined;
-        var actions_total: f32 = 0;
-        for (action_text, 0..) |label, idx| {
-            action_w[idx] = ui.draw.textSize(label).x + m.pad_x() * 2;
-            actions_total += action_w[idx];
-        }
-        actions_total += btn_gap * @as(f32, @floatFromInt(action_text.len - 1));
-
-        const title_right = local.x + m.panel_pad() + ui.draw.textSize(title).x + btn_gap;
-        var shown = action_text.len;
-        while (shown > 0) {
-            const left = local.x + avail.x - m.panel_pad() - actions_total;
-            if (left >= title_right) break;
-            shown -= 1; // drop the rightmost action (Redo, then Undo, ...)
-            actions_total -= action_w[shown];
-            if (shown > 0) actions_total -= btn_gap;
-        }
-
-        var bx = local.x + avail.x - m.panel_pad() - actions_total;
-        if (shown >= 1) {
-            ui.draw.setCursorPos(.{ .x = bx, .y = btn_y });
-            _ = ui.Button(.{ .ctx = ctx, .id = "save", .text = action_text[0], .on_click = clickSave, .ctx_arg = self });
-            bx += action_w[0] + btn_gap;
-        }
-        if (shown >= 2) {
-            ui.draw.setCursorPos(.{ .x = bx, .y = btn_y });
-            _ = ui.Button(.{ .ctx = ctx, .id = "format", .text = action_text[1], .on_click = clickFormat, .ctx_arg = self });
-            bx += action_w[1] + btn_gap;
-        }
-        if (shown >= 3) {
-            ui.draw.setCursorPos(.{ .x = bx, .y = btn_y });
-            _ = ui.Button(.{ .ctx = ctx, .id = "undo", .text = action_text[2], .variant = .ghost, .on_click = clickUndo, .ctx_arg = self });
-            bx += action_w[2] + btn_gap;
-        }
-        if (shown >= 4) {
-            ui.draw.setCursorPos(.{ .x = bx, .y = btn_y });
-            _ = ui.Button(.{ .ctx = ctx, .id = "redo", .text = action_text[3], .variant = .ghost, .on_click = clickRedo, .ctx_arg = self });
+        if (show_actions) {
+            var bx = local.x + avail.x - m.panel_pad() - actions_total;
+            const btn_y = local.y + (header_h - act_w) * 0.5;
+            const actions = [_]struct { id: []const u8, icon: ui.Icon, tip: []const u8, cb: *const fn (?*anyopaque) void }{
+                .{ .id = "save", .icon = .save, .tip = "Save (Ctrl+S)", .cb = clickSave },
+                .{ .id = "format", .icon = .gear, .tip = "Format document", .cb = clickFormat },
+                .{ .id = "undo", .icon = .undo, .tip = "Undo (Ctrl+Z)", .cb = clickUndo },
+                .{ .id = "redo", .icon = .redo, .tip = "Redo (Ctrl+Y)", .cb = clickRedo },
+            };
+            for (actions) |a| {
+                ui.draw.setCursorPos(.{ .x = bx, .y = btn_y });
+                _ = ui.button.icon(.{
+                    .ctx = ctx,
+                    .id = a.id,
+                    .icon = a.icon,
+                    .tooltip = a.tip,
+                    .on_click = a.cb,
+                    .ctx_arg = self,
+                });
+                bx += act_w + act_gap;
+            }
         }
 
         // ── Find / replace strip ───────────────────────────────────────────
@@ -1130,25 +1108,39 @@ pub const Pane = struct {
         // ── Footer ─────────────────────────────────────────────────────────
         const fy = code_screen_y + code_h;
         const foot = ui.draw.rect(origin.x, fy, origin.x + avail.x, fy + footer_h);
-        list.rect(foot, t.colors.surface, 0);
+        list.rect(foot, t.colors.surface_hi, 0);
         list.separator(ui.draw.rect(foot.min.x, foot.min.y, foot.max.x, foot.min.y + 1), t.colors.border);
 
         const lc = self.buffer.lineColOfOffset(self.cursor.pos);
         const counts = self.diagCounts();
-        var problems_buf: [48]u8 = undefined;
-        const problems = std.fmt.bufPrint(&problems_buf, "{d} errors · {d} warnings (F8)", .{
+        var pos_buf: [96]u8 = undefined;
+        const pos = std.fmt.bufPrint(&pos_buf, "Ln {d}, Col {d}    Spaces: 4    UTF-8", .{
+            lc.line + 1, lc.col + 1,
+        }) catch "";
+        const pos_w = ui.draw.textSize(pos).x;
+        list.text(.{ .x = foot.max.x - pos_w - m.panel_pad(), .y = foot.min.y + 5 }, t.colors.text_faint, pos);
+
+        // Problems answer "is this file healthy" before the cursor position
+        // does, so they own the left edge. The old single grey line buried
+        // them between the notice and the line count.
+        var problems_buf: [64]u8 = undefined;
+        const problems = std.fmt.bufPrint(&problems_buf, "⊗ {d}   △ {d}", .{
             counts.errors, counts.warnings,
         }) catch "";
-        var sbuf: [320]u8 = undefined;
-        const status = if (self.notice.len > 0)
-            std.fmt.bufPrint(&sbuf, "{s}   ·   {s}   ·   Ln {d}, Col {d}   ·   {d} lines", .{
-                self.notice, problems, lc.line + 1, lc.col + 1, self.buffer.lineCount(),
-            }) catch ""
-        else
-            std.fmt.bufPrint(&sbuf, "{s}   ·   Ln {d}, Col {d}   ·   {d} lines   ·   {d} tokens", .{
-                problems, lc.line + 1, lc.col + 1, self.buffer.lineCount(), self.last_tokens,
-            }) catch "";
-        list.text(.{ .x = foot.min.x + m.panel_pad(), .y = foot.min.y + 5 }, t.colors.text_dim, status);
+        const problems_col = if (counts.errors > 0) t.colors.danger else if (counts.warnings > 0) t.colors.warning else t.colors.text_faint;
+        const left_limit = foot.max.x - pos_w - m.panel_pad() * 2 - 12;
+        list.pushClip(ui.draw.rect(foot.min.x, foot.min.y, left_limit, foot.max.y), true);
+        var lx = foot.min.x + m.panel_pad();
+        list.text(.{ .x = lx, .y = foot.min.y + 5 }, problems_col, problems);
+        lx += ui.draw.textSize(problems).x + m.gap() * 2;
+        if (self.notice.len > 0) {
+            list.text(.{ .x = lx, .y = foot.min.y + 5 }, t.colors.text_dim, self.notice);
+            lx += ui.draw.textSize(self.notice).x + m.gap() * 2;
+        }
+        var meta_buf: [64]u8 = undefined;
+        const meta = std.fmt.bufPrint(&meta_buf, "{d} lines   {d} tokens", .{ self.buffer.lineCount(), self.last_tokens }) catch "";
+        list.text(.{ .x = lx, .y = foot.min.y + 5 }, t.colors.text_faint, meta);
+        list.popClip();
 
         // Still inside the window: see the note on `last_draw_cmds`.
         self.last_draw_cmds = ctx.drawCommands();

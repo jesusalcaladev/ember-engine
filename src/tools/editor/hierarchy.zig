@@ -129,6 +129,19 @@ fn iconOf(world: *ecs.World, e: Entity) ui.icons.Icon {
     return .object;
 }
 
+/// The tile colour behind the entity icon. A camera is accent, a script is
+/// warning, an emitter is success, everything else is the neutral cube. It is
+/// the Project panel's language applied to the scene: colour says the KIND,
+/// the icon says the THING.
+fn iconTint(ctx: *ui.Context, world: *ecs.World, e: Entity) ui.Rgba {
+    const c = ctx.theme.colors;
+    if (world.has(e, ecs.components.Camera2D)) return c.accent;
+    if (world.has(e, ecs.components.Script)) return c.warning;
+    if (world.has(e, ecs.components.Light2D)) return c.warning;
+    if (world.has(e, ecs.components.ParticleEmitter2D)) return c.success;
+    return c.text_dim;
+}
+
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     if (needle.len == 0) return true;
     if (needle.len > haystack.len) return false;
@@ -163,6 +176,14 @@ fn matchesChip(world: *ecs.World, e: Entity, chip: ed_mod.HierarchyFilter) bool 
 fn scrollBody(ctx: *ui.Context) void {
     const ed = drawing.?;
     const world = ed.world();
+    // A selection made outside this panel (the viewport, a creation, Quick
+    // Open) opens its ancestors and is scrolled into view exactly once.
+    const reveal = ed.reveal_selection;
+    if (reveal) {
+        if (ed.selection) |sel| {
+            if (world.isAlive(sel)) ed.openTreePath(sel);
+        }
+    }
 
     // The row id text: both parts of the handle, because the drop callback
     // reaches the TARGET through it (a row id that drops its generation
@@ -220,15 +241,31 @@ fn scrollBody(ctx: *ui.Context) void {
                 // would name a row that a subsequent undo could re-point.
                 .id = std.fmt.bufPrint(&id_buf, "e{d}g{d}", .{ e.index, e.generation }) catch "ent",
                 .label = label,
-                .icon = if (kids) (if (ed.treeOpen(e)) .chevron_down else .chevron_right) else iconOf(world, e),
+                // The entity's own icon is always the tile; folding is the
+                // arrow in front of it. The old row replaced one with the
+                // other, so a parent's cube disappeared when it had children.
+                .icon = iconOf(world, e),
+                .chevron = if (kids) ed.treeOpen(e) else null,
+                .icon_box = true,
+                .icon_tint = iconTint(ctx, world, e),
                 .depth = depth,
                 .selected = isSelected(ed, e),
-                .trailing = if (world.has(e, ecs.components.Sprite)) "sprite" else "",
                 .drag = .{ .kind = ed_mod.drag_kinds.entity, .data = &entity_bytes, .preview = label },
                 .drop = &drop_kinds,
             },
             .{ .ctx = ctx, .on_drop = onRowDrop },
         );
+
+        // The selection follows the viewport: a tree that scrolls away from
+        // the object the user just picked in the scene is a second, invisible
+        // selection. This scrolls the row into view once per external pick.
+        if (reveal) {
+            if (ed.selection) |sel| {
+                if (sel.index == e.index and sel.generation == e.generation) {
+                    cimgui.ember_ui_set_scroll_here_y(0.5);
+                }
+            }
+        }
 
         // Pick-parent mode: the click re-parents instead of selecting, and the
         // banner (drawn by `draw`) tells the user that is the deal.
@@ -247,33 +284,14 @@ fn scrollBody(ctx: *ui.Context) void {
         }
         if (r.activated) ed.beginRename(e);
 
-        // Fold chevron for parents, laid OVER the row's own icon cell: the row
-        // is already drawn, so the chevron is a small button stacked on top of
-        // its leftmost part — the topmost item wins the click, the row keeps
-        // its full-width selection fill, and both stay hit-testable. The
-        // layout cursor is saved and restored, because the next row's
-        // position is "wherever the previous one ended", not "wherever the
-        // chevron moved it".
-        if (kids) {
-            var after_row: [2]f32 = undefined;
-            cimgui.ember_ui_get_cursor_pos(&after_row);
-            const cx = r.rect.min.x + ctx.theme.metrics.pad_x() + @as(f32, @floatFromInt(depth)) * 16.0;
-            cimgui.ember_ui_set_cursor_pos(cx, r.rect.min.y);
-            cimgui.ember_ui_push_id_str(cimgui.textLit("fold##"));
-            _ = cimgui.ember_ui_push_id_int(@intCast(e.index));
-            if (cimgui.ember_ui_invisible_button("chev", 16, r.rect.max.y - r.rect.min.y, 0) != 0) {
-                ed.toggleTree(e);
-            }
-            cimgui.ember_ui_pop_id();
-            cimgui.ember_ui_pop_id();
-            cimgui.ember_ui_set_cursor_pos(after_row[0], after_row[1]);
-        }
+        if (r.chevron_clicked) ed.toggleTree(e);
         shown += 1;
     }
 
     if (shown == 0) {
         ui.text.caption(ctx, if (world.entityCount() == 0) "the scene is empty" else "no entity matches the filter");
     }
+    ed.reveal_selection = false;
 }
 
 /// Is this entity in the selection?
@@ -341,6 +359,11 @@ fn onRowDrop(arg: ?*anyopaque, row_id: []const u8, kind: []const u8, payload: []
         const ext = extOf(path);
         if (std.ascii.eqlIgnoreCase(ext, "zson")) {
             ed.openFile(path);
+        } else if (std.ascii.eqlIgnoreCase(ext, "lua")) {
+            // Unity's most-used gesture: drag a script onto a Game Object.
+            // The path is registered as a project behaviour and becomes this
+            // entity's `Script` component in `preFrame`.
+            ed.requestAttachScript(path, target);
         } else if (isImageExt(ext)) {
             ed.requestSpawnSpriteUnder(path, target);
         } else {
@@ -367,54 +390,56 @@ pub fn draw(ed: *Editor, ctx: *ui.Context) void {
     const world = ed.world();
     buildChildMarks(world);
 
-    // Toolbar. Icons only: the panel is 260px wide and "Create Entity" as a
-    // caption is a third of it. Two-pixel gaps made five icons read as one
-    // smeared glyph; a full spacing step gives each control its own hit area.
+    // Toolbar: ONE create button, one overflow menu, one filter. The old row
+    // was five icons plus a count plus five filter chips, which is a control
+    // panel, not a hierarchy — and the panel header already shows the count.
     const gap = ctx.theme.metrics.gap();
-    if (ui.button.icon(.{ .ctx = ctx, .id = "h.create", .icon = .plus, .variant = .ghost, .tooltip = "Create entity" })) {
+    if (ui.button.icon(.{ .ctx = ctx, .id = "h.create", .icon = .plus, .variant = .primary, .tooltip = "Create entity" })) {
         ed.requestCreate();
     }
     ui.cimgui.ember_ui_same_line(0, gap);
-    if (ui.button.icon(.{ .ctx = ctx, .id = "h.dup", .icon = .copy, .variant = .ghost, .tooltip = "Duplicate (Ctrl+D)" })) {
-        ed.requestDuplicate();
+    if (ui.button.icon(.{ .ctx = ctx, .id = "h.more", .icon = .dots, .variant = .icon, .tooltip = "Hierarchy actions" })) {
+        _ = cimgui.ember_ui_open_popup(cimgui.text("h.more.popup"));
     }
-    ui.cimgui.ember_ui_same_line(0, gap);
-    if (ui.button.icon(.{ .ctx = ctx, .id = "h.del", .icon = .trash, .variant = .ghost, .tooltip = "Delete (Del)" })) {
-        ed.requestDelete();
+    if (cimgui.ember_ui_begin_popup(cimgui.text("h.more.popup"), 0) != 0) {
+        var sel: c_int = 0;
+        cimgui.ember_ui_set_next_item_width(180);
+        if (cimgui.ember_ui_menu_item(cimgui.text("Duplicate"), cimgui.text("Ctrl+D"), &sel, 0) != 0) ed.requestDuplicate();
+        if (cimgui.ember_ui_menu_item(cimgui.text("Delete"), cimgui.text("Del"), &sel, 0) != 0) ed.requestDelete();
+        cimgui.ember_ui_separator();
+        if (cimgui.ember_ui_menu_item(cimgui.text("Expand All"), null, &sel, 0) != 0) ed.setAllTreeOpen(true);
+        if (cimgui.ember_ui_menu_item(cimgui.text("Collapse All"), null, &sel, 0) != 0) ed.setAllTreeOpen(false);
+        cimgui.ember_ui_separator();
+        if (cimgui.ember_ui_menu_item(cimgui.text("Frame Selection"), cimgui.text("F"), &sel, 0) != 0) {
+            ed.viewport.centerOnSelection(ed);
+        }
+        cimgui.ember_ui_end_popup();
     }
-    ui.cimgui.ember_ui_same_line(0, gap);
-    if (ui.button.icon(.{ .ctx = ctx, .id = "h.openall", .icon = .chevron_down, .variant = .icon, .tooltip = "Expand all" })) {
-        ed.setAllTreeOpen(true);
-    }
-    ui.cimgui.ember_ui_same_line(0, gap);
-    if (ui.button.icon(.{ .ctx = ctx, .id = "h.closeall", .icon = .chevron_right, .variant = .icon, .tooltip = "Collapse all" })) {
-        ed.setAllTreeOpen(false);
-    }
-    // The count is a readout, not another button: give it a wider berth than
-    // the controls so it does not look like a sixth icon.
-    ui.cimgui.ember_ui_same_line(0, gap * 2);
-    ui.text.caption(ctx, std.fmt.bufPrint(&count_buf, "{d} entities", .{world.entityCount()}) catch "");
 
-    // Component chips: one click filters the tree by what an entity HAS,
-    // which is the question a 4000-row ECS hierarchy actually gets asked.
-    const chips = [_]struct { label: []const u8, value: ed_mod.HierarchyFilter }{
-        .{ .label = "All", .value = .all },
-        .{ .label = "Camera", .value = .camera },
-        .{ .label = "Phys", .value = .physics },
-        .{ .label = "Script", .value = .script },
-        .{ .label = "FX", .value = .particles },
+    // The filter is a select, not five chips: the enum already has five names
+    // and a dropdown costs one line instead of a whole row.
+    ui.cimgui.ember_ui_same_line(0, gap);
+    var filter_index: usize = @intFromEnum(ed.hierarchy_filter);
+    const filter_opts = [_]ui.select.Option{
+        .{ .value = 0, .label = "All entities" },
+        .{ .value = 1, .label = "Cameras" },
+        .{ .value = 2, .label = "Physics" },
+        .{ .value = 3, .label = "Scripts" },
+        .{ .value = 4, .label = "Particles" },
     };
-    for (chips, 0..) |chip, ci| {
-        if (ci != 0) cimgui.ember_ui_same_line(0, gap);
-        if (ui.Button(.{
-            .ctx = ctx,
-            .id = std.fmt.bufPrint(&count_buf, "h.chip.{d}", .{ci}) catch "h.chip",
-            .text = chip.label,
-            .variant = if (ed.hierarchy_filter == chip.value) .primary else .ghost,
-        })) ed.hierarchy_filter = chip.value;
+    if (ui.select.select(.{
+        .ctx = ctx,
+        .id = "h.filter.kind",
+        .options = &filter_opts,
+        .selected = &filter_index,
+        .label_slot = 0,
+        .width = @max(ui.draw.contentAvail().x, 90),
+        .tooltip = "Show only entities with this component",
+    })) {
+        ed.hierarchy_filter = @enumFromInt(filter_index);
     }
 
-    ui.layout.space(ctx, 1);
+    ui.layout.space(ctx, 0.8);
     _ = ui.input.search(.{
         .ctx = ctx,
         .id = "h.filter",
@@ -446,15 +471,11 @@ pub fn draw(ed: *Editor, ctx: *ui.Context) void {
         cimgui.ember_ui_dummy(w, h);
     }
 
-    ui.layout.space(ctx, 1);
-    _ = ui.list.scrollable(ctx, "h.scroll", -22, scrollBody);
-
-    // The footer is a COUNT, not decoration: when a filter is active the user
-    // must be able to tell that the tree is shorter on purpose.
-    ui.text.caption(ctx, std.fmt.bufPrint(&count_buf, "{d} entities · filter: {s}", .{
-        world.entityCount(),
-        @tagName(ed.hierarchy_filter),
-    }) catch "entities");
+    ui.layout.space(ctx, 0.8);
+    // The list owns the rest of the panel. The old 22px footer repeated the
+    // entity count that the panel header already shows and the active filter
+    // that the select above already displays; two readouts for one fact read
+    // as two facts.
+    _ = ui.list.scrollable(ctx, "h.scroll", -1, scrollBody);
 }
 
-var count_buf: [40]u8 = undefined;

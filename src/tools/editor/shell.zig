@@ -240,6 +240,14 @@ fn dock(ctx: *ui.Context, id: []const u8, d: Dock, body: *const fn (ctx: *ui.Con
     var cols: c_int = 0;
     cimgui.ember_ui_push_style_var_f(@intFromEnum(cimgui.StyleVar.WindowRounding), 0);
     vars += 1;
+    // Child windows inherit the THEME's rounding (6px) unless a dock says
+    // otherwise. A scrollable list or a split pane inside a square dock then
+    // paints a rounded, darker blob over the square surface — the "black egg"
+    // that shows up in the seam between the file browser and the inspector.
+    // Children of a dock are part of the same panel: square corners, same
+    // surface colour, no hole in the layout.
+    cimgui.ember_ui_push_style_var_f(@intFromEnum(cimgui.StyleVar.ChildRounding), 0);
+    vars += 1;
     if (d.pad) |p| {
         cimgui.ember_ui_push_style_var_v2(@intFromEnum(cimgui.StyleVar.WindowPadding), p[0], p[1]);
         vars += 1;
@@ -249,6 +257,13 @@ fn dock(ctx: *ui.Context, id: []const u8, d: Dock, body: *const fn (ctx: *ui.Con
         // is the scene, which has nothing to do with the docks' colour.
         cimgui.ember_ui_push_style_color(
             @intFromEnum(cimgui.Col.WindowBg),
+            @intCast(t.colors.surface.pack()),
+        );
+        cols += 1;
+        // Without this, an empty child region falls back to ImGui's ChildBg —
+        // pure black — and reads as a missing panel rather than an empty one.
+        cimgui.ember_ui_push_style_color(
+            @intFromEnum(cimgui.Col.ChildBg),
             @intCast(t.colors.surface.pack()),
         );
         cols += 1;
@@ -812,49 +827,79 @@ fn drawPane(ctx: *ui.Context) void {
         return;
     }
 
-    // VSCode-style document tabs. The label is the basename; the full path is
-    // the tooltip, because two `player.lua` files in different folders are
-    // different documents and a designer must be able to tell them apart.
+    // ── Document tabs ─────────────────────────────────────────────────────
+    // A tab is ONE surface: icon, filename, dirty dot and close live inside
+    // the same rectangle, the active tab shares the editor's background and
+    // carries a 2px accent rule on top — the VSCode shape. The previous strip
+    // was a primary button plus a separate close button floating next to it,
+    // which read as two unrelated controls and doubled the width per document.
+    const t = &ctx.theme;
+    const tab_h: f32 = 30.0;
+    const bar_origin = ui.draw.cursorScreenPos();
+    const bar_local = ui.draw.cursorPos();
+    const bar_w = ui.draw.contentAvail().x;
+    const tab_list = ui.draw.itemList();
+    const bar = ui.draw.rect(bar_origin.x, bar_origin.y, bar_origin.x + bar_w, bar_origin.y + tab_h);
+    tab_list.rect(bar, t.colors.surface, 0);
+    tab_list.separator(ui.draw.rect(bar.min.x, bar.max.y - 1, bar.max.x, bar.max.y), t.colors.border);
+
     var tab_rects: [ed_mod.max_panes]cimgui.Rect = undefined;
+    var tab_x = bar_origin.x;
     var i: usize = 0;
     while (i < ed.pane_count) : (i += 1) {
         const pane = ed.pane_slots[i] orelse continue;
-        if (i != 0) cimgui.ember_ui_same_line(0, ctx.theme.metrics.gap());
         var label_buf: [96]u8 = undefined;
-        var dirty_buf: [112]u8 = undefined;
         var id_buf: [32]u8 = undefined;
         var close_buf: [32]u8 = undefined;
         const base_label = if (pane.path.len > 0)
             std.fs.path.basename(pane.path)
         else
-            std.fmt.bufPrint(&label_buf, "Document {d}", .{i + 1}) catch "Document";
-        // An unsaved document says so ON ITS TAB. Requiring the user to look at
-        // the header to notice the asterisk is how edits get lost.
-        const label = if (pane.buffer.isDirty())
-            std.fmt.bufPrint(&dirty_buf, "{s} *", .{base_label}) catch base_label
-        else
-            base_label;
-        if (ui.Button(.{
-            .ctx = ctx,
-            .id = std.fmt.bufPrint(&id_buf, "doc.tab.{d}", .{i}) catch "doc.tab",
-            .text = label,
-            .icon = .file,
-            .variant = if (i == ed.active_pane) .primary else .ghost,
-            .tooltip = if (pane.path.len > 0) pane.path else "unsaved document",
-        })) {
+            std.fmt.bufPrint(&label_buf, "Untitled-{d}", .{i + 1}) catch "Untitled";
+        const label_w = @min(ui.draw.textSize(base_label).x, 168.0);
+        const dirty = pane.buffer.isDirty();
+        const w = label_w + 52 + (if (dirty) @as(f32, 10) else 0);
+        if (tab_x + w > bar_origin.x + bar_w and i != 0) break; // no room; tabs scroll later
+
+        const r = ui.draw.rect(tab_x, bar_origin.y, tab_x + w, bar_origin.y + tab_h - 1);
+        const active = i == ed.active_pane;
+        const hovered = ctx.window.input.mouse.x >= r.min.x and ctx.window.input.mouse.x <= r.max.x and
+            ctx.window.input.mouse.y >= r.min.y and ctx.window.input.mouse.y <= r.max.y;
+        tab_list.rect(r, if (active) t.colors.bg else if (hovered) t.colors.surface_hi else t.colors.surface, 0);
+        if (active) {
+            tab_list.rect(ui.draw.rect(r.min.x, r.min.y, r.max.x, r.min.y + 2), t.colors.accent, 0);
+        } else {
+            tab_list.separator(ui.draw.rect(r.max.x - 1, r.min.y + 6, r.max.x, r.max.y - 6), t.colors.border);
+        }
+
+        tab_list.pushClip(r, true);
+        ui.icons.render(tab_list, .file, .{ .x = r.min.x + 10, .y = r.min.y + (tab_h - 14) * 0.5 }, if (active) t.colors.accent_text else t.colors.text_faint, 12, 0);
+        tab_list.text(.{ .x = r.min.x + 28, .y = r.min.y + (tab_h - 16) * 0.5 }, if (active) t.colors.text else t.colors.text_dim, base_label);
+        if (dirty) {
+            const dx = @min(r.min.x + 28 + ui.draw.textSize(base_label).x + 6, r.max.x - 22);
+            tab_list.circle(.{ .x = dx + 3, .y = r.min.y + tab_h * 0.5 }, 3.0, t.colors.accent_text);
+        }
+        tab_list.popClip();
+
+        // The tab's hit area and the close hit area are siblings, not nested:
+        // the close button is submitted over the last 22px of the tab.
+        ui.draw.setCursorPos(.{ .x = tab_x, .y = bar_origin.y });
+        const hit = ui.widget.submit(ui.cimgui.text(std.fmt.bufPrint(&id_buf, "doc.tab.{d}", .{i}) catch "doc.tab"), w - 24, tab_h - 1, false);
+        if (hit.clicked) {
             ed.active_pane = i;
             ed.pane = pane;
             if (ed.split) ed.split_left = i;
         }
-        tab_rects[i] = ui.draw.itemRect();
-        cimgui.ember_ui_same_line(0, ctx.theme.metrics.gap());
+        ui.draw.setCursorPos(.{ .x = bar_local.x + (tab_x - bar_origin.x) + w - 22, .y = bar_local.y + 5 });
         if (ui.button.icon(.{
             .ctx = ctx,
             .id = std.fmt.bufPrint(&close_buf, "doc.close.{d}", .{i}) catch "doc.close",
             .icon = .close,
-            .variant = .icon,
-            .tooltip = "Close document (Ctrl+W)",
+            .width = 18,
+            .height = 20,
+            .tooltip = "Close (Ctrl+W)",
         })) ed.requestClosePane(i);
+        tab_rects[i] = r;
+        tab_x += w;
     }
 
     // ── Drag to reorder ────────────────────────────────────────────────────
@@ -937,10 +982,11 @@ fn drawPane(ctx: *ui.Context) void {
     ui.cimgui.ember_ui_pop_id();
 
     // A visible seam. Without it two code views read as one document with a
-    // mysterious gap in the middle.
-    const list = ui.draw.itemList();
+    // mysterious gap in the middle. The tab strip above took its own list
+    // (`tab_list`); this one is for the seam at the END of the same window.
+    const seam_list = ui.draw.itemList();
     const sx = area.x + half_w + gap * 0.5;
-    list.rect(ui.draw.rect(sx - 1, area.y, sx + 1, area.y + avail.y), ctx.theme.colors.border_strong, 0);
+    seam_list.rect(ui.draw.rect(sx - 1, area.y, sx + 1, area.y + avail.y), ctx.theme.colors.border_strong, 0);
 }
 
 /// A panel's own title. Pinned docks have no ImGui title bar, so without this
@@ -1256,6 +1302,19 @@ pub fn draw(ed: *Editor, ctx: *ui.Context, fb_w: u32, g: Geometry) void {
         });
     }
 
+    // ── New Behaviour Script ─────────────────────────────────────────────
+    if (ed.new_script_open) {
+        ui.Modal(.{
+            .ctx = ctx,
+            .id = "new_script",
+            .title = "New Behaviour Script",
+            .width = 400,
+            .open = &ed.new_script_open,
+            .body = drawNewScriptBody,
+            .footer = drawNewScriptFooter,
+        });
+    }
+
     // ── Save As ───────────────────────────────────────────────────────────
     if (ed.save_as_open) {
         ui.Modal(.{
@@ -1444,6 +1503,34 @@ fn drawGameToolbar(ctx: *ui.Context) void {
     drawCenteredTransport(ctx, bar_w);
 }
 
+/// Is there room for one more control before the centred transport?
+///
+/// The strip is ONE row. A slider that does not fit must not be painted over
+/// Play: that is how a bare opacity pill ended up reading as a blue "0.42"
+/// glued to the Local button. Non-essential controls drop out first; the
+/// tools, the gizmo and the transport never do.
+fn toolbarRoom(ctx: *ui.Context, bar_w: f32, need: f32) bool {
+    const local = ui.draw.cursorPos();
+    const center_left = @max((bar_w - transport_w) * 0.5 - ctx.theme.metrics.gap() * 2, 0);
+    return local.x + need <= center_left;
+}
+
+/// A small, READ-ONLY badge (the "2D" projection label). A button that cannot
+/// be clicked is a lie; a badge says what is true about the scene.
+fn toolbarBadge(ctx: *ui.Context, label: []const u8, col: ui.Rgba) void {
+    const t = &ctx.theme;
+    const m = t.metrics;
+    const h = m.row_h();
+    const w = ui.draw.textSize(label).x + m.pad_x() * 2;
+    const p = ui.draw.cursorScreenPos();
+    const r = ui.draw.rect(p.x, p.y, p.x + w, p.y + h);
+    const list = ui.draw.windowList();
+    list.rect(r, t.colors.surface_hi, m.radius_sm());
+    list.rectOutline(r, t.colors.border, m.radius_sm(), 1);
+    list.text(.{ .x = p.x + m.pad_x(), .y = p.y + (h - 16) * 0.5 }, col, label);
+    cimgui.ember_ui_dummy(w, h);
+}
+
 /// A thin rule between toolbar groups. The whole point of grouping is that the
 /// eye can find a tool without reading every icon; a bigger gap alone is easy
 /// to miss when the strip is busy.
@@ -1468,7 +1555,8 @@ fn toolbarDivider(ctx: *ui.Context) void {
 fn drawSceneToolbar(ctx: *ui.Context) void {
     const ed = ed_mod.active.?;
     const vp = &ed.viewport;
-    const gap = ctx.theme.metrics.gap();
+    const t = &ctx.theme;
+    const gap = t.metrics.gap();
     // Captured before the tools consume the row: the transport is centred in
     // the BAR, not in whatever space the last button happened to leave.
     const bar_w = ui.draw.contentAvail().x;
@@ -1492,33 +1580,41 @@ fn drawSceneToolbar(ctx: *ui.Context) void {
     // 3. How is the scene shown?
     if (ui.button.icon(.{ .ctx = ctx, .id = "tb.grid", .icon = .grid, .variant = if (vp.show_grid) .primary else .ghost, .tooltip = "Show grid" })) vp.show_grid = !vp.show_grid;
     cimgui.ember_ui_same_line(0, gap);
-    // The opacity slider used to live in a HUD the frame loop no longer draws,
-    // leaving a real render setting with no UI. It belongs next to the toggle.
-    _ = ui.input.slider(.{
-        .ctx = ctx,
-        .id = "tb.grid.opacity",
-        .value = &vp.grid_opacity,
-        .min = 0,
-        .max = 1,
-        .format = "%.2f",
-        .label_slot = 0,
-        .width = 72,
-    });
-    cimgui.ember_ui_same_line(0, gap * 2);
+    // The opacity slider used to be an unlabelled 72px pill: on screen it read
+    // as a blue "0.42" stuck to Local, which looks like a decoration, not a
+    // setting. Give it a label and a fixed slot, and make it the FIRST thing
+    // to drop when the window is too narrow for it and the transport.
+    if (toolbarRoom(ctx, bar_w, 116)) {
+        ui.text.caption(ctx, "Grid");
+        cimgui.ember_ui_same_line(0, gap);
+        _ = ui.input.slider(.{
+            .ctx = ctx,
+            .id = "tb.grid.opacity",
+            .value = &vp.grid_opacity,
+            .min = 0,
+            .max = 1,
+            .format = "%.2f",
+            .label_slot = 0,
+            .width = 72,
+        });
+        cimgui.ember_ui_same_line(0, gap);
+    }
+    toolbarDivider(ctx);
 
-    // Local/Global changes how the move gizmo interprets its axes.
-    const space_label: []const u8 = if (ed.transform_space == .local) "Local" else "Global";
-    if (ui.Button(.{
-        .ctx = ctx,
-        .id = "tb.space",
-        .text = space_label,
-        .variant = .secondary,
-        .tooltip = "Local axes (object) / Global axes (world)",
-    })) ed.transform_space = if (ed.transform_space == .local) .global else .local;
-    cimgui.ember_ui_same_line(0, gap * 2);
-
-    // A badge, not a switch: the engine is 2D and a dead toggle would be a lie.
-    ui.text.caption(ctx, "2D");
+    // 4. Transform space and projection. Local/Global changes how the move
+    // gizmo interprets its axes; "2D" is a fact about the engine, not a toggle.
+    if (toolbarRoom(ctx, bar_w, 108)) {
+        const space_label: []const u8 = if (ed.transform_space == .local) "Local" else "Global";
+        if (ui.Button(.{
+            .ctx = ctx,
+            .id = "tb.space",
+            .text = space_label,
+            .variant = .secondary,
+            .tooltip = "Local axes (object) / Global axes (world)",
+        })) ed.transform_space = if (ed.transform_space == .local) .global else .local;
+        cimgui.ember_ui_same_line(0, gap);
+        toolbarBadge(ctx, "2D", t.colors.text_dim);
+    }
 
     // Lighting used to have a button here too. It is a tab in the Inspector
     // header now; two entry points for one state is one too many, and dropping
@@ -1547,6 +1643,16 @@ fn drawCenteredTransport(ctx: *ui.Context, bar_w: f32) void {
 fn drawTransport(ctx: *ui.Context) void {
     const ed = ed_mod.active.?;
     const t = &ctx.theme;
+    const m = t.metrics;
+
+    // One grouped surface, so the three controls read as ONE transport rather
+    // than three icons that happen to be neighbours. Without it the green and
+    // red float on the toolbar and the eye has to find the group every time.
+    const p = ui.draw.cursorScreenPos();
+    const bg = ui.draw.rect(p.x - 4, p.y - 1, p.x + transport_w, p.y + m.row_h() + 2);
+    const bg_list = ui.draw.windowList();
+    bg_list.rect(bg, t.colors.surface_hi, m.radius_sm());
+    bg_list.rectOutline(bg, t.colors.border, m.radius_sm(), 1);
 
     const play_icon: ui.Icon = if (ed.play == .playing) .pause else .play;
     const play_col = if (ed.play == .playing) t.colors.warning else t.colors.play;
@@ -2240,12 +2346,63 @@ fn drawComponentPickerBody(ctx: *ui.Context) void {
 
     var buf: [96]u8 = undefined;
     const name = if (world.get(e, ecs.components.Name)) |n| n.slice() else "entity";
-    ui.text.caption(ctx, std.fmt.bufPrint(&buf, "add a component to {s}", .{name}) catch "add a component");
-    ui.layout.space(ctx, 1);
+    ui.text.caption(ctx, std.fmt.bufPrint(&buf, "add to {s}", .{name}) catch "add a component");
+    _ = ui.input.search(.{
+        .ctx = ctx,
+        .id = "picker.search",
+        .buf = &ed.component_picker_query,
+        .capacity = @intCast(ed.component_picker_query.len),
+        .placeholder = "Search components and scripts…",
+    });
+    ui.layout.space(ctx, 0.6);
+    const query = std.mem.sliceTo(&ed.component_picker_query, 0);
 
+    // ── Scripts ─────────────────────────────────────────────────────────
+    // A behaviour is what a user means when they say "add logic to this
+    // object", so scripts are the FIRST section, not a footnote below 28
+    // components. The rows are the project's Lua files; the path becomes a
+    // behaviour index when it is attached.
+    ui.text.caption(ctx, "Scripts");
+    if (ui.Button(.{
+        .ctx = ctx,
+        .id = "picker.script.new",
+        .text = "New Script…",
+        .icon = .plus,
+        .variant = .primary,
+        .width = @max(ui.draw.contentAvail().x, 1),
+    })) {
+        ed.requestNewScript("scripts", e);
+        ed.component_picker_open = false;
+    }
+    var scripts: usize = 0;
+    for (ed.quick_files.items[0..ed.quick_len]) |entry| {
+        const path = std.mem.sliceTo(&entry, 0);
+        if (!containsFold(path, query)) continue;
+        var id_buf: [200]u8 = undefined;
+        if (ui.Button(.{
+            .ctx = ctx,
+            .id = std.fmt.bufPrint(&id_buf, "picker.script.{s}", .{path}) catch "picker.script",
+            .text = std.fs.path.basename(path),
+            .icon = .gear,
+            .variant = .ghost,
+            .width = @max(ui.draw.contentAvail().x, 1),
+            .tooltip = path,
+        })) {
+            ed.requestAttachScript(path, e);
+            ed.component_picker_open = false;
+        }
+        scripts += 1;
+    }
+    if (scripts == 0 and query.len == 0) {
+        ui.text.caption(ctx, "no scripts yet — New Script creates one in scripts/");
+    }
+
+    ui.cimgui.ember_ui_separator();
+    ui.text.caption(ctx, "Components");
     var listed: usize = 0;
     inline for (ecs.components.entries, 0..) |entry, i| {
-        if (!world.has(e, entry.type)) {
+        if (comptime entry.type == ecs.components.Name) continue;
+        if (!world.has(e, entry.type) and containsFold(entry.name, query)) {
             if (ui.Button(.{
                 .ctx = ctx,
                 .id = entry.name,
@@ -2259,5 +2416,52 @@ fn drawComponentPickerBody(ctx: *ui.Context) void {
             listed += 1;
         }
     }
-    if (listed == 0) ui.text.caption(ctx, "every component is already present");
+    if (listed == 0) {
+        ui.text.caption(ctx, if (query.len == 0) "every component is already present" else "no component matches");
+    }
+}
+
+/// The New Behaviour Script dialog. The file is not written here; the Create
+/// button queues that work for `preFrame` (a frame may not touch the disk),
+/// which is also why the dialog closes immediately on Create.
+fn drawNewScriptBody(ctx: *ui.Context) void {
+    const ed = ed_mod.active.?;
+    var dir_buf: [200]u8 = undefined;
+    ui.text.caption(ctx, std.fmt.bufPrint(&dir_buf, "Creates a Lua behaviour in {s}/", .{ed.newScriptDir()}) catch "Creates a Lua behaviour");
+    ui.layout.space(ctx, 0.6);
+    _ = ui.input.textField(.{
+        .ctx = ctx,
+        .id = "new_script.name",
+        .buf = &ed.new_script_name,
+        .capacity = @intCast(ed.new_script_name.len - 1),
+        .placeholder = "PlayerController",
+        .width = @max(ui.draw.contentAvail().x - 4, 1),
+        .on_enter = onNewScriptEnter,
+        .ctx_arg = ed,
+    });
+    ui.text.caption(ctx, "letters, digits and underscores; the .lua extension is added");
+    ui.text.caption(ctx, "the new script is declared in project.config and attached to the selection");
+}
+
+fn onNewScriptEnter(arg: ?*anyopaque) void {
+    const ed: *ed_mod.Editor = @ptrCast(@alignCast(arg orelse return));
+    ed.beginCreateScript();
+}
+
+fn drawNewScriptFooter(ctx: *ui.Context) void {
+    const ed = ed_mod.active.?;
+    if (ui.Button(.{
+        .ctx = ctx,
+        .id = "new_script.create",
+        .text = "Create and Attach",
+        .icon = .plus,
+        .variant = .primary,
+    })) ed.beginCreateScript();
+    ui.cimgui.ember_ui_same_line(0, ctx.theme.metrics.gap());
+    if (ui.Button(.{
+        .ctx = ctx,
+        .id = "new_script.cancel",
+        .text = "Cancel",
+        .variant = .ghost,
+    })) ed.new_script_open = false;
 }
