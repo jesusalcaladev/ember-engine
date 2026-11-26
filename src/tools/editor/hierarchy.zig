@@ -281,6 +281,12 @@ fn scrollBody(ctx: *ui.Context) void {
 /// The whole SET, not just the current object: a multi-selection the
 /// hierarchy does not show is a multi-selection the user cannot see.
 fn isSelected(ed: *Editor, e: Entity) bool {
+    // The current object is written on click; the SET is applied to the model
+    // later in preFrame. Considering both means the row highlights in the same
+    // frame the inspector and the gizmo react, not one frame later.
+    if (ed.selection) |current| {
+        if (current.index == e.index and current.generation == e.generation) return true;
+    }
     return ed.isSelected(e);
 }
 

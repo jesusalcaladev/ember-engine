@@ -244,7 +244,9 @@ pub const Model = struct {
 
     pub fn addSelection(self: *Model, entity: Entity) !void {
         for (self.selection.items) |e| {
-            if (e.index == entity.index) return;
+            // A despawn/respawn reuses the slot with a NEW generation. Matching
+            // on index alone silently dropped a Ctrl+click on the new entity.
+            if (e.index == entity.index and e.generation == entity.generation) return;
         }
         try self.selection.append(self.allocator, entity);
     }

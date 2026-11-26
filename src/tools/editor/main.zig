@@ -127,6 +127,8 @@ fn applyDisplayConfig(ed: *editor_state.Editor, cfg: ?*project.config.Config) vo
 /// The editor has no ECS signal bus yet, but sound events should not vanish:
 /// they go to the console, which is where a designer looks when a cue does not
 /// fire. Draining still keeps the ring empty and lets voices finish.
+const FadeSignal = struct { amount: f32 = 0 };
+
 fn audioEventToConsole(ctx: ?*anyopaque, kind: engine.audio.events.Kind, _: engine.audio.events.SoundSignal) void {
     const ed: *editor_state.Editor = @ptrCast(@alignCast(ctx orelse return));
     ed.log(.info, "audio: {s}", .{engine.audio.events.signalName(kind)});
@@ -1392,6 +1394,15 @@ pub fn main(init: std.process.Init) !void {
 
         // Fader
         fader.update(real_dt);
+        if (fader.just_finished) {
+            // Same contract as the runtime: a finished fade is one event, so a
+            // behavior can swap the level at the exact moment the screen is
+            // clear instead of one frame later.
+            timer_bridge.fire("scene_faded");
+            if (world.signals.hasListeners("scene_faded")) {
+                world.signals.emit(FadeSignal, "scene_faded", .{ .amount = fader.amount });
+            }
+        }
 
         // Compose. `endScene` is what resolves the scene (SMAA included) into
         // the swapchain, so everything that has to appear ON TOP of it must be
