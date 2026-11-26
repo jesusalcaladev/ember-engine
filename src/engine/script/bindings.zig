@@ -19,8 +19,9 @@
 //!   that Lua copies once (unavoidable at the boundary); it does not format.
 //!
 //! Metadata discipline: `registerAll` ends with `metadata.assertAllDocumented`,
-//! so a binding added here without a `metadata.bindings` entry is a compile
-//! error (ROADMAP M3: "no metadata → the binding does not merge").
+//! so a binding added here without a `metadata.bindings` entry — or an entry
+//! left behind for a binding deleted here — is a compile error (ROADMAP M3:
+//! "no metadata → the binding does not merge", and its reverse).
 
 const std = @import("std");
 const lua = @import("luajit.zig");
@@ -28,6 +29,7 @@ const lua = @import("luajit.zig");
 // `script_mod.addImport("api_meta", ...)`.
 const metadata = @import("api_meta");
 const context_mod = @import("context.zig");
+const Entity = context_mod.Entity;
 const tween_mod = @import("tween.zig");
 const nav_mod = @import("nav.zig");
 const fields_mod = @import("fields.zig");
@@ -92,7 +94,7 @@ fn entityOf(L: ?*lua_State, self_idx: i32) ?context_mod.Entity {
     // entity of a world is bits 0, i.e. a NULL pointer, which Lua cannot
     // hand back as light userdata).
     const biased: u64 = @intFromPtr(ud.?);
-    return @bitCast(biased - entity_bias);
+    return Entity.fromBits(biased - entity_bias);
 }
 
 /// Bias added to a handle's bits before storing them as light userdata.
@@ -101,7 +103,7 @@ const entity_bias: u64 = 1;
 /// Stamps the entity handle into the `self` table on top of the stack and pops
 /// nothing (the caller refs the table afterwards).
 fn stampEntity(L: ?*lua_State, entity: context_mod.Entity) void {
-    const bits: u64 = @bitCast(entity);
+    const bits: u64 = Entity.toBits(entity);
     lua.lua_pushlightuserdata(L, @ptrFromInt(bits + entity_bias));
     lua.setField(L, -2, entity_key);
 }
@@ -1254,7 +1256,7 @@ fn lua_noise_ridged(L: ?*lua_State) callconv(.c) c_int {
 /// actor in a plain field (see `actor.from_entity`).
 fn lua_actor_entity_bits(L: ?*lua_State) callconv(.c) c_int {
     const e = entityOf(L, 1) orelse return 0;
-    lua.lua_pushinteger(L, @intCast(@as(u64, @bitCast(e))));
+    lua.lua_pushinteger(L, @intCast(Entity.toBits(e)));
     return 1;
 }
 
@@ -1267,7 +1269,7 @@ fn lua_actor_entity_bits(L: ?*lua_State) callconv(.c) c_int {
 fn lua_actor_from_entity(L: ?*lua_State) callconv(.c) c_int {
     const ctx = ctxOf(L);
     const bits: u64 = @bitCast(lua.toInteger(L, 1));
-    const e: context_mod.Entity = @bitCast(bits);
+    const e = Entity.fromBits(bits);
     if (!ctx.world.isAlive(e)) {
         lua.pushNil(L);
         return 1;
@@ -1331,7 +1333,7 @@ fn lua_actor_spawn(L: ?*lua_State) callconv(.c) c_int {
     // The behavior, and its `start`.
     if (script_index != 0) {
         if (ctx.actor_hooks) |hooks| {
-            _ = hooks.attach(hooks.ctx, @bitCast(@as(u64, @bitCast(e))), script_index);
+            _ = hooks.attach(hooks.ctx, @bitCast(Entity.toBits(e)), script_index);
         }
     }
 
@@ -1372,7 +1374,7 @@ fn lua_actor_destroy(L: ?*lua_State) callconv(.c) c_int {
     const e = entityOf(L, 1) orelse return pushBool(L, false);
     if (!ctx.world.isAlive(e)) return pushBool(L, false);
     if (ctx.actor_hooks) |hooks| {
-        return pushBool(L, hooks.destroy(hooks.ctx, @bitCast(@as(u64, @bitCast(e)))));
+        return pushBool(L, hooks.destroy(hooks.ctx, @bitCast(Entity.toBits(e))));
     }
     // No behaviors wired: the entity still goes, and the solver body with it.
     if (ctx.physics) |sys| sys.removeEntity(ctx.world, e);
@@ -3478,7 +3480,6 @@ fn lua_environment_new(L: ?*lua_State) callconv(.c) c_int {
     return 0;
 }
 
-/// `environment.get_sky(self) -> r, g, b` — the sky's radiance.
 // ── M9: scene transitions (the fade) ──────────────────────────────────────────
 
 /// `scene.fade_out(duration, r, g, b)` — covers the screen with `color` over
@@ -3849,6 +3850,21 @@ fn lua_environment_set_tonemap(L: ?*lua_State) callconv(.c) c_int {
     return 0;
 }
 
+/// `environment.set_grade(self, vignette, grain, chromatic)` — the cinematic
+/// post grade. One binding for three dials: each is a float write on the same
+/// POD, and a gameplay script that grades a cutscene should not pay three
+/// Lua→C crossings for it (spec §2, the reason `actor.move_by` exists).
+/// All three default to 0 and are branched out in the composite shader.
+fn lua_environment_set_grade(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const e = entityOf(L, 1) orelse return 0;
+    const env: *Env = ctx.world.get(e, Env) orelse return 0;
+    env.vignette = lua.toF32(L, 2);
+    env.grain = lua.toF32(L, 3);
+    env.chromatic = lua.toF32(L, 4);
+    return 0;
+}
+
 /// `environment.set_fog(near, far, r, g, b)` — the cheapest depth cue a 2D game
 /// has. `far <= near` disables it, and that is the documented way to remove it
 /// rather than a special zero case.
@@ -3888,13 +3904,28 @@ fn lua_environment_get_fog(L: ?*lua_State) callconv(.c) c_int {
     return 2;
 }
 
+/// The inverse of `set_grade`: read back the three post dials so a script
+/// can assert its own grade, and the API acceptance suite can test the
+/// round-trip instead of merely checking that the setter did not fail.
+fn lua_environment_get_grade(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const e = entityOf(L, 1) orelse return 0;
+    const env: *Env = ctx.world.get(e, Env) orelse return 0;
+    lua.pushF32(L, env.vignette);
+    lua.pushF32(L, env.grain);
+    lua.pushF32(L, env.chromatic);
+    return 3;
+}
+
 const environment_regs = [_]luaL_Reg{
     .{ .name = "new", .func = lua_environment_new },
     .{ .name = "set_ambient", .func = lua_environment_set_ambient },
     .{ .name = "set_clear", .func = lua_environment_set_clear },
     .{ .name = "set_bloom", .func = lua_environment_set_bloom },
     .{ .name = "set_tonemap", .func = lua_environment_set_tonemap },
+    .{ .name = "set_grade", .func = lua_environment_set_grade },
     .{ .name = "set_fog", .func = lua_environment_set_fog },
+    .{ .name = "get_grade", .func = lua_environment_get_grade },
     .{ .name = "get_ambient", .func = lua_environment_get_ambient },
     .{ .name = "get_clear", .func = lua_environment_get_clear },
     .{ .name = "get_fog", .func = lua_environment_get_fog },
@@ -5827,6 +5858,40 @@ fn lua_audio_set_bus_send(L: ?*lua_State) callconv(.c) c_int {
     return 0;
 }
 
+/// `audio.set_bus_eq(bus, band, enabled, freq, q, gain_db)`. Bands are 1=low
+/// shelf, 2=peaking mid, 3=high shelf — the same three the mixer panel draws.
+/// Coefficients are designed by `Audio.setBusEq` on this (main) thread.
+fn lua_audio_set_bus_eq(L: ?*lua_State) callconv(.c) c_int {
+    const sys = audioOf(L) orelse return 0;
+    const id = busIdOf(L, 1) orelse return 0;
+    const band: usize = @intCast(std.math.clamp(lua.toInteger(L, 2), 1, @as(i64, audio_mod.eq.bands_per_bus)));
+    if (band == 0) return 0;
+    const kinds = [_]audio_mod.eq.BandKind{ .low_shelf, .peaking, .high_shelf };
+    sys.setBusEq(id, band - 1, .{
+        .kind = kinds[band - 1],
+        .enabled = lua.toBool(L, 3),
+        .freq_hz = lua.toF32(L, 4),
+        .q = lua.toF32(L, 5),
+        .gain_db = lua.toF32(L, 6),
+    });
+    return 0;
+}
+
+/// `audio.bus_eq(bus, band) -> enabled, freq, q, gain_db`. Reads the STORED band
+/// (what the UI shows), not the designed coefficients.
+fn lua_audio_bus_eq(L: ?*lua_State) callconv(.c) c_int {
+    const sys = audioOf(L) orelse return 0;
+    const id = busIdOf(L, 1) orelse return 0;
+    const band: usize = @intCast(std.math.clamp(lua.toInteger(L, 2), 1, @as(i64, audio_mod.eq.bands_per_bus)));
+    if (band == 0) return 0;
+    const b = sys.busEq(id, band - 1);
+    _ = pushBool(L, b.enabled);
+    lua.pushF32(L, b.freq_hz);
+    lua.pushF32(L, b.q);
+    lua.pushF32(L, b.gain_db);
+    return 4;
+}
+
 /// `audio.bus_gain(bus) -> number`. A missing name reads as 1 (full), which is
 /// what a project with no audio section wants.
 fn lua_audio_bus_gain(L: ?*lua_State) callconv(.c) c_int {
@@ -5927,6 +5992,8 @@ const audio_regs = [_]luaL_Reg{
     .{ .name = "set_listener", .func = lua_audio_set_listener },
     .{ .name = "solo_bus", .func = lua_audio_solo_bus },
     .{ .name = "set_bus_send", .func = lua_audio_set_bus_send },
+    .{ .name = "set_bus_eq", .func = lua_audio_set_bus_eq },
+    .{ .name = "bus_eq", .func = lua_audio_bus_eq },
     .{ .name = "bus_gain", .func = lua_audio_bus_gain },
     .{ .name = "set_bus_volume", .func = lua_audio_set_bus_volume },
     .{ .name = "mute_bus", .func = lua_audio_mute_bus },
@@ -6285,12 +6352,16 @@ fn lua_tilemap_set_tile(L: ?*lua_State) callconv(.c) c_int {
     const e = entityOf(L, 1) orelse return 0;
     const store = ctx.tilemap orelse return 0;
     const layer = tilemapLayer(ctx, e) orelse return 0;
+    const recipe = ctx.world.get(e, TileMapLayer) orelse return 0;
 
     const tile_x = tilemapCoord(L, 2);
     const tile_y = tilemapCoord(L, 3);
     const atlas_index = tilemapIndex(L, 4);
-    const flip_x = lua.getTop(L) >= 5 and lua.toBool(L, 5);
-    const flip_y = lua.getTop(L) >= 6 and lua.toBool(L, 6);
+    // An explicit argument still wins; omitting one falls back to the layer's
+    // default (set_default_flip). Without this, that binding would store a flag
+    // nothing ever read — the same phantom as a documented-only function.
+    const flip_x = if (lua.getTop(L) >= 5) lua.toBool(L, 5) else recipe.default_flip_x;
+    const flip_y = if (lua.getTop(L) >= 6) lua.toBool(L, 6) else recipe.default_flip_y;
 
     var tile = Tile{ .atlas_index = atlas_index };
     if (flip_x) tile.flags |= Tile.FlagFlipX;
@@ -6328,6 +6399,7 @@ fn lua_tilemap_fill_rect(L: ?*lua_State) callconv(.c) c_int {
     const e = entityOf(L, 1) orelse return 0;
     const store = ctx.tilemap orelse return 0;
     const layer = tilemapLayer(ctx, e) orelse return 0;
+    const recipe = ctx.world.get(e, TileMapLayer) orelse return 0;
 
     const x1 = tilemapCoord(L, 2);
     const y1 = tilemapCoord(L, 3);
@@ -6335,7 +6407,13 @@ fn lua_tilemap_fill_rect(L: ?*lua_State) callconv(.c) c_int {
     const y2 = tilemapCoord(L, 5);
     const atlas_index = tilemapIndex(L, 6);
 
-    store.fillRect(layer, x1, y1, x2, y2, .{ .atlas_index = atlas_index }) catch return 0;
+    // Same default-flip rule as set_tile: the layer's authored default rides
+    // along with the tile. `erase_rect` deliberately does NOT do this — an
+    // empty tile has no flip to default.
+    var tile = Tile{ .atlas_index = atlas_index };
+    if (recipe.default_flip_x) tile.flags |= Tile.FlagFlipX;
+    if (recipe.default_flip_y) tile.flags |= Tile.FlagFlipY;
+    store.fillRect(layer, x1, y1, x2, y2, tile) catch return 0;
     return 0;
 }
 
@@ -6416,6 +6494,74 @@ fn lua_tilemap_get_chunk_bounds(L: ?*lua_State) callconv(.c) c_int {
     return 4;
 }
 
+/// `tilemap.erase_rect(self, x1, y1, x2, y2)` — empties a rectangle of tiles ✓.
+///
+/// Atlas index 0 is the EMPTY tile ✓, so this is `fillRect` with an empty tile:
+/// the same dirty-bit/version path as every other paint, never a shortcut that
+/// forgets to invalidate a chunk ✓. `fillRect` already normalises corner order.
+fn lua_tilemap_erase_rect(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const e = entityOf(L, 1) orelse return 0;
+    const store = ctx.tilemap orelse return 0;
+    const layer = tilemapLayer(ctx, e) orelse return 0;
+
+    const x1 = tilemapCoord(L, 2);
+    const y1 = tilemapCoord(L, 3);
+    const x2 = tilemapCoord(L, 4);
+    const y2 = tilemapCoord(L, 5);
+
+    store.fillRect(layer, x1, y1, x2, y2, Tile{}) catch return 0;
+    return 0;
+}
+
+/// `tilemap.set_default_flip(self, flip_x, flip_y)` — defaults for new tiles ✓.
+///
+/// Stored on the component (the recipe) ✓, not on the store layer ✓: it is a
+/// property of how the layer is authored, and `set_tile`/`fill_rect` read it
+/// when the explicit flip arguments are omitted ✓.
+fn lua_tilemap_set_default_flip(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const e = entityOf(L, 1) orelse return 0;
+    const layer = ctx.world.get(e, TileMapLayer) orelse return 0;
+    layer.default_flip_x = lua.toBool(L, 2);
+    layer.default_flip_y = lua.toBool(L, 3);
+    return 0;
+}
+
+/// `tilemap.describe(self) -> table` — the layer's recipe, for an inspector ✓.
+///
+/// Flat keys matching the `TileMapLayer` field names, as `light.describe` and
+/// `sound.describe` do: a panel reads one field by name, not a nested path.
+/// An actor with no layer gets an EMPTY table, not nil ✓ — "has no layer" and
+/// "the call failed" must not look the same to a caller.
+fn lua_tilemap_describe(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const e = entityOf(L, 1) orelse return 0;
+    lua.lua_createtable(L, 0, 7);
+    const layer = ctx.world.get(e, TileMapLayer) orelse return 1;
+
+    const put = struct {
+        fn f(St: ?*lua_State, key: [:0]const u8, v: f32) void {
+            lua.lua_pushstring(St, key.ptr);
+            lua.pushF32(St, v);
+            lua.lua_rawset(St, -3);
+        }
+        fn b(St: ?*lua_State, key: [:0]const u8, v: bool) void {
+            lua.lua_pushstring(St, key.ptr);
+            lua.lua_pushboolean(St, @intFromBool(v));
+            lua.lua_rawset(St, -3);
+        }
+    };
+    put.f(L, "tileset_guid", @floatFromInt(layer.tileset_guid));
+    put.f(L, "layer", @floatFromInt(layer.layer));
+    put.f(L, "z_offset", layer.z_offset);
+    put.b(L, "physics_enabled", layer.physics_enabled);
+    put.f(L, "tile_size_override", layer.tile_size_override);
+    put.b(L, "default_flip_x", layer.default_flip_x);
+    put.b(L, "default_flip_y", layer.default_flip_y);
+    return 1;
+}
+
 /// Parses an asset GUID as the registry prints it: `asset_0123456789abcdef`.
 fn parseAssetGUID(hex: []const u8) u64 {
     if (!std.mem.startsWith(u8, hex, "asset_")) return 0;
@@ -6444,6 +6590,9 @@ const tilemap_regs = [_]luaL_Reg{
     .{ .name = "clear", .func = lua_tilemap_clear },
     .{ .name = "set_tile_size", .func = lua_tilemap_set_tile_size },
     .{ .name = "set_atlas", .func = lua_tilemap_set_atlas },
+    .{ .name = "erase_rect", .func = lua_tilemap_erase_rect },
+    .{ .name = "set_default_flip", .func = lua_tilemap_set_default_flip },
+    .{ .name = "describe", .func = lua_tilemap_describe },
     .{ .name = null, .func = null },
 };
 
@@ -6454,10 +6603,14 @@ const tilemap_regs = [_]luaL_Reg{
 /// The metadata gate runs here: `assertAllDocumented` is a comptime check that
 /// the exact set of names registered below all have a `metadata.bindings` entry
 /// (and vice versa). A new binding without metadata fails to compile.
-/// The authoritative list of what this file registers, as fully-qualified Lua
-/// names. ONE list, used twice: the comptime gate in `registerAll` (every name
-/// must be documented) and the stub generator. Adding a binding means adding
-/// one line here and one entry in `metadata.bindings`; nothing else can drift.
+/// The authoritative list of Lua-visible names that back the metadata, as
+/// fully-qualified Lua names. ONE list, used twice: the comptime gate in
+/// `registerAll` (which checks BOTH directions) and the module-table test.
+/// Almost every name is installed here by `installModule`; `actor.async` and
+/// `actor.wait` are the two exceptions — `behavior.zig` injects them into every
+/// behavior's `self` table, so they are real Lua methods but have no `luaL_Reg`.
+/// Adding a binding means adding one line here and one entry in
+/// `metadata.bindings`; nothing else can drift.
 pub const registered_names = [_][]const u8{
 
     // actor
@@ -6470,6 +6623,10 @@ pub const registered_names = [_][]const u8{
     "actor.distance_to_point",   "actor.distance_squared_to",
     "actor.is_within_radius",    "actor.is_within_radius_of_point",
     "actor.direction_to",        "actor.angle_to",
+    // Injected by behavior.zig into every `self` table, not installed through a
+    // luaL_Reg: they are still real Lua methods, so the reverse metadata gate
+    // needs their names here.
+    "actor.async",               "actor.wait",
     // math
     "math.clamp",                "math.min",
     "math.max",                  "math.abs",
@@ -6544,6 +6701,8 @@ pub const registered_names = [_][]const u8{
     "audio.set_listener",
     "audio.solo_bus",
     "audio.set_bus_send",
+    "audio.set_bus_eq",
+    "audio.bus_eq",
     "audio.bus_gain",
     "audio.set_bus_volume",
     "audio.mute_bus",
@@ -6561,18 +6720,6 @@ pub const registered_names = [_][]const u8{
     "sound.set_spread",
     "sound.is_playing",
     "sound.describe",
-    // M15 PARKED: TileMap names are disabled with the rest of the subsystem.
-    // "tilemap.set_tileset",
-    // "tilemap.set_tile",
-    // "tilemap.get_tile",
-    // "tilemap.fill_rect",
-    // "tilemap.erase_rect",
-    // "tilemap.set_layer",
-    // "tilemap.set_physics_enabled",
-    // "tilemap.set_tile_size",
-    // "tilemap.get_chunk_bounds",
-    // "tilemap.set_default_flip",
-    // "tilemap.describe",
     "render.set_view",
     "render.stats",
     "render.set_resident",
@@ -6581,7 +6728,9 @@ pub const registered_names = [_][]const u8{
     "environment.set_clear",
     "environment.set_bloom",
     "environment.set_tonemap",
+    "environment.set_grade",
     "environment.set_fog",
+    "environment.get_grade",
     "environment.get_ambient",
     "environment.get_clear",
     "environment.get_fog",
@@ -6606,17 +6755,23 @@ pub const registered_names = [_][]const u8{
     // M9: particles (the CPU pool)
     "particles.burst",
     // M15: the tilemap. The tiles live in the world's store ✓, so these
-    // calls paint the tiles the renderer draws ✓.
+    // calls paint the tiles the renderer draws ✓. All thirteen are installed
+    // by `installModule(L, ctx, "tilemap", &tilemap_regs)` below — there is no
+    // parked subset left, so do not reintroduce a commented-out name list here
+    // (the reverse metadata gate would reject it anyway).
     "tilemap.set_tileset",
     "tilemap.set_tile",
     "tilemap.get_tile",
     "tilemap.fill_rect",
+    "tilemap.erase_rect",
     "tilemap.clear",
     "tilemap.set_layer",
     "tilemap.set_tile_size",
     "tilemap.set_atlas",
+    "tilemap.set_default_flip",
     "tilemap.set_physics_enabled",
     "tilemap.get_chunk_bounds",
+    "tilemap.describe",
     "particles.set_backend",
     "particles.backend",
     "particles.stats",
@@ -6696,16 +6851,6 @@ pub const registered_names = [_][]const u8{
     "actor.set_linear_velocity",
     "actor.get_linear_velocity", "actor.apply_impulse",
     "actor.is_awake",
-    // M15 PARKED: TileMap bindings are disabled until the subsystem is finished
-    // (see the `//M15-PARKED` block above). Re-enable these names together with
-    // the block and the `installModule` call.
-    // "tilemap.set_tileset",
-    // "tilemap.set_tile",
-    // "tilemap.get_tile",
-    // "tilemap.fill_rect",
-    // "tilemap.set_layer",
-    // "tilemap.set_physics_enabled",
-    // "tilemap.get_chunk_bounds",
     // M4.5 — every one of these needs a `metadata.bindings` entry or
     // `assertAllDocumented` above fails to compile, which is the gate that keeps
     // the stubs, the help panel and the API from drifting apart.
@@ -6821,9 +6966,9 @@ pub const registered_names = [_][]const u8{
 };
 
 pub fn registerAll(L: ?*lua_State, ctx: *Context) void {
-    // The comptime gate: every name below must have a `metadata.bindings` entry
-    // (the reverse direction is checked where the list itself is checked, see
-    // `registered_names`' test).
+    // The comptime gate, BOTH directions: every name below must have a
+    // `metadata.bindings` entry, and every metadata entry must name one of these
+    // registered names (so a documented-but-deleted binding fails to compile).
     comptime metadata.assertAllDocumented(&registered_names);
 
     installModule(L, ctx, "actor", &actor_regs);
@@ -6871,7 +7016,8 @@ pub fn registerAll(L: ?*lua_State, ctx: *Context) void {
     // M8: the per-actor emitter. Beside `sprite` and `timer` because it is the
     // same kind of surface — methods on `self` over a plain-data component.
     installModule(L, ctx, "sound", &sound_regs);
-    // M15 PARKED: tilemap module disabled until the subsystem is finished.
+    // M15: the tilemap is installed — the tiles live in the world's store and
+    // the renderer draws them. See `tilemap_regs` for the full surface.
     installModule(L, ctx, "tilemap", &tilemap_regs);
 }
 
@@ -6923,7 +7069,7 @@ test "entity handle 0 round-trips through Lua light userdata" {
     lua.getField(state, -1, entity_key);
     const raw = lua.lua_topointer(state, -1);
     try testing.expect(raw != null); // the bias guarantees a non-null pointer
-    const restored: context_mod.Entity = @bitCast(@intFromPtr(raw.?) - entity_bias);
+    const restored = Entity.fromBits(@intFromPtr(raw.?) - entity_bias);
     try testing.expectEqual(zero.index, restored.index);
     try testing.expectEqual(zero.generation, restored.generation);
 
@@ -6944,7 +7090,7 @@ test "a non-zero handle round-trips through the same path" {
     lua.getField(state, -1, entity_key);
     const raw = lua.lua_topointer(state, -1);
     try testing.expect(raw != null);
-    const restored: context_mod.Entity = @bitCast(@intFromPtr(raw.?) - entity_bias);
+    const restored = Entity.fromBits(@intFromPtr(raw.?) - entity_bias);
     try testing.expectEqual(@as(u32, 12345), restored.index);
     try testing.expectEqual(@as(u32, 7), restored.generation);
 
@@ -7075,6 +7221,15 @@ test "every binding in a module table is in the registry" {
         .{ .module = "sound", .names = &.{
             "play", "stop", "set_volume", "set_pitch", "set_loop", "set_radius",
             "set_spread", "is_playing", "describe",
+        } },
+        // M15: the tilemap is installed unconditionally, so its whole surface
+        // belongs here — the three helpers that used to be documented-only
+        // (erase_rect, set_default_flip, describe) now have real C functions.
+        .{ .module = "tilemap", .names = &.{
+            "set_tileset", "set_tile", "get_tile", "fill_rect", "erase_rect",
+            "clear", "set_layer", "set_tile_size", "set_atlas",
+            "set_default_flip", "set_physics_enabled", "get_chunk_bounds",
+            "describe",
         } },
     };
 

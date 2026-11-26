@@ -5,147 +5,147 @@
 
 -- ── actor ──
 ---World-space position of this actor as x, y.
----@param self Actor 
+---@param self Actor
 ---@return number x in world units (pixels unless the game scales them)
 ---@return number y in world units
 function Actor:get_position() end
 
 ---Sets the world-space position of this actor.
----@param self Actor 
----@param x number 
----@param y number 
+---@param self Actor
+---@param x number
+---@param y number
 function Actor:set_position(x, y) end
 
 ---Moves the actor by a delta, relative to its current position.
----@param self Actor 
----@param dx number 
----@param dy number 
+---@param self Actor
+---@param dx number
+---@param dy number
 function Actor:translate(dx, dy) end
 
 ---Read-modify-write move: adds a delta to the actor's position in ONE call.
----@param self Actor 
----@param dx number 
----@param dy number 
+---@param self Actor
+---@param dx number
+---@param dy number
 function Actor:move_by(dx, dy) end
 
 ---Rotation of this actor in radians (clockwise on screen).
----@param self Actor 
+---@param self Actor
 ---@return number angle in radians
 function Actor:get_rotation() end
 
 ---Sets the rotation of this actor, in radians.
----@param self Actor 
+---@param self Actor
 ---@param radians number angle in radians (positive = clockwise on screen)
 function Actor:set_rotation(radians) end
 
 ---The Name component of this actor, or an empty string when it has none.
----@param self Actor 
+---@param self Actor
 ---@return string the actor's name, or empty string
 function Actor:get_name() end
 
 ---Queues a signal on this actor; listeners run on the next drain, in stable spawn order.
----@param self Actor 
+---@param self Actor
 ---@param event string signal name, matched by listeners on the same name
 function Actor:emit(event) end
 
 ---Half the sprite's extent: the half-width and half-height of what is drawn.
----@param self Actor 
+---@param self Actor
 ---@return number half width (0 if no Sprite component)
 ---@return number half height (0 if no Sprite component)
 function Actor:get_half_size() end
 
 ---Distance between this actor and another, in world units (pixels by default).
----@param self Actor 
+---@param self Actor
 ---@param other Actor any other behavior's self table
 ---@return number distance in world units
 function Actor:distance_to(other) end
 
 ---Distance from this actor to a bare point (a click, a marker, a waypoint).
----@param self Actor 
----@param x number 
----@param y number 
+---@param self Actor
+---@param x number
+---@param y number
 ---@return number distance in world units
 function Actor:distance_to_point(x, y) end
 
 ---Squared distance: the comparison form, with no square root.
----@param self Actor 
----@param other Actor 
+---@param self Actor
+---@param other Actor
 ---@return number distance squared; compare against radius*radius
 function Actor:distance_squared_to(other) end
 
 ---True when the other actor is within `radius` world units of this one.
----@param self Actor 
----@param other Actor 
----@param radius number 
+---@param self Actor
+---@param other Actor
+---@param radius number
 ---@return boolean true if within radius, false otherwise
 function Actor:is_within_radius(other, radius) end
 
 ---True when a bare point is within `radius` of this actor.
----@param self Actor 
----@param x number 
----@param y number 
----@param radius number 
+---@param self Actor
+---@param x number
+---@param y number
+---@param radius number
 ---@return boolean true if point is within radius
 function Actor:is_within_radius_of_point(x, y, radius) end
 
 ---Batch set: position, rotation and scale in one call.
----@param self Actor 
----@param x number 
----@param y number 
----@param rot number 
----@param scale number 
+---@param self Actor
+---@param x number
+---@param y number
+---@param rot number
+---@param scale number
 function Actor:set_transform(x, y, rot, scale) end
 
 ---Batch get: all actor components as one table (replaces N bindings).
----@param self Actor 
+---@param self Actor
 ---@return table table of component values
 function Actor:get_all() end
 
 ---Unit vector pointing from this actor to the other.
----@param self Actor 
----@param other Actor 
+---@param self Actor
+---@param other Actor
 ---@return number dx in [-1, 1]; 0 when actors coincide
 ---@return number dy in [-1, 1]; 0 when actors coincide
 function Actor:direction_to(other) end
 
 ---Angle from this actor to the other, relative to +X; positive is clockwise.
----@param self Actor 
----@param other Actor 
+---@param self Actor
+---@param other Actor
 ---@return number angle in radians
 function Actor:angle_to(other) end
 
 ---Adds a component by name, WITH its values. False if it was already there or the name is unknown. The values are a table of the component's FIELDS, with the names and shapes the `.zson` format uses: a number, a bool, `{x,y}` for a Vec2, `{r,g,b,a}` for a colour, the NAME of an enum, and a table for a nested struct. A field the table does not mention keeps its default.
----@param self Actor 
+---@param self Actor
 ---@param name string Sprite, CollisionLayers, Name, SoundEmitter2D, Timer, Camera2D, Velocity, UiCanvas, Label, UiButton, UiPanel, UiProgressBar
 ---@param values table optional: the component's fields
 ---@return boolean true when it was added
 function Actor:add_component(name, values) end
 
 ---Whether an actor carries a component.
----@param self Actor 
+---@param self Actor
 ---@param name string the component name
 ---@return boolean true when present
 function Actor:has_component(name) end
 
 ---Removes a component. Refuses on Transform, which everything else assumes exists.
----@param self Actor 
+---@param self Actor
 ---@param name string the component name
 ---@return boolean true when removed
 function Actor:remove_component(name) end
 
 ---Starts `fn` as a coroutine on this actor. The function is called with the actor's `self` and may call `self:wait(seconds)` to pause; the engine resumes it on the fixed step, so a wait is a measure of GAME time. The engine injects this method into every behavior's `self` table — it is not a module function, and the name `async` is reserved.
----@param self Actor 
+---@param self Actor
 ---@param fn any the function to run as a coroutine
 ---@return boolean true when the coroutine started
 function Actor:async(fn) end
 
 ---Pauses the current coroutine for `seconds` of game time. The wait is measured in the fixed step, so it slows down with the global time scale and replays identically. Only valid inside a coroutine; the global `wait(seconds)` is the same function.
----@param self Actor 
+---@param self Actor
 ---@param seconds number how long to pause, in game seconds
 function Actor:wait(seconds) end
 
 ---This actor's handle as a number. The handle is what a signal payload carries: the physics publishes the entities involved in a collision, and a script matches them against its own with this number.
----@param self Actor 
+---@param self Actor
 ---@return number the actor's handle
 function Actor:entity_bits() end
 
@@ -172,25 +172,25 @@ function actor.find_by_name(name) end
 function Actor:destroy() end
 
 ---Sets the velocity outright. Leaves the angular velocity alone.
----@param self Actor 
+---@param self Actor
 ---@param vx number velocity x in units/second
 ---@param vy number velocity y in units/second
 function Actor:set_linear_velocity(vx, vy) end
 
 ---The velocity the solver has for this actor, as `vx, vy`.
----@param self Actor 
+---@param self Actor
 ---@return number velocity x in units/second
 ---@return number velocity y in units/second
 function Actor:get_linear_velocity() end
 
 ---An instantaneous push at the centre of mass. Wakes a sleeping actor.
----@param self Actor 
+---@param self Actor
 ---@param ix number impulse x (mass * units/second)
 ---@param iy number impulse y (mass * units/second)
 function Actor:apply_impulse(ix, iy) end
 
 ---False once the body has stopped moving and the solver may put it to sleep.
----@param self Actor 
+---@param self Actor
 ---@return boolean true while the body is still moving
 function Actor:is_awake() end
 
@@ -214,44 +214,44 @@ function physics.set_view(cx, cy, half_w, half_h, enabled) end
 function physics.set_focus(x, y) end
 
 ---Gives an actor a solid shape, creating the solver body if it has none.
----@param self Actor 
+---@param self Actor
 ---@param kind integer 0 box, 1 circle, 2 capsule, 3 cylinder, 4 polygon
 ---@param half_w number half width in world units
 ---@param half_h number half height in world units
 function physics.create_shape(self, kind, half_w, half_h) end
 
 ---Replaces an actor's shape in place. Safe to call every frame while dragging a handle.
----@param self Actor 
+---@param self Actor
 ---@param kind integer 0 box, 1 circle, 2 capsule, 3 cylinder, 4 polygon
 ---@param half_w number half width in world units
 ---@param half_h number half height in world units
 function physics.reshape(self, kind, half_w, half_h) end
 
 ---Sets an actor's surface material.
----@param self Actor 
+---@param self Actor
 ---@param friction number 0 slippery to 1 grippy
 ---@param restitution number 0 no bounce to 1 full bounce
 ---@param density number mass per area
 function physics.set_material(self, friction, restitution, density) end
 
 ---Turns a shape into a trigger volume: reports overlaps, generates no contact response.
----@param self Actor 
+---@param self Actor
 ---@param is_sensor boolean true for a trigger
 function physics.set_sensor(self, is_sensor) end
 
 ---Assigns collision layers as bitmasks. Two shapes interact only if each is on a layer the other's mask has.
----@param self Actor 
+---@param self Actor
 ---@param layer_mask integer which layers this actor is on
 ---@param collide_mask integer which layers it is willing to interact with
 function physics.set_layers(self, layer_mask, collide_mask) end
 
 ---Changes how an actor is simulated: 0 fixed, 1 kinematic, 2 dynamic.
----@param self Actor 
+---@param self Actor
 ---@param kind integer 0 fixed, 1 kinematic, 2 dynamic
 function physics.set_body_type(self, kind) end
 
 ---Turns collision on or off without destroying the shape. The editor's eye toggle.
----@param self Actor 
+---@param self Actor
 ---@param enabled boolean false to make it intangible
 function physics.set_body_enabled(self, enabled) end
 
@@ -327,24 +327,24 @@ function audio.play_file(path, opts) end
 function audio.play_stream(path, opts) end
 
 ---Stops one playing sound. A stale handle is a no-op.
----@param voice any 
+---@param voice any
 function audio.stop(voice) end
 
 ---Stops every playing sound. The Play/Stop hook: leaves the mixer silent and exact.
 function audio.stop_all() end
 
 ---Changes a playing sound's own volume (before bus gain).
----@param voice any 
+---@param voice any
 ---@param volume number 1 is full; >1 is allowed and soft-clipped
 function audio.set_volume(voice, volume) end
 
 ---Changes a playing sound's pitch (the resample ratio): 2 is an octave up.
----@param voice any 
+---@param voice any
 ---@param pitch number 1 is original
 function audio.set_pitch(voice, pitch) end
 
 ---Whether a voice is still playing. False for a stale handle.
----@param voice any 
+---@param voice any
 ---@return boolean true while the sound is audible
 function audio.is_playing(voice) end
 
@@ -353,14 +353,14 @@ function audio.is_playing(voice) end
 function audio.set_master_volume(gain) end
 
 ---Where the ears are and which way they face. The rotation turns the stereo field: a sound to the world-east pans right when the ears face +x.
----@param x number 
----@param y number 
+---@param x number
+---@param y number
 ---@param rotation number radians; 0 (default) faces +x
 function audio.set_listener(x, y, rotation) end
 
 ---Solos or unsolos a bus. While any bus is soloed, every other bus except master is silent.
 ---@param bus any bus name or id
----@param solo boolean 
+---@param solo boolean
 function audio.solo_bus(bus, solo) end
 
 ---Routes part of a bus into another bus's gain path (an aux/reverb send). A nil target clears it.
@@ -368,6 +368,24 @@ function audio.solo_bus(bus, solo) end
 ---@param target any destination bus name or id, or nil to clear
 ---@param amount number fraction of the source signal, 0..4
 function audio.set_bus_send(bus, target, amount) end
+
+---Sets one EQ band on a bus. Band 1 is a low shelf, 2 a peaking mid, 3 a high shelf.
+---@param bus any bus name or id
+---@param band number 1 low shelf, 2 mid peak, 3 high shelf
+---@param enabled boolean false designs a flat band
+---@param freq number corner/centre frequency in Hz, 20..20000
+---@param q number resonance, 0.5..4 (used by the mid band)
+---@param gain_db number cut/boost in dB, -18..18
+function audio.set_bus_eq(bus, band, enabled, freq, q, gain_db) end
+
+---Reads a bus EQ band as stored, before the coefficient design. Matches the mixer panel.
+---@param bus any bus name or id
+---@param band number 1 low shelf, 2 mid peak, 3 high shelf
+---@return boolean whether the band is enabled
+---@return number frequency in Hz
+---@return number Q
+---@return number gain in dB
+function audio.bus_eq(bus, band) end
 
 ---A bus's current gain, by name or id. A missing name reads as 1.
 ---@param bus any bus name ('music') or id (number)
@@ -381,7 +399,7 @@ function audio.set_bus_volume(bus, gain) end
 
 ---Mutes or unmutes a bus. Muted voices keep playing but are silent.
 ---@param bus any bus name or id
----@param muted boolean 
+---@param muted boolean
 function audio.mute_bus(bus, muted) end
 
 ---Every named bus as { name, id, gain, muted, solo, send_to, send_amount }, in bus order. What the mixer panel iterates.
@@ -395,48 +413,48 @@ function audio.stats() end
 
 -- ── sound ──
 ---Plays this actor's emitter at its transform. Omitting `path` plays the slot the scene already resolved (the frame-safe form).
----@param self Actor 
+---@param self Actor
 ---@param path string sound file to load, relative to the project root; omit to use the emitter's own bank slot
 ---@param opts table { bus, bus_name, volume, pitch, loop, max_distance, spread, priority }; absent fields keep the component's values
 ---@return any a voice handle, or nil when there was nothing to play
 function sound.play(self, path, opts) end
 
 ---Stops the voice this emitter started. A no-op when it already ended.
----@param self Actor 
+---@param self Actor
 function sound.stop(self) end
 
 ---Sets the emitter's gain and applies it to the voice already playing.
----@param self Actor 
+---@param self Actor
 ---@param volume number 1 is full; >1 is allowed and soft-clipped
 function sound.set_volume(self, volume) end
 
 ---Sets the emitter's resample ratio and applies it to the voice already playing.
----@param self Actor 
+---@param self Actor
 ---@param pitch number 1 is original; 2 is an octave up
 function sound.set_pitch(self, pitch) end
 
 ---Makes the emitter loop. Takes effect on the next play: a running voice keeps the flag it started with.
----@param self Actor 
----@param on boolean 
+---@param self Actor
+---@param on boolean
 function sound.set_loop(self, on) end
 
 ---How far this sound carries. 0 means global: never attenuated, never panned (music, UI). Next play, not the running one.
----@param self Actor 
+---@param self Actor
 ---@param max_distance number world units; 0 = global
 function sound.set_radius(self, max_distance) end
 
 ---How far off-centre the sound reaches hard left/right. Next play, not the running one.
----@param self Actor 
+---@param self Actor
 ---@param units number world units to full pan
 function sound.set_spread(self, units) end
 
 ---Whether this emitter's voice is still audible. Asks the system, and clears a stale handle.
----@param self Actor 
+---@param self Actor
 ---@return boolean true while the sound is playing
 function sound.is_playing(self) end
 
 ---Every readable field of this emitter: bank slot, its path, bus, volume, pitch, loop, radius, spread, autoplay, playing, tick.
----@param self Actor 
+---@param self Actor
 ---@return table an empty table when the actor has no emitter
 function sound.describe(self) end
 
@@ -467,7 +485,7 @@ function render.all_resident() end
 
 -- ── sprite ──
 ---A filled rectangle, no texture needed. The first thing a prototype draws.
----@param self Actor 
+---@param self Actor
 ---@param w number width
 ---@param h number height
 ---@param r number red 0..1
@@ -477,7 +495,7 @@ function render.all_resident() end
 function sprite.rect(self, w, h, r, g, b, a) end
 
 ---A circle, no texture needed. One quad and one comparison in the shader.
----@param self Actor 
+---@param self Actor
 ---@param diameter number width and height
 ---@param r number red 0..1
 ---@param g number green 0..1
@@ -486,7 +504,7 @@ function sprite.rect(self, w, h, r, g, b, a) end
 function sprite.circle(self, diameter, r, g, b, a) end
 
 ---The same shape, sampling a real atlas region. The 'now give it art' call.
----@param self Actor 
+---@param self Actor
 ---@param w number width
 ---@param h number height
 ---@param atlas_slot integer index into the texture table
@@ -497,23 +515,23 @@ function sprite.circle(self, diameter, r, g, b, a) end
 function sprite.texture(self, w, h, atlas_slot, u0, v0, u1, v1) end
 
 ---Draw order. Lower draws first; equal layers batch into one draw call.
----@param self Actor 
+---@param self Actor
 ---@param layer integer 0 draws first
 function sprite.set_layer(self, layer) end
 
 ---Draw nothing without despawning. The editor's eye toggle.
----@param self Actor 
+---@param self Actor
 ---@param visible boolean false to stop drawing it
 function sprite.set_visible(self, visible) end
 
 ---The sprite's size in world units.
----@param self Actor 
+---@param self Actor
 ---@param w number width
 ---@param h number height
 function sprite.set_size(self, w, h) end
 
 ---Colour, multiplied with the texel.
----@param self Actor 
+---@param self Actor
 ---@param r number red 0..1
 ---@param g number green 0..1
 ---@param b number blue 0..1
@@ -521,7 +539,7 @@ function sprite.set_size(self, w, h) end
 function sprite.set_tint(self, r, g, b, a) end
 
 ---The atlas region to sample.
----@param self Actor 
+---@param self Actor
 ---@param u0 number left
 ---@param v0 number top
 ---@param u1 number right
@@ -529,28 +547,28 @@ function sprite.set_tint(self, r, g, b, a) end
 function sprite.set_uv(self, u0, v0, u1, v1) end
 
 ---Which texture in the table.
----@param self Actor 
+---@param self Actor
 ---@param slot integer index into the texture table; 0 is the white texture
 function sprite.set_atlas(self, slot) end
 
 ---How the quad is masked: 0 quad, 1 circle.
----@param self Actor 
+---@param self Actor
 ---@param kind integer 0 quad, 1 circle
 function sprite.set_shape(self, kind) end
 
 ---Blending mode: 0 solid, 1 alpha, 2 additive.
----@param self Actor 
+---@param self Actor
 ---@param kind integer 0 solid, 1 alpha, 2 additive
 function sprite.set_blend(self, kind) end
 
 ---The sprite's size. The inspector reads as well as writes.
----@param self Actor 
+---@param self Actor
 ---@return number width
 ---@return number height
 function sprite.get_size(self) end
 
 ---The sprite's tint.
----@param self Actor 
+---@param self Actor
 ---@return number red
 ---@return number green
 ---@return number blue
@@ -558,86 +576,86 @@ function sprite.get_size(self) end
 function sprite.get_tint(self) end
 
 ---Loads an image, packs it into the shared atlas, and sets the sprite's texture slot and UV. The path is relative to the project root. It is a LOAD-TIME call: it reads a file and packs pixels, so it does not belong in a frame loop.
----@param self Actor 
+---@param self Actor
 ---@param path string the image path, relative to the project root
 function sprite.set_image(self, path) end
 
 
 -- ── point ──
 ---Adds a PointLight2D: a lamp, torch or candle. Falls off in every direction.
----@param self Actor 
+---@param self Actor
 ---@param radius number reach in world units
 function point.new(self, radius) end
 
 ---How far the light reaches. Clamped to at least 1: a zero radius is a divide-by-zero in every falloff, not a hard edge.
----@param self Actor 
+---@param self Actor
 ---@param radius number reach
 function point.set_radius(self, radius) end
 
 
 -- ── spot ──
 ---Adds a SpotLight2D: a cone with a soft edge.
----@param self Actor 
+---@param self Actor
 ---@param radius number beam reach
 function spot.new(self, radius) end
 
 ---How far the beam reaches.
----@param self Actor 
+---@param self Actor
 ---@param radius number reach
 function spot.set_radius(self, radius) end
 
 ---The cone's opening and its soft edge. Two numbers in one call because nothing ever sets one without the other, and a spotlight whose opening moved but whose soft edge did not is a mis-configured light nobody can explain.
----@param self Actor 
+---@param self Actor
 ---@param degrees number full opening
 ---@param penumbra number 0..1 soft-edge fraction
 function spot.set_cone(self, degrees, penumbra) end
 
 ---The direction the cone points.
----@param self Actor 
+---@param self Actor
 ---@param radians number angle
 function spot.set_angle(self, radians) end
 
 
 -- ── directional ──
 ---Adds a DirectionalLight2D: the sun. No falloff at all, which is why it exists -- a point light at 4000 units is dark at the far end of the screen because its falloff is measured from where it IS, and a sun is not anywhere.
----@param self Actor 
+---@param self Actor
 function directional.new(self) end
 
 ---The direction the light TRAVELS, not the direction it points. A sun at 0 shines to the right, which makes shadows run to the left of every object.
----@param self Actor 
+---@param self Actor
 ---@param radians number angle
 function directional.set_angle(self, radians) end
 
 ---0..1. How high above the scene the light sits, which scales shadow LENGTH. A 2D scene needs a z coordinate for exactly this.
----@param self Actor 
+---@param self Actor
 ---@param h number 0..1
 function directional.set_height(self, h) end
 
 
 -- ── ambient ──
 ---Adds an AmbientLight2D. Its own type rather than one number on the Environment, because a scene often wants TWO ambients -- a sky colour and a ground bounce.
----@param self Actor 
+---@param self Actor
 function ambient.new(self) end
 
 ---A local ambient. 0 restores the scene-wide kind. A lantern's pool of warm air differs from the night around it, and one number cannot hold both.
----@param self Actor 
+---@param self Actor
 ---@param distance number reach; 0 for scene-wide
 function ambient.set_local(self, distance) end
 
 
 -- ── light ──
 ---Which light component this actor carries: point, spot, directional, ambient or legacy. nil when it carries none.
----@param self Actor 
+---@param self Actor
 ---@return any the kind's name as a string, or nil for no light
 function light.kind_of(self) end
 
 ---Every readable field of whichever light component is present, as one flat string-keyed table. An empty table when there is no light.
----@param self Actor 
+---@param self Actor
 ---@return table field name to value
 function light.describe(self) end
 
 ---Colour. Alpha is the light's opacity, so a light fades out by its alpha and not a separate field.
----@param self Actor 
+---@param self Actor
 ---@param r number red
 ---@param g number green
 ---@param b number blue
@@ -645,40 +663,40 @@ function light.describe(self) end
 function light.set_color(self, r, g, b, a) end
 
 ---Brightness multiplier.
----@param self Actor 
+---@param self Actor
 ---@param e number multiplier
 function light.set_energy(self, e) end
 
 ---A spot's opening and its soft edge. The penumbra is the fraction of the cone given over to a fade: 0.2 means full strength to 80% and a fade over the last 20%.
----@param self Actor 
+---@param self Actor
 ---@param degrees number full opening
 ---@param penumbra number 0..1 soft-edge fraction
 function light.set_cone(self, degrees, penumbra) end
 
 ---0 add, 1 subtract, 2 mix. `mix` is the energy-conserving one: a white surface under it stays white.
----@param self Actor 
+---@param self Actor
 ---@param kind integer 0 add, 1 subtract, 2 mix
 function light.set_blend(self, kind) end
 
 ---Whether this light casts shadows, how the edge is filtered, and how wide the filter's taps are. Only four lights in a scene can get shadow channels, ranked by area.
----@param self Actor 
+---@param self Actor
 ---@param enabled boolean cast shadows
 ---@param filter integer 0 off, 1 one tap, 2 three, 3 five
 ---@param smoothness number tap radius in mask texels
 function light.set_shadow(self, enabled, filter, smoothness) end
 
 ---Which sprite layers this light affects, as a bitmask of `Sprite.layer`. A light on layer 2 lights only layer 2, which is how a scene gets a lamp that does not brighten its own interface.
----@param self Actor 
+---@param self Actor
 ---@param bitmask integer mask of layer bits
 function light.set_mask(self, bitmask) end
 
 ---The inspector reads as well as writes, and its field list is generated from this same registry.
----@param self Actor 
+---@param self Actor
 ---@return number brightness multiplier
 function light.get_energy(self) end
 
 ---Adds a light of `kind` (0 point, 1 spot, 2 directional, 3 ambient) with its colour, radius and energy in one call.
----@param self Actor 
+---@param self Actor
 ---@param kind number 0 point, 1 spot, 2 directional, 3 ambient
 ---@param radius number reach; ignored by directional and ambient
 ---@param r number red
@@ -687,25 +705,19 @@ function light.get_energy(self) end
 ---@param energy number brightness multiplier
 function light.new(self, kind, radius, r, g, b, energy) end
 
----A spotlight's opening and soft edge. Degrees in, because that is how a cone is authored; the penumbra is 0..1.
----@param self Actor 
----@param degrees number full opening angle
----@param penumbra number 0..1; 0.2 is a typical flashlight
-function light.set_cone(self, degrees, penumbra) end
-
 ---How far the light reaches. 0 for a directional or ambient light, which reach everywhere.
----@param self Actor 
+---@param self Actor
 ---@return number radius in world units
 function light.get_radius(self) end
 
 ---A spotlight's opening in degrees and its penumbra, for the inspector.
----@param self Actor 
+---@param self Actor
 ---@return number opening in degrees
 ---@return number penumbra 0..1
 function light.get_cone(self) end
 
 ---Whether this light casts shadows, the filter step and its smoothness — in the order `light.set_shadow` takes them.
----@param self Actor 
+---@param self Actor
 ---@return boolean casts shadows
 ---@return number filter: 0 off, 1 pcf3, 2 pcf5, 3 soft
 ---@return number smoothness in texels
@@ -729,24 +741,17 @@ function lighting.stats() end
 
 -- ── environment ──
 ---Adds an Environment to this actor. Without it the other environment.* functions are unreachable in a scene that has no actor carrying one.
----@param self Actor 
+---@param self Actor
 function environment.new(self) end
 
 ---How much bloom is added, and the luminance above which a pixel contributes to it. Zero intensity skips the four-pass chain entirely rather than running it with a zero multiplier.
----@param self Actor 
+---@param self Actor
 ---@param intensity number 0..1; 0 disables the chain
 ---@param threshold number 0..1 luminance
 function environment.set_bloom(self, intensity, threshold) end
 
----The radiance a ray that escapes the occluder mask carries. This is the base case of every GI merge, so it decides whether light bouncing around a corner is warm at sunset or white at noon.
----@param self Actor 
----@param r number red
----@param g number green
----@param b number blue
-function environment.set_sky(self, r, g, b) end
-
 ---What 'dark' means in this world. One per world, not per actor: a dungeon and a meadow differ in what their shadows are made of.
----@param self Actor 
+---@param self Actor
 ---@param r number red 0..1
 ---@param g number green 0..1
 ---@param b number blue 0..1
@@ -754,24 +759,26 @@ function environment.set_sky(self, r, g, b) end
 function environment.set_ambient(self, r, g, b, energy) end
 
 ---What nothing lights at all resolves to. Separate from the ambient colour: one is what the world does to what it touches, the other is the empty case.
----@param self Actor 
+---@param self Actor
 ---@param r number red
 ---@param g number green
 ---@param b number blue
 function environment.set_clear(self, r, g, b) end
 
----A wash over the whole scene, which is how a bright room stops looking like a dark room with five torches in it. 0 disables it.
----@param self Actor 
----@param threshold number 0..0.2
-function environment.set_bloom(self, threshold) end
-
 ---For HDR scenes, where a light at energy 3 otherwise clips to white and a colour ramp nobody chose.
----@param self Actor 
----@param enabled boolean 
+---@param self Actor
+---@param enabled boolean
 function environment.set_tonemap(self, enabled) end
 
+---Opt-in cinematic post grade: corner darkening, film grain and radial chromatic aberration. All zero by default and free when off.
+---@param self Actor
+---@param vignette number 0..1
+---@param grain number 0..1
+---@param chromatic number 0..1
+function environment.set_grade(self, vignette, grain, chromatic) end
+
 ---The cheapest depth cue a 2D game has. `far <= near` disables it, and that is the documented way to remove it rather than a special zero case.
----@param self Actor 
+---@param self Actor
 ---@param near number start distance
 ---@param far number end distance; 0 disables
 ---@param r number red
@@ -780,7 +787,7 @@ function environment.set_tonemap(self, enabled) end
 function environment.set_fog(self, near, far, r, g, b) end
 
 ---The ambient colour with the energy applied, for the inspector.
----@param self Actor 
+---@param self Actor
 ---@return number red
 ---@return number green
 ---@return number blue
@@ -788,7 +795,7 @@ function environment.set_fog(self, near, far, r, g, b) end
 function environment.get_ambient(self) end
 
 ---The clear colour.
----@param self Actor 
+---@param self Actor
 ---@return number red
 ---@return number green
 ---@return number blue
@@ -796,10 +803,17 @@ function environment.get_ambient(self) end
 function environment.get_clear(self) end
 
 ---Fog's near and far.
----@param self Actor 
+---@param self Actor
 ---@return number near
 ---@return number far
 function environment.get_fog(self) end
+
+---Reads back the vignette, grain and chromatic dials set by set_grade.
+---@param self Actor
+---@return number vignette
+---@return number grain
+---@return number chromatic
+function environment.get_grade(self) end
 
 
 -- ── scene ──
@@ -852,18 +866,18 @@ function scene.tint_amount() end
 
 -- ── particles ──
 ---Which simulator owns this emitter's particles: `"cpu"` (the main thread's pool) or `"gpu"` (the compute shader's). The two are the same recipe run in two places, so an emitter can move between them without changing how it looks. The switch takes effect on the next tick, and the particles that were alive are NOT carried over.
----@param self Actor 
+---@param self Actor
 ---@param backend string "cpu" or "gpu"
 ---@return boolean true when it was set
 function particles.set_backend(self, backend) end
 
 ---Which simulator owns this emitter's particles: `"cpu"` or `"gpu"`.
----@param self Actor 
+---@param self Actor
 ---@return string the backend's name
 function particles.backend(self) end
 
 ---Emits `count` particles NOW from this actor's ParticleEmitter2D. Returns how many were actually emitted (may be less if the emitter's slab is full).
----@param self Actor 
+---@param self Actor
 ---@param count integer how many to emit
 ---@return integer how many were emitted
 function particles.burst(self, count) end
@@ -875,12 +889,12 @@ function particles.stats() end
 
 -- ── material ──
 ---Attaches a shader material to an actor. Shader 0 is the stock sprite shader.
----@param self Actor 
+---@param self Actor
 ---@param shader integer index into the shader table
 function material.new(self, shader) end
 
 ---The material's four floats. Enough for a colour, a threshold, a time.
----@param self Actor 
+---@param self Actor
 ---@param p0 number param 0
 ---@param p1 number param 1
 ---@param p2 number param 2
@@ -888,7 +902,7 @@ function material.new(self, shader) end
 function material.set_params(self, p0, p1, p2, p3) end
 
 ---The material's four floats. The inspector reads as well as writes.
----@param self Actor 
+---@param self Actor
 ---@return number param 0
 ---@return number param 1
 ---@return number param 2
@@ -896,80 +910,80 @@ function material.set_params(self, p0, p1, p2, p3) end
 function material.get_params(self) end
 
 ---Which shader this material uses.
----@param self Actor 
+---@param self Actor
 ---@return number shader index
 function material.get_shader(self) end
 
 
 -- ── occluder ──
 ---Adds a light occluder to an actor.
----@param self Actor 
+---@param self Actor
 ---@param mode integer 0 auto from the sprite's alpha, 1 manual polygon, 2 none
 function occluder.new(self, mode) end
 
 ---0 derives the shape from the sprite's alpha at `set_threshold`, 1 uses the polygon, 2 blocks nothing. Mode 2 is how a sprite that looks like it occludes says it must not.
----@param self Actor 
+---@param self Actor
 ---@param mode integer 0 auto, 1 manual, 2 none
 function occluder.set_mode(self, mode) end
 
 ---The alpha at which the automatic shape decides a texel is solid. Raising it is the fix for most 'my sprite has a fringe of shadow' reports.
----@param self Actor 
+---@param self Actor
 ---@param alpha number 0..1
 function occluder.set_threshold(self, alpha) end
 
 ---Which lights this occluder blocks. 0 blocks everything, which is what a wall wants; a pane that blocks the sun but not the lamps sets it.
----@param self Actor 
+---@param self Actor
 ---@param bitmask integer 0 for all lights
 function occluder.set_mask(self, bitmask) end
 
 ---The manual shape, as a flat list of coordinates. Read from a table because eight positional arguments are unreadable and an editor dragging vertices produces a list anyway.
----@param self Actor 
+---@param self Actor
 ---@param points table flat x/y pairs
 function occluder.set_polygon(self, points) end
 
 ---The inspector reads as well as writes.
----@param self Actor 
+---@param self Actor
 ---@return integer 0 auto, 1 manual, 2 none
 function occluder.get_mode(self) end
 
 ---The automatic shape's alpha threshold.
----@param self Actor 
+---@param self Actor
 ---@return number alpha 0..1
 function occluder.get_threshold(self) end
 
 ---Which lights this occluder blocks.
----@param self Actor 
+---@param self Actor
 ---@return integer the mask
 function occluder.get_mask(self) end
 
 ---The manual shape as a flat list of coordinates. An editor that lets a user drag vertices reads this back to draw them.
----@param self Actor 
+---@param self Actor
 ---@return table flat x/y pairs
 function occluder.get_polygon(self) end
 
 
 -- ── camera ──
 ---Adds a Camera2D to this actor. The FIRST enabled camera in the world is the one that renders, so a second one is a cut waiting to happen.
----@param self Actor 
+---@param self Actor
 function camera.new(self) end
 
 ---Makes this camera follow another actor. Passing an actor rather than a position means it stays correct without being told again every frame.
----@param self Actor 
+---@param self Actor
 ---@param other Actor the actor to follow
 function camera.follow(self, other) end
 
 ---The zoom the camera eases toward. 2 shows half the world at twice the detail; it is reached through a spring, not snapped.
----@param self Actor 
+---@param self Actor
 ---@param zoom number target zoom, > 0
 function camera.zoom_to(self, zoom) end
 
 ---Adds screen shake. Trauma accumulates and then decays, so repeated hits build on each other instead of restarting.
----@param self Actor 
+---@param self Actor
 ---@param trauma number 0..1; 1 is a hard hit
 function camera.shake(self, trauma) end
 
 ---The rectangle the camera may not leave — how a level stops you from seeing past its own edges. A zero width or height disables the limits.
----@param self Actor 
+---@param self Actor
 ---@param x number left edge
 ---@param y number top edge
 ---@param w number width; 0 disables
@@ -977,12 +991,12 @@ function camera.shake(self, trauma) end
 function camera.set_limits(self, x, y, w, h) end
 
 ---How lazily the camera chases its target. 0 welds it (a fixed-view platformer); higher trails behind.
----@param self Actor 
+---@param self Actor
 ---@param damping number 0 = instant, ~8 = smooth
 function camera.set_damping(self, damping) end
 
 ---Where the camera is, in world units — the same number the renderer uses.
----@param self Actor 
+---@param self Actor
 ---@return number centre x
 ---@return number centre y
 function camera.get_centre(self) end
@@ -990,82 +1004,82 @@ function camera.get_centre(self) end
 
 -- ── timer ──
 ---A timer as a COMPONENT: kind 0 once, 1 loop, 2 during. It declares signal names instead of a closure, so it survives save/load and hot-reload.
----@param self Actor 
+---@param self Actor
 ---@param seconds number cycle length
 ---@param kind number 0 once, 1 loop, 2 during
 function timer.new(self, seconds, kind) end
 
 ---The signals this timer fires. `on_done` runs at the end of each cycle; `on_tick` runs every tick and only matters for kind 2 (during).
----@param self Actor 
+---@param self Actor
 ---@param on_tick string empty fires nothing
 ---@param on_done string empty fires nothing
 function timer.set_signals(self, on_tick, on_done) end
 
 ---Starts the timer from zero. 0 loops means forever.
----@param self Actor 
+---@param self Actor
 ---@param loops number 0 = infinite
 function timer.start(self, loops) end
 
 ---Pauses the timer WITHOUT losing its progress, so starting again resumes where it was. `timer.kill` ends it for good.
----@param self Actor 
+---@param self Actor
 function timer.stop(self) end
 
 ---Finishes the timer: no more signals, ever.
----@param self Actor 
+---@param self Actor
 function timer.kill(self) end
 
 ---How far through the current cycle, 0..1 — what a cooldown bar draws.
----@param self Actor 
+---@param self Actor
 ---@return number 0 at the start, 1 at the end of the cycle
 function timer.progress(self) end
 
 ---Puts the timer back to zero and runs it again. The configuration survives — the duration, the kind, the loop count and the signals are all still there; only the progress is reset.
----@param self Actor 
+---@param self Actor
 function timer.restart(self) end
 
 ---How long one cycle takes.
----@param self Actor 
+---@param self Actor
 ---@param seconds number the cycle length
 function timer.set_duration(self, seconds) end
 
 ---How long one cycle takes, in seconds.
----@param self Actor 
+---@param self Actor
 ---@return number the cycle length in seconds
 function timer.get_duration(self) end
 
 ---How far into the current cycle the timer is, in seconds.
----@param self Actor 
+---@param self Actor
 ---@return number seconds into the current cycle
 function timer.get_elapsed(self) end
 
 ---How many cycles the timer will run, and how many it has run. A count of 0 means it runs forever.
----@param self Actor 
+---@param self Actor
 ---@return number the total cycle count (0 = forever)
 ---@return number the cycles completed so far
 function timer.get_loops(self) end
 
 ---The kind of timer: 0 once, 1 loop, 2 during. Changing the kind does not restart the timer — the elapsed time and the cycle counter stay where they were.
----@param self Actor 
+---@param self Actor
 ---@param kind number 0 once, 1 loop, 2 during
 function timer.set_kind(self, kind) end
 
 ---This timer's own speed. 1 is normal, 0.5 is half as fast, 0 stops the timer where it is. It multiplies with the GLOBAL scale (`time.scale`): a slow-motion game slows every timer, and a timer slower than the game is slower still.
----@param self Actor 
+---@param self Actor
 ---@param scale number 0 stops the timer, 0.5 halves it, 2 doubles it
 function timer.set_time_scale(self, scale) end
 
 ---True once the timer has done its job: a `once` that fired, or a `loop` that exhausted its cycle count.
----@param self Actor 
+---@param self Actor
 ---@return boolean true when the timer is done
 function timer.is_finished(self) end
 
 ---True while the timer is stopped. A stopped timer keeps its elapsed time, so starting it again resumes where it was.
----@param self Actor 
+---@param self Actor
 ---@return boolean true while the timer is stopped
 function timer.is_paused(self) end
 
 ---The cycles this timer could not run, because one tick asked for more than the engine runs at once. Zero in a healthy game; a number that grows says the timer is running late.
----@param self Actor 
+---@param self Actor
 ---@return number the dropped cycle count
 function timer.get_dropped(self) end
 
@@ -1133,14 +1147,14 @@ function math.easings() end
 function math.clamp(v, lo, hi) end
 
 ---The smaller of two numbers.
----@param a number 
----@param b number 
+---@param a number
+---@param b number
 ---@return number the lesser of `a` and `b`
 function math.min(a, b) end
 
 ---The larger of two numbers.
----@param a number 
----@param b number 
+---@param a number
+---@param b number
 ---@return number the greater of `a` and `b`
 function math.max(a, b) end
 
@@ -1150,17 +1164,17 @@ function math.max(a, b) end
 function math.abs(v) end
 
 ---The sign of `v`: -1, 0 or +1 (zero maps to 0, not +1).
----@param v number 
+---@param v number
 ---@return number -1, 0 or +1
 function math.sign(v) end
 
 ---Largest integer not greater than `v`.
----@param v number 
+---@param v number
 ---@return integer the integral float floor of `v`
 function math.floor(v) end
 
 ---Smallest integer not less than `v`.
----@param v number 
+---@param v number
 ---@return integer the integral float ceil of `v`
 function math.ceil(v) end
 
@@ -1346,7 +1360,7 @@ function flow.stack(self) end
 
 -- ── sm ──
 ---Declares a state as a CHILD of `parent`, which makes the parent COMPOUND: entering it enters the child's initial state, and the live state becomes a PATH — "running/walk". This is what turns sixteen flat states into three: "idle", "moving" (with "walk" and "run" under it) and "dead" are three states with a hierarchy, where flat they would be sixteen.
----@param self Actor 
+---@param self Actor
 ---@param parent string the state to nest under
 ---@param name string the child state's name
 ---@param hooks table optional: enter, update, exit
@@ -1354,46 +1368,46 @@ function flow.stack(self) end
 function sm.add_child_state(self, parent, name, hooks) end
 
 ---The live state path, joined with "/". "running/walk" for a compound state with an active child, and just "idle" for a flat one.
----@param self Actor 
+---@param self Actor
 ---@return string the state path
 function sm.path(self) end
 
 ---Declares a state with optional `enter`/`update`/`exit` callbacks.
----@param self Actor 
+---@param self Actor
 ---@param name string state name, unique within the machine
 ---@param hooks any? #{}# table with optional enter/update/exit functions
 ---@return boolean true when the state was declared
 function sm.add_state(self, name, hooks) end
 
 ---Moves from one state to another when an event is fired.
----@param self Actor 
+---@param self Actor
 ---@param from string state the transition starts in
 ---@param event string event name that triggers it
 ---@param to string state to enter
 function sm.add_transition(self, from, event, to) end
 
 ---Sets the state entered when the machine starts.
----@param self Actor 
+---@param self Actor
 ---@param name string state to start in
 function sm.set_initial(self, name) end
 
 ---Requests a transition; applied before the next update.
----@param self Actor 
+---@param self Actor
 ---@param event string event name
 function sm.fire(self, event) end
 
 ---Jumps to a state immediately, running exit then enter.
----@param self Actor 
+---@param self Actor
 ---@param name string state to enter now
 function sm.set_state(self, name) end
 
 ---The active state's name; empty before the first update.
----@param self Actor 
+---@param self Actor
 ---@return string the current state name
 function sm.state(self) end
 
 ---True when the machine is currently in that state.
----@param self Actor 
+---@param self Actor
 ---@param name string state name to test
 ---@return boolean true when the active state is `name`
 function sm.is_in(self, name) end
@@ -1451,9 +1465,98 @@ function save.delete(slot) end
 function save.exists(slot) end
 
 
+-- ── tilemap ──
+---Which TileSet this layer draws from. The GUID is the asset's identity as the registry prints it (`asset_0123456789abcdef`).
+---@param self Actor
+---@param tileset_guid string the asset's GUID
+function tilemap.set_tileset(self, tileset_guid) end
+
+---Sets a single tile. The atlas index 0 is the EMPTY tile — setting it clears the tile.
+---@param self Actor
+---@param tile_x number the tile's column
+---@param tile_y number the tile's row
+---@param atlas_index number the tile's index in the atlas page
+---@param flip_x boolean optional: mirror it horizontally
+---@param flip_y boolean optional: mirror it vertically
+function tilemap.set_tile(self, tile_x, tile_y, atlas_index, flip_x, flip_y) end
+
+---The tile at a position, or NIL when there is none. An empty tile is no tile: a script that asks "is there a tile here?" should not have to compare the index with zero.
+---@param self Actor
+---@param tile_x number the tile's column
+---@param tile_y number the tile's row
+---@return number the atlas index
+---@return boolean flipped horizontally
+---@return boolean flipped vertically
+function tilemap.get_tile(self, tile_x, tile_y) end
+
+---Fills a rectangle of tiles, inclusive on both ends. The corners may be given in any order.
+---@param self Actor
+---@param x1 number the first column
+---@param y1 number the first row
+---@param x2 number the last column
+---@param y2 number the last row
+---@param atlas_index number the tile to fill with
+function tilemap.fill_rect(self, x1, y1, x2, y2, atlas_index) end
+
+---Empties the layer. The chunks stay and their tiles go: the chunks are a pool, and a pool that frees on every clear is a pool that allocates on every clear.
+---@param self Actor
+function tilemap.clear(self) end
+
+---The render layer — the draw order. Lower draws first.
+---@param self Actor
+---@param layer number the layer
+function tilemap.set_layer(self, layer) end
+
+---The tile's size in world units. It is a MEASUREMENT of the layer, and it is what the tiles are placed with: change it and the level moves.
+---@param self Actor
+---@param size number the size in world units
+function tilemap.set_tile_size(self, size) end
+
+---The atlas page the tiles sample, and its grid. The UV of a tile is its index in that grid.
+---@param self Actor
+---@param slot number the atlas page
+---@param tiles_per_row number the tiles in one row of the page
+---@param tile_count number how many tiles the page has
+function tilemap.set_atlas(self, slot, tiles_per_row, tile_count) end
+
+---Whether this layer collides. A layer that collides becomes a floor the actors stand on.
+---@param self Actor
+---@param enabled boolean true or false
+function tilemap.set_physics_enabled(self, enabled) end
+
+---The world bounds of a chunk. A chunk is 16x16 tiles.
+---@param self Actor
+---@param cx number the chunk's column
+---@param cy number the chunk's row
+---@return number the minimum x
+---@return number the minimum y
+---@return number the maximum x
+---@return number the maximum y
+function tilemap.get_chunk_bounds(self, cx, cy) end
+
+---Erases a rectangle (sets tiles to empty). Order of corners does not matter.
+---@param self Actor
+---@param x1 integer first corner tile X
+---@param y1 integer first corner tile Y
+---@param x2 integer opposite corner tile X
+---@param y2 integer opposite corner tile Y
+function tilemap.erase_rect(self, x1, y1, x2, y2) end
+
+---Sets default flip flags for newly placed tiles via set_tile/fill_rect. Explicit flip arguments still win; omitting them uses these defaults.
+---@param self Actor
+---@param flip_x boolean mirror horizontally by default
+---@param flip_y boolean mirror vertically by default
+function tilemap.set_default_flip(self, flip_x, flip_y) end
+
+---Returns a table with debug info about this tilemap layer.
+---@param self Actor
+---@return table fields: tileset_guid, layer, z_offset, physics_enabled, tile_size_override, default_flip_x, default_flip_y
+function tilemap.describe(self) end
+
+
 -- ── tween ──
 ---Animates a component property of this actor towards a value. Returns a handle: a number that identifies the tween until it finishes. The property is a component field, optionally with a sub-field: "position", "position.x", "rotation", "scale", "tint", "tint.a", "color", "energy", "radius", "value", "duration".
----@param self Actor 
+---@param self Actor
 ---@param property string the property to drive, e.g. "position.x"
 ---@param value any the target: a number, or a table for a vector or a colour
 ---@param duration number seconds
@@ -1478,7 +1581,7 @@ function tween.start(handle) end
 function tween.kill(handle) end
 
 ---Stops every tween driving this actor. The count of stopped tweens comes back.
----@param self Actor 
+---@param self Actor
 ---@return number how many tweens were stopped
 function tween.kill_entity(self) end
 
@@ -1510,8 +1613,8 @@ function tween.properties() end
 
 -- ── vec2 ──
 ---Builds a vector table. Allocates: use it for state, not inside a hot loop.
----@param x number? #0# 
----@param y number? #0# 
+---@param x number? #0#
+---@param y number? #0#
 ---@return Vec2 a table with `x` and `y` fields
 function vec2.new(x, y) end
 
@@ -1716,7 +1819,7 @@ function noise.ridged(x, y, octaves, basis) end
 
 -- ── world ──
 ---Calls `fn(other_self)` for every actor within `radius`, excluding the caller.
----@param self Actor 
+---@param self Actor
 ---@param x number centre x in world units
 ---@param y number centre y in world units
 ---@param radius number search radius in world units
@@ -1768,87 +1871,9 @@ function globals.get(name) end
 function globals.exists(name) end
 
 
--- ── tilemap ──
----Sets the TileSet (tile palette) this layer draws from. The GUID is in 'asset_XXXXXXXXXXXXXXXX' format.
----@param self Actor 
----@param tileset_guid string TileSet asset GUID from the asset registry
-function tilemap.set_tileset(self, tileset_guid) end
-
----Sets a single tile at the given tile coordinates. Flip flags are optional.
----@param self Actor 
----@param tile_x integer tile coordinate X (not pixels)
----@param tile_y integer tile coordinate Y (not pixels)
----@param atlas_index integer index into the TileSet atlas (0 = empty)
----@param flip_x boolean? #false# mirror horizontally
----@param flip_y boolean? #false# mirror vertically
-function tilemap.set_tile(self, tile_x, tile_y, atlas_index, flip_x, flip_y) end
-
----Returns the tile at the given coordinates, or 0/false/false if empty.
----@param self Actor 
----@param tile_x integer tile coordinate X
----@param tile_y integer tile coordinate Y
----@return integer atlas index (0 = empty)
----@return boolean flip_x flag
----@return boolean flip_y flag
-function tilemap.get_tile(self, tile_x, tile_y) end
-
----Fills a rectangle (inclusive) with the same tile. Order of corners does not matter.
----@param self Actor 
----@param x1 integer first corner tile X
----@param y1 integer first corner tile Y
----@param x2 integer opposite corner tile X
----@param y2 integer opposite corner tile Y
----@param atlas_index integer tile atlas index to fill with
-function tilemap.fill_rect(self, x1, y1, x2, y2, atlas_index) end
-
----Sets the render layer (draw order). Lower layers draw first.
----@param self Actor 
----@param layer integer render layer (0 = default, negative = behind, positive = front)
-function tilemap.set_layer(self, layer) end
-
----Enables or disables physics collision for this tile layer.
----@param self Actor 
----@param enabled boolean true = collidable, false = no collision
-function tilemap.set_physics_enabled(self, enabled) end
-
----Returns the world-space bounds of a chunk. Useful for spawning or querying.
----@param self Actor 
----@param cx integer chunk X coordinate
----@param cy integer chunk Y coordinate
----@return number minimum world X
----@return number minimum world Y
----@return number maximum world X
----@return number maximum world Y
-function tilemap.get_chunk_bounds(self, cx, cy) end
-
----Erases a rectangle (sets tiles to empty). Order of corners does not matter.
----@param self Actor 
----@param x1 integer first corner tile X
----@param y1 integer first corner tile Y
----@param x2 integer opposite corner tile X
----@param y2 integer opposite corner tile Y
-function tilemap.erase_rect(self, x1, y1, x2, y2) end
-
----Overrides the tile size for this layer. 0 = use TileSet default.
----@param self Actor 
----@param size number tile size in world units (0 = default)
-function tilemap.set_tile_size(self, size) end
-
----Sets default flip flags for newly placed tiles via set_tile/fill_rect.
----@param self Actor 
----@param flip_x boolean mirror horizontally by default
----@param flip_y boolean mirror vertically by default
-function tilemap.set_default_flip(self, flip_x, flip_y) end
-
----Returns a table with debug info about this tilemap layer.
----@param self Actor 
----@return table fields: tileset_guid, layer, z_offset, physics_enabled, tile_size_override, default_flip_x, default_flip_y
-function tilemap.describe(self) end
-
-
 -- ── anim ──
 ---Adds an AnimationPlayer to this actor when it does not already have one.
----@param self Actor 
+---@param self Actor
 function anim.new(self) end
 
 ---Decodes a .anim clip file and registers it, returning the clip id for anim.play. Calling it again for the same path hot-reloads the clip under the same id, so playback position is kept.
@@ -1857,124 +1882,124 @@ function anim.new(self) end
 function anim.load(path) end
 
 ---Plays a clip. A positive blend crossfades over that many seconds instead of cutting.
----@param self Actor 
+---@param self Actor
 ---@param clip_id integer? #current# clip handle to play (0 = nothing)
 ---@param blend number? #0# crossfade seconds; 0 cuts
 function anim.play(self, clip_id, blend) end
 
 ---Stops playback and clears the current clip.
----@param self Actor 
+---@param self Actor
 function anim.stop(self) end
 
 ---Pauses playback by setting speed to 0; the clip and time are kept.
----@param self Actor 
+---@param self Actor
 function anim.pause(self) end
 
 ---Resumes a paused player by restoring speed 1; a no-op otherwise.
----@param self Actor 
+---@param self Actor
 function anim.resume(self) end
 
 ---Jumps to a time in seconds inside the current clip.
----@param self Actor 
+---@param self Actor
 ---@param time number seconds from the clip start
 function anim.seek(self, time) end
 
 ---Sets the playback rate: 1 is normal, negative plays in reverse.
----@param self Actor 
+---@param self Actor
 ---@param speed number time multiplier
 function anim.set_speed(self, speed) end
 
 ---Queues a clip to start when the current one finishes (up to four).
----@param self Actor 
+---@param self Actor
 ---@param clip_id integer clip handle to queue
 function anim.queue(self, clip_id) end
 
 ---Sets one playback parameter by name: speed, time, clip, blend or state. Unknown names are ignored.
----@param self Actor 
+---@param self Actor
 ---@param name string 'speed' | 'time' | 'clip' | 'blend' | 'state'
 ---@param value number new value for the parameter
 function anim.set_param(self, name, value) end
 
 ---Current playback state (0 idle, 1 playing, 2 paused, 3 finished).
----@param self Actor 
+---@param self Actor
 ---@return integer playback state
 function anim.state(self) end
 
 ---Current time in seconds inside the playing clip.
----@param self Actor 
+---@param self Actor
 ---@return number seconds from the clip start
 function anim.time(self) end
 
 ---Duration in seconds of the current clip; 0 when the clip is unknown.
----@param self Actor 
+---@param self Actor
 ---@return number clip duration in seconds
 function anim.length(self) end
 
 ---True while the player is in the playing state.
----@param self Actor 
+---@param self Actor
 ---@return boolean true when playing
 function anim.is_playing(self) end
 
 
 -- ── ui ──
 ---Places the widget at an anchor preset: top_left … bottom_right, stretch_h, stretch_v or full_rect.
----@param self Actor 
+---@param self Actor
 ---@param anchor string "top_left" | "top_center" | "top_right" | "middle_left" | "center" | "middle_right" | "bottom_left" | "bottom_center" | "bottom_right" | "stretch_h" | "stretch_v" | "full_rect"
 function ui.set_anchor(self, anchor) end
 
 ---Displacement from the resolved anchor point, in canvas pixels.
----@param self Actor 
+---@param self Actor
 ---@param x number horizontal offset
 ---@param y number vertical offset, positive down
 function ui.set_offset(self, x, y) end
 
 ---Widget size in canvas pixels (ignored by `full_rect` and by the axis a stretch preset fills).
----@param self Actor 
+---@param self Actor
 ---@param w number width in canvas pixels
 ---@param h number height in canvas pixels
 function ui.set_size(self, w, h) end
 
 ---Where the anchor point sits on the widget: 0,0 is its top-left, 0.5,0.5 centres it.
----@param self Actor 
+---@param self Actor
 ---@param x number 0..1 across the width
 ---@param y number 0..1 down the height
 function ui.set_pivot(self, x, y) end
 
 ---The insets the stretch presets use. Ignored by the nine point anchors.
----@param self Actor 
----@param top number 
----@param right number 
----@param bottom number 
----@param left number 
+---@param self Actor
+---@param top number
+---@param right number
+---@param bottom number
+---@param left number
 function ui.set_margin(self, top, right, bottom, left) end
 
 ---Paint and hit-test tie-break: a higher order draws later and wins a click. Equal orders fall back to spawn order.
----@param self Actor 
+---@param self Actor
 ---@param order integer any integer; additive across widgets
 function ui.set_order(self, order) end
 
 ---Whether the widget is drawn this frame.
----@param self Actor 
----@param visible boolean 
+---@param self Actor
+---@param visible boolean
 function ui.set_visible(self, visible) end
 
 ---Whether the widget blocks world input and can be hovered/clicked. Labels and bars never capture regardless.
----@param self Actor 
----@param interactive boolean 
+---@param self Actor
+---@param interactive boolean
 function ui.set_interactive(self, interactive) end
 
 ---The widget's string: a label's body, a button's caption or a bar's text. Truncated at 128 bytes.
----@param self Actor 
+---@param self Actor
 ---@param text string the text to draw (max 128 bytes, silently truncated)
 function ui.set_text(self, text) end
 
 ---Which font the text uses: 0 is the engine default, any other id comes from `ui.font_load`.
----@param self Actor 
+---@param self Actor
 ---@param id integer font id from ui.font_load, or 0 for the default
 function ui.set_font(self, id) end
 
 ---The widget's primary colour: a label's text, a panel's fill, a button's caption or a bar's fill.
----@param self Actor 
+---@param self Actor
 ---@param r number red 0..1
 ---@param g number green 0..1
 ---@param b number blue 0..1
@@ -1982,7 +2007,7 @@ function ui.set_font(self, id) end
 function ui.set_color(self, r, g, b, a) end
 
 ---A button's four colours, each a `{ r, g, b, a }` array (alpha optional). A nil table leaves that colour unchanged.
----@param self Actor 
+---@param self Actor
 ---@param normal table { r, g, b, a } when idle
 ---@param hover table { r, g, b, a } under the pointer
 ---@param pressed table { r, g, b, a } while held
@@ -1990,7 +2015,7 @@ function ui.set_color(self, r, g, b, a) end
 function ui.set_colors(self, normal, hover, pressed, text) end
 
 ---A panel's outline. Zero width or zero alpha draws none.
----@param self Actor 
+---@param self Actor
 ---@param r number red 0..1
 ---@param g number green 0..1
 ---@param b number blue 0..1
@@ -1999,34 +2024,34 @@ function ui.set_colors(self, normal, hover, pressed, text) end
 function ui.set_border(self, r, g, b, a, width) end
 
 ---Whether a progress bar draws its text (e.g. "7 / 10") over the fill.
----@param self Actor 
----@param show boolean 
+---@param self Actor
+---@param show boolean
 function ui.set_show_text(self, show) end
 
 ---A progress bar's fill, clamped to 0..1.
----@param self Actor 
+---@param self Actor
 ---@param value number 0..1 fraction filled
 function ui.set_value(self, value) end
 
 ---A label's horizontal alignment inside its rect: "left", "center" or "right".
----@param self Actor 
+---@param self Actor
 ---@param align string "left" | "center" | "right"
 function ui.set_align(self, align) end
 
 ---A button's enabled flag. A disabled button is inert: no hover, no click, no pointer capture.
----@param self Actor 
----@param enabled boolean 
+---@param self Actor
+---@param enabled boolean
 function ui.set_enabled(self, enabled) end
 
 ---The pixel size `text` would occupy in this widget's font. Nil when no UI system is wired.
----@param self Actor 
+---@param self Actor
 ---@param text string the string to measure
 ---@return number width in pixels
 ---@return number height in pixels (the line box)
 function ui.measure(self, text) end
 
 ---The screen-pixel rect the UI system resolved this frame: x, y, width, height.
----@param self Actor 
+---@param self Actor
 ---@return number x of the top-left corner
 ---@return number y of the top-left corner
 ---@return number width in pixels
@@ -2034,12 +2059,12 @@ function ui.measure(self, text) end
 function ui.rect(self) end
 
 ---True while the pointer is over this widget.
----@param self Actor 
+---@param self Actor
 ---@return boolean true when the pointer is over the widget
 function ui.hovered(self) end
 
 ---True while this button is being held down.
----@param self Actor 
+---@param self Actor
 ---@return boolean true while held
 function ui.pressed(self) end
 

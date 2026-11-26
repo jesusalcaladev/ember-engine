@@ -19,8 +19,9 @@
 //! The rule the roadmap states — "no metadata → the binding does not merge" —
 //! is enforced mechanically: `bindings.zig` registers its C functions through
 //! `assertAllDocumented`, a comptime check that every registered name has an
-//! entry here with a non-empty summary and example. A new binding without
-//! metadata is a compile error, not a review comment.
+//! entry here with a non-empty summary and example, AND that every entry here
+//! names a real registered binding. A new binding without metadata — or a
+//! stale entry for a deleted one — is a compile error, not a review comment.
 //!
 //! Why comptime structs and not Zig doc-comments: Zig does not expose
 //! `///`-comments through `@typeInfo`, so "doc-comments" as a *reflection*
@@ -741,6 +742,43 @@ pub const bindings = [_]Binding{
         .returns = &.{},
         .example =
         \\audio.set_bus_send("sfx", "reverb", 0.25)
+        ,
+    },
+    .{
+        .name = "audio.set_bus_eq",
+        .module = "audio",
+        .signature = "audio.set_bus_eq(bus, band, enabled, freq, q, gain_db)",
+        .summary = "Sets one EQ band on a bus. Band 1 is a low shelf, 2 a peaking mid, 3 a high shelf.",
+        .params = &.{
+            .{ .name = "bus", .kind = .any, .doc = "bus name or id" },
+            .{ .name = "band", .kind = .number, .doc = "1 low shelf, 2 mid peak, 3 high shelf" },
+            .{ .name = "enabled", .kind = .boolean, .doc = "false designs a flat band" },
+            .{ .name = "freq", .kind = .number, .doc = "corner/centre frequency in Hz, 20..20000" },
+            .{ .name = "q", .kind = .number, .doc = "resonance, 0.5..4 (used by the mid band)" },
+            .{ .name = "gain_db", .kind = .number, .doc = "cut/boost in dB, -18..18" },
+        },
+        .returns = &.{},
+        .example =
+        \\audio.set_bus_eq("music", 2, true, 1200, 1.0, -4.5)
+        ,
+    },
+    .{
+        .name = "audio.bus_eq",
+        .module = "audio",
+        .signature = "audio.bus_eq(bus, band) -> enabled, freq, q, gain_db",
+        .summary = "Reads a bus EQ band as stored, before the coefficient design. Matches the mixer panel.",
+        .params = &.{
+            .{ .name = "bus", .kind = .any, .doc = "bus name or id" },
+            .{ .name = "band", .kind = .number, .doc = "1 low shelf, 2 mid peak, 3 high shelf" },
+        },
+        .returns = &.{
+            .{ .kind = .boolean, .doc = "whether the band is enabled" },
+            .{ .kind = .number, .doc = "frequency in Hz" },
+            .{ .kind = .number, .doc = "Q" },
+            .{ .kind = .number, .doc = "gain in dB" },
+        },
+        .example =
+        \\local on, hz, q, db = audio.bus_eq("music", 2)
         ,
     },
     .{
@@ -1517,7 +1555,7 @@ pub const bindings = [_]Binding{
     .{
         .name = "environment.set_bloom",
         .module = "environment",
-        .signature = "environment.set_bloom(intensity, threshold)",
+        .signature = "environment.set_bloom(self, intensity, threshold)",
         .summary = "How much bloom is added, and the luminance above which a pixel contributes to it. Zero intensity skips the four-pass chain entirely rather than running it with a zero multiplier.",
         .params = &.{
             .{ .name = "self", .kind = .actor, .doc = "" },
@@ -1530,23 +1568,10 @@ pub const bindings = [_]Binding{
         \\\environment.set_bloom(actor, 0.4, 0.85)
         ,
     },
-    .{
-        .name = "environment.set_sky",
-        .module = "environment",
-        .signature = "environment.set_sky(self, r, g, b)",
-        .summary = "The radiance a ray that escapes the occluder mask carries. This is the base case of every GI merge, so it decides whether light bouncing around a corner is warm at sunset or white at noon.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor, .doc = "" },
-            .{ .name = "r", .kind = .number, .doc = "red" },
-            .{ .name = "g", .kind = .number, .doc = "green" },
-            .{ .name = "b", .kind = .number, .doc = "blue" },
-        },
-        .returns = &.{
-        },
-        .example =
-        \\\environment.set_sky(actor, 0.4, 0.45, 0.6)
-        ,
-    },
+    // NOTE: `environment.set_sky` / `set_gi` / `get_sky` were removed with GI
+    // (commit 08fa448). Documenting them here after the bindings were deleted
+    // advertised calls Lua did not have — the reverse gate now forbids exactly
+    // that, so do not re-add them without a binding in `environment_regs`.
     // ── M9: scene transitions (the fade) ──────────────────────────────────────
     .{
         .name = "scene.fade_out",
@@ -2094,21 +2119,6 @@ pub const bindings = [_]Binding{
         ,
     },
     .{
-        .name = "environment.set_bloom",
-        .module = "environment",
-        .signature = "environment.set_bloom(self, threshold)",
-        .summary = "A wash over the whole scene, which is how a bright room stops looking like a dark room with five torches in it. 0 disables it.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor, .doc = "" },
-            .{ .name = "threshold", .kind = .number, .doc = "0..0.2" },
-        },
-        .returns = &.{
-        },
-        .example =
-        \\environment.set_bloom(self, 0.8)
-        ,
-    },
-    .{
         .name = "environment.set_tonemap",
         .module = "environment",
         .signature = "environment.set_tonemap(self, enabled)",
@@ -2121,6 +2131,23 @@ pub const bindings = [_]Binding{
         },
         .example =
         \\environment.set_tonemap(self, true)
+        ,
+    },
+    .{
+        .name = "environment.set_grade",
+        .module = "environment",
+        .signature = "environment.set_grade(self, vignette, grain, chromatic)",
+        .summary = "Opt-in cinematic post grade: corner darkening, film grain and radial chromatic aberration. All zero by default and free when off.",
+        .params = &.{
+            .{ .name = "self", .kind = .actor, .doc = "" },
+            .{ .name = "vignette", .kind = .number, .doc = "0..1" },
+            .{ .name = "grain", .kind = .number, .doc = "0..1" },
+            .{ .name = "chromatic", .kind = .number, .doc = "0..1" },
+        },
+        .returns = &.{
+        },
+        .example =
+        \\environment.set_grade(self, 0.45, 0.03, 0.2)
         ,
     },
     .{
@@ -2194,6 +2221,23 @@ pub const bindings = [_]Binding{
         \\local near, far = environment.get_fog(self)
         ,
     },
+    .{
+        .name = "environment.get_grade",
+        .module = "environment",
+        .signature = "environment.get_grade(self) -> number, number, number",
+        .summary = "Reads back the vignette, grain and chromatic dials set by set_grade.",
+        .params = &.{
+            .{ .name = "self", .kind = .actor, .doc = "" },
+        },
+        .returns = &.{
+            .{ .kind = .number, .doc = "vignette" },
+            .{ .kind = .number, .doc = "grain" },
+            .{ .kind = .number, .doc = "chromatic" },
+        },
+        .example =
+        \\local v, g, c = environment.get_grade(self)
+        ,
+    },
     // ── M4.5: camera ────────────────────────────────────────────────────────
     // ── M7: the light set the acceptance test and the inspector use ─────────
     .{
@@ -2214,21 +2258,6 @@ pub const bindings = [_]Binding{
         .example =
         \\-- a warm torch
         \\light.new(self, 0, 192, 1.0, 0.69, 0.41, 1)
-        ,
-    },
-    .{
-        .name = "light.set_cone",
-        .module = "light",
-        .signature = "light.set_cone(self, degrees, penumbra)",
-        .summary = "A spotlight's opening and soft edge. Degrees in, because that is how a cone is authored; the penumbra is 0..1.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "degrees", .kind = .number, .doc = "full opening angle" },
-            .{ .name = "penumbra", .kind = .number, .doc = "0..1; 0.2 is a typical flashlight" },
-        },
-        .returns = &.{},
-        .example =
-        \\light.set_cone(self, 45, 0.25)
         ,
     },
     .{
@@ -4787,130 +4816,10 @@ pub const bindings = [_]Binding{
         \\if globals.exists("flow") then globals.get("flow"):resume() end
         ,
     },
-    // ── M15: TileMap (chunked tile layers) ─────────────────────────────────────
-    .{
-        .name = "tilemap.set_tileset",
-        .module = "tilemap",
-        .signature = "tilemap.set_tileset(self, tileset_guid)",
-        .summary = "Sets the TileSet (tile palette) this layer draws from. The GUID is in 'asset_XXXXXXXXXXXXXXXX' format.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "tileset_guid", .kind = .string, .doc = "TileSet asset GUID from the asset registry" },
-        },
-        .returns = &.{},
-        .example =
-        \\tilemap.set_tileset(self, "asset_0123456789abcdef")
-        ,
-    },
-    .{
-        .name = "tilemap.set_tile",
-        .module = "tilemap",
-        .signature = "tilemap.set_tile(self, tile_x, tile_y, atlas_index, flip_x?, flip_y?)",
-        .summary = "Sets a single tile at the given tile coordinates. Flip flags are optional.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "tile_x", .kind = .integer, .doc = "tile coordinate X (not pixels)" },
-            .{ .name = "tile_y", .kind = .integer, .doc = "tile coordinate Y (not pixels)" },
-            .{ .name = "atlas_index", .kind = .integer, .doc = "index into the TileSet atlas (0 = empty)" },
-            .{ .name = "flip_x", .kind = .boolean, .default = "false", .doc = "mirror horizontally" },
-            .{ .name = "flip_y", .kind = .boolean, .default = "false", .doc = "mirror vertically" },
-        },
-        .returns = &.{},
-        .example =
-        \\-- place a grass tile at (5, 3) with atlas index 1
-        \\tilemap.set_tile(self, 5, 3, 1)
-        \\-- place a flipped tile
-        \\tilemap.set_tile(self, 6, 3, 2, true, false)
-        ,
-    },
-    .{
-        .name = "tilemap.get_tile",
-        .module = "tilemap",
-        .signature = "tilemap.get_tile(self, tile_x, tile_y) -> atlas_index, flip_x, flip_y",
-        .summary = "Returns the tile at the given coordinates, or 0/false/false if empty.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "tile_x", .kind = .integer, .doc = "tile coordinate X" },
-            .{ .name = "tile_y", .kind = .integer, .doc = "tile coordinate Y" },
-        },
-        .returns = &.{
-            .{ .kind = .integer, .doc = "atlas index (0 = empty)" },
-            .{ .kind = .boolean, .doc = "flip_x flag" },
-            .{ .kind = .boolean, .doc = "flip_y flag" },
-        },
-        .example =
-        \\local idx, fx, fy = tilemap.get_tile(self, 5, 3)
-        \\if idx > 0 then log.info("tile at 5,3 is " .. idx) end
-        ,
-    },
-    .{
-        .name = "tilemap.fill_rect",
-        .module = "tilemap",
-        .signature = "tilemap.fill_rect(self, x1, y1, x2, y2, atlas_index)",
-        .summary = "Fills a rectangle (inclusive) with the same tile. Order of corners does not matter.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "x1", .kind = .integer, .doc = "first corner tile X" },
-            .{ .name = "y1", .kind = .integer, .doc = "first corner tile Y" },
-            .{ .name = "x2", .kind = .integer, .doc = "opposite corner tile X" },
-            .{ .name = "y2", .kind = .integer, .doc = "opposite corner tile Y" },
-            .{ .name = "atlas_index", .kind = .integer, .doc = "tile atlas index to fill with" },
-        },
-        .returns = &.{},
-        .example =
-        \\-- fill a 10x10 floor area with grass (atlas index 1)
-        \\tilemap.fill_rect(self, 0, 0, 9, 9, 1)
-        ,
-    },
-    .{
-        .name = "tilemap.set_layer",
-        .module = "tilemap",
-        .signature = "tilemap.set_layer(self, layer)",
-        .summary = "Sets the render layer (draw order). Lower layers draw first.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "layer", .kind = .integer, .doc = "render layer (0 = default, negative = behind, positive = front)" },
-        },
-        .returns = &.{},
-        .example =
-        \\tilemap.set_layer(self, -1) -- draw behind the player
-        ,
-    },
-    .{
-        .name = "tilemap.set_physics_enabled",
-        .module = "tilemap",
-        .signature = "tilemap.set_physics_enabled(self, enabled)",
-        .summary = "Enables or disables physics collision for this tile layer.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "enabled", .kind = .boolean, .doc = "true = collidable, false = no collision" },
-        },
-        .returns = &.{},
-        .example =
-        \\tilemap.set_physics_enabled(self, true) -- this layer blocks movement
-        ,
-    },
-    .{
-        .name = "tilemap.get_chunk_bounds",
-        .module = "tilemap",
-        .signature = "tilemap.get_chunk_bounds(self, cx, cy) -> min_x, min_y, max_x, max_y",
-        .summary = "Returns the world-space bounds of a chunk. Useful for spawning or querying.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "cx", .kind = .integer, .doc = "chunk X coordinate" },
-            .{ .name = "cy", .kind = .integer, .doc = "chunk Y coordinate" },
-        },
-        .returns = &.{
-            .{ .kind = .number, .doc = "minimum world X" },
-            .{ .kind = .number, .doc = "minimum world Y" },
-            .{ .kind = .number, .doc = "maximum world X" },
-            .{ .kind = .number, .doc = "maximum world Y" },
-        },
-        .example =
-        \\local min_x, min_y, max_x, max_y = tilemap.get_chunk_bounds(self, 0, 0)
-        \\log.info("chunk 0,0 spans " .. min_x .. " to " .. max_x)
-        ,
-    },
+    // ── M15: TileMap, continued ───────────────────────────────────────────────
+    // The core paint/setter entries live in the tilemap block above. These three
+    // used to be documented but had no binding (the reverse gate now catches
+    // that): erase_rect, set_default_flip and describe are real C bindings too.
     .{
         .name = "tilemap.erase_rect",
         .module = "tilemap",
@@ -4930,24 +4839,10 @@ pub const bindings = [_]Binding{
         ,
     },
     .{
-        .name = "tilemap.set_tile_size",
-        .module = "tilemap",
-        .signature = "tilemap.set_tile_size(self, size)",
-        .summary = "Overrides the tile size for this layer. 0 = use TileSet default.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "size", .kind = .number, .doc = "tile size in world units (0 = default)" },
-        },
-        .returns = &.{},
-        .example =
-        \\tilemap.set_tile_size(self, 64) -- use 64px tiles instead of TileSet default
-        ,
-    },
-    .{
         .name = "tilemap.set_default_flip",
         .module = "tilemap",
         .signature = "tilemap.set_default_flip(self, flip_x, flip_y)",
-        .summary = "Sets default flip flags for newly placed tiles via set_tile/fill_rect.",
+        .summary = "Sets default flip flags for newly placed tiles via set_tile/fill_rect. Explicit flip arguments still win; omitting them uses these defaults.",
         .params = &.{
             .{ .name = "self", .kind = .actor },
             .{ .name = "flip_x", .kind = .boolean, .doc = "mirror horizontally by default" },
@@ -5523,10 +5418,28 @@ pub fn assertAllDocumented(comptime registered: []const []const u8) void {
                 @compileError("binding '" ++ name ++ "' has empty metadata: signature, summary and example are all mandatory");
         }
     }
-    // Direction 2 — every entry must be REGISTERED — lives in `bindings.zig`,
-    // which owns the authoritative name list (`registered_names`). Checking it
-    // here would need a comptime walk over a slice this function cannot see,
-    // and Zig refuses to `@compileError` on a runtime comparison.
+    // Direction 2: every entry here must be REGISTERED. This is the gate the
+    // phantom functions slipped through: `environment.set_sky` and the three
+    // tilemap helpers were documented (and emitted into the stubs) long after
+    // their C functions were gone, and direction 1 alone could not see it — it
+    // only asks whether the names Lua HAS are described, never whether the
+    // names we DESCRIBE exist. `registered` arrives here at comptime from
+    // `bindings.zig`, so the whole check is compile-time too: a stale entry is
+    // a compile error, not a stub that teaches a call which fails at runtime.
+    inline for (bindings) |b| {
+        // `comptime blk` matters: a plain `var` would make the flag runtime in a
+        // non-`comptime` call (as in the identity test below), and the
+        // `@compileError` would then fire for EVERY binding whether registered
+        // or not. The block keeps the whole comparison on Zig's compile stack.
+        const registered_b = comptime blk: {
+            for (registered) |name| {
+                if (std.mem.eql(u8, b.name, name)) break :blk true;
+            }
+            break :blk false;
+        };
+        if (!registered_b)
+            @compileError("binding '" ++ b.name ++ "' has metadata but is not registered (remove the metadata entry or add it to registered_names)");
+    }
 }
 
 test "every binding has a summary and an example" {

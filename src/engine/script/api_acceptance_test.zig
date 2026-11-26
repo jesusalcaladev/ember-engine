@@ -26,6 +26,7 @@ const behavior_mod = @import("behavior.zig");
 const build_options = @import("options");
 const core_loop = @import("core").loop;
 const tween_mod = @import("tween.zig");
+const fmt_compat = @import("fmt_compat");
 
 /// One named check. `text` is Lua source that must evaluate to `true`; the
 /// script does its own asserting so the failure message can quote the value it
@@ -167,7 +168,7 @@ fn runCheck(allocator: std.mem.Allocator, check: Check) bool {
     // The buffer is owned here, so the slice handed to `loadBuffer` stays valid
     // for the whole run (a helper returning it would dangle on its own frame).
     var buf: [max_script_len]u8 = undefined;
-    const source = std.fmt.bufPrintZ(&buf, "{s}", .{check.text}) catch {
+    const source = fmt_compat.bufPrintZ(&buf, "{s}", .{check.text}) catch {
         std.debug.print("  script exceeds the {d}-byte buffer\n", .{max_script_len});
         return false;
     };
@@ -527,17 +528,20 @@ fn checkPhysics(allocator: std.mem.Allocator) bool {
             \\-- And the shared fields are under the SAME names in both, which is
             \\-- why `describe` is flat.
             \\if sd.energy == nil or sd.radius == nil then return false end
-            \\-- GI and bloom were unreachable: no environment.new, and no setter
-            \\-- for the sky, the GI switch, or the intensity that actually turns
-            \\-- the chain on.
+            \\-- Bloom and the grade were unreachable: no environment.new, and
+            \\-- no dial that actually turns the post chain on.
             \\environment.new(self)
-            \\environment.set_sky(self, 0.4, 0.45, 0.6)
-            \\local r, g, b = environment.get_sky(self)
-            \\if r ~= 0.4 or g ~= 0.45 or b ~= 0.6 then return false end
-            
+            \\environment.set_grade(self, 0.4, 0.03, 0.15)
             \\environment.set_bloom(self, 0.4, 0.85)
+            \\local v, g, c = environment.get_grade(self)
+            \\-- A real round-trip: assert the numbers, not just that the
+            \\-- setter did not raise. A tolerance catches a swapped dial
+            \\-- without failing on float conversion.
+            \\if math.abs(v - 0.4) > 0.001 then return false end
+            \\if math.abs(g - 0.03) > 0.001 then return false end
+            \\if math.abs(c - 0.15) > 0.001 then return false end
             \\local amb = environment.get_ambient(self)
-            \\return amb ~= nil and r == 0.4
+            \\return amb ~= nil
             ,
         },
         .{
@@ -775,7 +779,7 @@ fn checkStateMachines(allocator: std.mem.Allocator) bool {
             const SL = vm.state() orelse break :blk false;
 
             var buf: [2048]u8 = undefined;
-            const source = std.fmt.bufPrintZ(&buf, "{s}", .{sm_setup_src}) catch break :blk false;
+            const source = fmt_compat.bufPrintZ(&buf, "{s}", .{sm_setup_src}) catch break :blk false;
             vm.loadBuffer(source, "sm_acceptance") catch break :blk false;
             if (lua.lua_pcall(SL, 0, 0, 0) != 0) break :blk false;
 
@@ -826,7 +830,7 @@ fn checkStateMachines(allocator: std.mem.Allocator) bool {
 /// reason so the suite prints WHICH assertion broke.
 fn eval(L: ?*lua.lua_State, script: []const u8, fail: *[]const u8) bool {
     var buf: [4096]u8 = undefined;
-    const source = std.fmt.bufPrintZ(&buf, "{s}", .{script}) catch {
+    const source = fmt_compat.bufPrintZ(&buf, "{s}", .{script}) catch {
         fail.* = "script exceeds the buffer";
         return false;
     };
@@ -1083,6 +1087,11 @@ fn checkAudio(allocator: std.mem.Allocator) bool {
         \\  if bus.name == "sfx" and bus.send_amount > 0.2 then sent = true end
         \\end
         \\if not sent then return false end
+        \\audio.set_bus_eq("music", 2, true, 1200, 1.0, -4.5)
+        \\local on, hz, q, db = audio.bus_eq("music", 2)
+        \\if not on or math.abs(hz - 1200) > 1 or math.abs(db + 4.5) > 0.01 then return false end
+        \\audio.set_bus_eq("music", 2, false, 1200, 1.0, 0)
+        \\if audio.bus_eq("music", 2) then return false end
         \\audio.set_volume(V, 0.5)
         \\audio.set_pitch(V, 0.5)
         \\audio.stop(V)
@@ -1310,14 +1319,14 @@ fn checkAnimation(allocator: std.mem.Allocator) bool {
     var ok = true;
 
     var s1_buf: [1024]u8 = undefined;
-    const s1 = std.fmt.bufPrintZ(&s1_buf,
+    const s1 = fmt_compat.bufPrintZ(&s1_buf,
         "local id = anim.load([[{s}]])\nreturn type(id) == 'number' and id > 0\n", .{path}) catch return false;
     if (!runSrcBool(&vm, s1, "anim.load")) ok = false;
 
     // Loading the same path again must return the SAME id (the hot-reload
     // contract the players rely on to keep their time).
     var s2_buf: [1024]u8 = undefined;
-    const s2 = std.fmt.bufPrintZ(&s2_buf,
+    const s2 = fmt_compat.bufPrintZ(&s2_buf,
         "local a = anim.load([[{s}]])\nlocal b = anim.load([[{s}]])\nreturn a == b\n", .{ path, path }) catch return false;
     if (!runSrcBool(&vm, s2, "anim.reload")) ok = false;
 
@@ -1429,7 +1438,7 @@ fn checkAnimation(allocator: std.mem.Allocator) bool {
     while (tick < 60) : (tick += 1) anim_sys.update(&world, 1.0 / 60.0, no_signals);
     // The keyframe at 0.25 s fired the Lua method ONCE in the first second.
     var s4_buf: [128]u8 = undefined;
-    const s4 = std.fmt.bufPrintZ(&s4_buf, "return (footsteps or 0) == 1", .{}) catch return false;
+    const s4 = fmt_compat.bufPrintZ(&s4_buf, "return (footsteps or 0) == 1", .{}) catch return false;
     if (!runSrcBool(&behaviors.vm, s4, "method track")) {
         std.debug.print("  method track: script {d}, clip {d}, behavior errors {d}\n", .{ foot_id_script, foot_clip, behaviors.errors });
         ok = false;
