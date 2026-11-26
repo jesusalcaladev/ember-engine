@@ -59,6 +59,9 @@ pub const Icon = enum {
     folder,
     folder_open,
     file,
+    /// Unity's Game Object: a cube, not a document. Entities are things in the
+    /// world, so the hierarchy and inspector must not show a file glyph.
+    object,
     gear,
     play,
     pause,
@@ -134,6 +137,7 @@ pub const Icon = enum {
             .folder => "folder",
             .folder_open => "folder-open",
             .file => "file",
+            .object => "cube",
             .gear => "settings",
             .play => "player-play",
             .pause => "player-pause",
@@ -321,6 +325,27 @@ fn renderGeometry(dl: List, icon: Icon, c: Vec2, col: Rgba, box: f32, thickness:
             dl.pathStroke(col, t, false);
             dl.line(at(c, s * 0.62, -s * 0.30), at(c, s * 0.30, -s * 0.42), col, t);
             dl.line(at(c, s * 0.62, -s * 0.30), at(c, s * 0.52, -s * 0.62), col, t);
+        },
+
+        // ── World objects ─────────────────────────────────────────────────
+        .object => {
+            // A cube: the atlas PNG is the pretty version, this is the
+            // fallback when assets/icons is not shipped.
+            const w = s * 0.56;
+            const top = s * 0.30;
+            const y0 = -s * 0.52;
+            const y1 = s * 0.52;
+            dl.pathReset();
+            dl.pathLine(at(c, 0, y0));
+            dl.pathLine(at(c, w, y0 + top));
+            dl.pathLine(at(c, w, y1 - top));
+            dl.pathLine(at(c, 0, y1));
+            dl.pathLine(at(c, -w, y1 - top));
+            dl.pathLine(at(c, -w, y0 + top));
+            dl.pathStroke(col, t, true);
+            dl.line(at(c, -w, y0 + top), at(c, 0, y0 + 2 * top), col, t);
+            dl.line(at(c, 0, y0 + 2 * top), at(c, w, y0 + top), col, t);
+            dl.line(at(c, 0, y0 + 2 * top), at(c, 0, y1), col, t);
         },
 
         // ── Files ───────────────────────────────────────────────────────
@@ -680,7 +705,7 @@ test "ui icons: the set is total, so adding an icon is a compile error here" {
         _ = icon.size();
         switch (icon) {
             .chevron_right, .chevron_left, .chevron_down, .chevron_up, .check, .plus,
-            .minus, .close, .search, .folder, .folder_open, .file, .gear, .play,
+            .minus, .close, .search, .folder, .folder_open, .file, .object, .gear, .play,
             .pause, .stop, .skip_start, .skip_end, .refresh, .trash, .copy, .eye,
             .eye_off, .warning_, .info_, .error_, .success_, .lock_, .dot_, .dots,
             .undo, .redo, .save, .grid, .list_, .camera, .layers, .link, .unlink,

@@ -495,39 +495,6 @@ pub const AssetBrowser = struct {
         }
     }
 
-    /// The VS Code-style sidebar: folders and files always visible while you
-    /// edit. It is the SAME browser as the bottom Project panel — one cached
-    /// listing, one selection, two views — so there is no second model to keep
-    /// in sync and no extra filesystem walk in the frame.
-    pub fn drawSidebar(self: *AssetBrowser, ctx: *ui.Context) void {
-        drawing = self;
-        ui.text.caption(ctx, "Explorer");
-        ui.layout.space(ctx, 0.5);
-        _ = ui.input.search(.{
-            .ctx = ctx,
-            .id = "ab.side.search",
-            .buf = &self.filter_buf,
-            .capacity = @intCast(self.filter_buf.len),
-            .placeholder = "Search files…",
-        });
-        ui.layout.space(ctx, 1);
-
-        const avail = ui.draw.contentAvail();
-        const tree_h = @min(@as(f32, 180), @max(avail.y * 0.4, 60));
-        ui.cimgui.ember_ui_push_id_str(ui.cimgui.text("ab.side"));
-        const child_flags: c_int = @intCast(ui.cimgui.ChildFlags.Borders);
-
-        const tree_visible = ui.cimgui.ember_ui_begin_child("tree", 0, tree_h, child_flags, 0) != 0;
-        if (tree_visible) self.drawFolderPane(ctx);
-        ui.cimgui.ember_ui_end_child();
-
-        ui.layout.space(ctx, 1);
-        const files_visible = ui.cimgui.ember_ui_begin_child("files", 0, @max(avail.y - tree_h - 32, 40), child_flags, 0) != 0;
-        if (files_visible) scrollBody(ctx);
-        ui.cimgui.ember_ui_end_child();
-        ui.cimgui.ember_ui_pop_id();
-    }
-
     pub fn draw(self: *AssetBrowser, ctx: *ui.Context) void {
         const t = &ctx.theme;
         drawing = self;

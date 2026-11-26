@@ -49,6 +49,7 @@ theme: the accent when it is active, the dim grey when it is not.
 | `folder.png` | a closed folder |
 | `folder-open.png` | an open folder |
 | `file.png` | a document |
+| `cube.png` | an isometric cube — a Game Object in Hierarchy and Inspector |
 | `gear.png` | a cog (settings) |
 | `play.png` | a triangle (Play) |
 | `pause.png` | two bars (Pause) |

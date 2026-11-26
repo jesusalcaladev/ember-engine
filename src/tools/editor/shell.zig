@@ -701,13 +701,6 @@ fn drawSprite(ctx: *ui.Context) void {
     }
 }
 
-/// The left column's lower half: a file tree that stays visible in every
-/// workspace. VS Code keeps the explorer beside the code, not in a bottom dock
-/// you have to switch to; the same `AssetBrowser` powers both views.
-fn drawExplorer(ctx: *ui.Context) void {
-    ed_mod.active.?.assets.drawSidebar(ctx);
-}
-
 /// The document outline: functions and locals from the SAME parse that feeds
 /// diagnostics and completion. Clicking a row jumps the caret; no analysis
 /// happens here — the rows were computed outside the frame guard.
@@ -1036,28 +1029,17 @@ pub fn draw(ed: *Editor, ctx: *ui.Context, fb_w: u32, g: Geometry) void {
     // `Layout.split` existed in the saved layout but nothing used it. It is
     // the share of the column the hierarchy takes; the rest is the explorer,
     // so an editor has its files next to its code instead of behind a tab.
+    // ONE Unity-style Hierarchy, full height. The old left "Explorer" was a
+    // second file tree beside the bottom Project tab: two views of one cache,
+    // two places to click, and two selections that could drift. Files live in
+    // Project; the left column is the entity tree and nothing else.
     if (ed.panels.hierarchy) {
-        const share = std.math.clamp(ed.layout.split, 0.25, 0.75);
-        const hier_h = @min(@max(g.center_h * share, 80), @max(g.center_h - 80, 80));
         dock(ctx, "editor.hierarchy", .{
             .x = 0,
             .y = g.y0,
             .w = g.left,
-            .h = hier_h,
-        }, drawHierarchy);
-        dock(ctx, "editor.explorer", .{
-            .x = 0,
-            .y = g.y0 + hier_h,
-            .w = g.left,
-            .h = @max(g.center_h - hier_h, 1),
-        }, drawExplorer);
-    } else {
-        dock(ctx, "editor.explorer", .{
-            .x = 0,
-            .y = g.y0,
-            .w = g.left,
             .h = g.center_h,
-        }, drawExplorer);
+        }, drawHierarchy);
     }
 
     // ── Centre: the active workspace ──────────────────────────────────────
@@ -1175,25 +1157,6 @@ pub fn draw(ed: *Editor, ctx: *ui.Context, fb_w: u32, g: Geometry) void {
             .value = &ed.layout.left,
             .min = 150,
             .max = @max(w - g.right - min_center, 150),
-        });
-    }
-    // Hierarchy / Explorer share of the left column. `Layout.split` has been
-    // in the saved layout since forever but had no UI until the explorer was
-    // added — now the seam you see is the seam you can actually drag.
-    if (ed.panels.hierarchy and g.left > 0 and g.center_h > 160) {
-        const share = std.math.clamp(ed.layout.split, 0.25, 0.75);
-        const hier_h = @min(@max(g.center_h * share, 80), @max(g.center_h - 80, 80));
-        grip(ctx, .{
-            .id = "editor.seam.explorer",
-            .x = 0,
-            .y = g.y0 + hier_h - grip_w * 0.5,
-            .w = g.left,
-            .h = grip_w,
-            .axis = .horizontal,
-            .value = &ed.layout.split,
-            .scale = 1.0 / @max(g.center_h, 1),
-            .min = 0.25,
-            .max = 0.75,
         });
     }
     if (g.right > 0) {

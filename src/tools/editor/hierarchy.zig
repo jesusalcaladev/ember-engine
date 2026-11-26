@@ -119,14 +119,14 @@ fn hiddenByFold(world: *ecs.World, ed: *Editor, e: Entity) bool {
 
 /// The icon is the most interesting thing on the entity: a camera looks like a
 /// camera, a scripted actor has a gear. Three cases, checked in order, and
-/// everything else is a file — the point is to make a long list scannable by
-/// silhouette, not to enumerate every component.
+/// everything else is a Game Object cube — the point is to make a long list
+/// scannable by silhouette, not to enumerate every component.
 fn iconOf(world: *ecs.World, e: Entity) ui.icons.Icon {
     if (world.has(e, ecs.components.Camera2D)) return .camera;
     if (world.has(e, ecs.components.Script)) return .gear;
     if (world.has(e, ecs.components.ParticleEmitter2D)) return .dot_;
     if (world.has(e, ecs.components.Light2D)) return .info_;
-    return .file;
+    return .object;
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {

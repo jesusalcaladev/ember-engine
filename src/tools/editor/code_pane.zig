@@ -242,6 +242,22 @@ pub const Pane = struct {
     diags: []editor.diagnostics.Diagnostic = &.{},
     diags_version: u64 = std.math.maxInt(u64),
     diag_cursor: usize = 0,
+    /// The parse behind both diagnostics and hover. Kept alive so `help.Topic`
+    /// can borrow names from it without copying on every frame.
+    held_parsed: ?editor.parser.Result = null,
+    /// Outline rows, computed from the SAME parse as diagnostics and outside
+    /// the frame guard; the panel only reads them during draw.
+    outline_rows: []editor.outline.Row = &.{},
+
+    // ── Help / Ctrl+Click ─────────────────────────────────────────────────
+    help_open: bool = false,
+    /// Borrowed from `held_parsed` and the API registry; both outlive it.
+    help_topic: ?editor.help.Topic = null,
+
+    // ── Rename (F2) ───────────────────────────────────────────────────────
+    rename_open: bool = false,
+    rename_buf: [96]u8 = @as([96]u8, @splat(0)),
+    request_rename: bool = false,
 
     // ── Completion state ─────────────────────────────────────────────────
     items: []editor.complete.Item = &.{},
@@ -299,6 +315,8 @@ pub const Pane = struct {
     pub fn deinit(self: *Pane) void {
         self.dropCompletions();
         if (self.diags.len > 0) self.allocator.free(self.diags);
+        if (self.held_parsed) |*p| p.deinit(self.allocator);
+        if (self.outline_rows.len > 0) self.allocator.free(self.outline_rows);
         if (self.path.len > 0) self.allocator.free(self.path);
         self.view_tokens.deinit(self.allocator);
         self.item_views.deinit(self.allocator);
@@ -322,6 +340,13 @@ pub const Pane = struct {
         for (spans, 0..) |s, i| {
             self.view_tokens.items[i] = .{ .start = s.start, .len = s.len, .kind = codeKind(s.kind) };
         }
+        return self.view_tokens.items;
+    }
+
+    /// The tokens LAST warmed outside the frame guard. `tokens()` can run the
+    /// lexer and allocate, so a draw must never call it: an edit applied in
+    /// preFrame after the warm used to panic with "allocation outside arena".
+    pub fn cachedTokens(self: *const Pane) []const ui.CodeToken {
         return self.view_tokens.items;
     }
 
@@ -481,10 +506,15 @@ pub const Pane = struct {
         if (self.diags_version == self.buffer.version) return;
         if (self.diags.len > 0) self.allocator.free(self.diags);
         self.diags = &.{};
+        if (self.outline_rows.len > 0) self.allocator.free(self.outline_rows);
+        self.outline_rows = &.{};
+        if (self.held_parsed) |*p| p.deinit(self.allocator);
+        self.held_parsed = null;
         const src = self.buffer.textBytes();
-        var parsed = editor.parser.parse(self.allocator, src) catch return;
-        defer parsed.deinit(self.allocator);
+        const parsed = editor.parser.parse(self.allocator, src) catch return;
+        self.held_parsed = parsed;
         self.diags = editor.diagnostics.analyze(self.allocator, src, parsed) catch return;
+        self.outline_rows = editor.outline.outline(self.allocator, src, parsed, .{}) catch &.{};
         self.diags_version = self.buffer.version;
         if (self.diag_cursor >= self.diags.len) self.diag_cursor = 0;
     }
@@ -500,6 +530,61 @@ pub const Pane = struct {
             }
         }
         return .{ .errors = e, .warnings = w };
+    }
+
+    /// Moves the caret to a byte offset and centres that line — used by the
+    /// outline panel, whose rows are byte ranges from the same parse.
+    pub fn jumpTo(self: *Pane, offset: u32) void {
+        self.cursor.anchor = @min(offset, self.buffer.byteLen());
+        self.cursor.moveTo(offset);
+        const line = self.buffer.lineOfOffset(self.cursor.pos);
+        self.scroll = @max(@as(f32, @floatFromInt(line)) - 4.0, 0.0);
+    }
+
+    /// Ctrl+Click resolves the name at the CLICKED offset and opens the Help
+    /// dock. `hover` allocates nothing, so this is safe from a mouse callback.
+    fn isIdentByte(ch: u8) bool {
+        return std.ascii.isAlphanumeric(ch) or ch == '_';
+    }
+
+    /// F2 seeds the field with the identifier under the caret; the engine's
+    /// `rename` then rewrites every reference in scope as ONE undo act.
+    fn openRename(self: *Pane) void {
+        const src = self.buffer.textBytes();
+        var lo = @min(self.cursor.pos, @as(u32, @intCast(src.len)));
+        while (lo > 0 and isIdentByte(src[lo - 1])) lo -= 1;
+        var hi = lo;
+        while (hi < src.len and isIdentByte(src[hi])) hi += 1;
+        if (lo == hi) return;
+        const n = @min(@as(usize, hi - lo), self.rename_buf.len - 1);
+        @memcpy(self.rename_buf[0..n], src[lo .. lo + n]);
+        self.rename_buf[n] = 0;
+        self.rename_open = true;
+    }
+
+    fn doRename(self: *Pane) void {
+        const name = std.mem.sliceTo(&self.rename_buf, 0);
+        if (name.len == 0) return;
+        const n = editor.rename.rename(&self.buffer, self.allocator, self.cursor.pos, name) catch 0;
+        self.rename_open = false;
+        self.notice = if (n > 0) "renamed" else "no local to rename";
+        self.afterEdit();
+    }
+
+    fn openHelp(self: *Pane, offset: u32) void {
+        const parsed = self.held_parsed orelse return;
+        if (editor.help.hover(self.buffer.textBytes(), parsed, offset)) |topic| {
+            self.help_topic = topic;
+            self.help_open = true;
+        }
+    }
+
+    fn gotoDefinition(self: *Pane) void {
+        const parsed = self.held_parsed orelse return;
+        const span = editor.goto.definition(self.buffer.textBytes(), parsed, self.cursor.pos) orelse return;
+        self.cursor.anchor = span.start;
+        self.cursor.moveTo(span.start + span.len);
+        self.scroll = @max(@as(f32, @floatFromInt(self.buffer.lineOfOffset(span.start))) - 4.0, 0.0);
     }
 
     fn nextDiagnostic(self: *Pane) void {
@@ -596,7 +681,7 @@ pub const Pane = struct {
         }
 
         // ── Find strip ─────────────────────────────────────────────────────
-        if (ctrl and input.pressed(glfw.KEY_F)) {
+        if (ctrl and !shift and input.pressed(glfw.KEY_F)) {
             self.find_open = !self.find_open;
             self.dropCompletions();
             return;
@@ -609,6 +694,21 @@ pub const Pane = struct {
         // footer are useless if there is no way to reach the offending line.
         if (input.pressed(glfw.KEY_F8)) {
             self.nextDiagnostic();
+            return;
+        }
+        // F12 jumps to the declaration of the name under the caret. The engine
+        // resolves it from the parse without allocating, so a keystroke cannot
+        // fail because memory was tight.
+        if (input.pressed(glfw.KEY_F12)) {
+            self.gotoDefinition();
+            return;
+        }
+        if (input.pressed(glfw.KEY_F2)) {
+            self.openRename();
+            return;
+        }
+        if (self.rename_open and input.pressed(glfw.KEY_ESCAPE)) {
+            self.rename_open = false;
             return;
         }
 
@@ -636,17 +736,20 @@ pub const Pane = struct {
                 self.refreshCompletions(true) catch {};
                 return;
             }
-            // Ctrl+Home/End are the document ends; the plain forms are line ends.
+            if (shift and input.pressed(glfw.KEY_F)) {
+                self.request_format = true;
+                return;
+            }
         }
 
         // ── Movement ───────────────────────────────────────────────────────
         const page = self.pageLines();
         if (input.pressed(glfw.KEY_LEFT)) {
             self.buffer.breakRun();
-            self.cursor.moveLeft(shift);
+            if (ctrl) self.cursor.moveWordLeft(shift) else self.cursor.moveLeft(shift);
         } else if (input.pressed(glfw.KEY_RIGHT)) {
             self.buffer.breakRun();
-            self.cursor.moveRight(shift);
+            if (ctrl) self.cursor.moveWordRight(shift) else self.cursor.moveRight(shift);
         } else if (input.pressed(glfw.KEY_UP)) {
             self.buffer.breakRun();
             self.cursor.moveUp(shift);
@@ -663,10 +766,21 @@ pub const Pane = struct {
             self.cursor.movePageDown(shift);
         } else if (input.pressed(glfw.KEY_HOME)) {
             self.buffer.breakRun();
-            if (ctrl) self.cursor.moveHome(shift) else self.cursor.moveLineStart(shift);
+            if (ctrl) {
+                // Document start, not the first non-blank of the current line.
+                self.cursor.anchor = if (shift) self.cursor.pos else null;
+                self.cursor.moveTo(0);
+            } else {
+                self.cursor.moveLineStart(shift);
+            }
         } else if (input.pressed(glfw.KEY_END)) {
             self.buffer.breakRun();
-            self.cursor.moveLineEnd(shift);
+            if (ctrl) {
+                self.cursor.anchor = if (shift) self.cursor.pos else null;
+                self.cursor.moveTo(@intCast(self.buffer.byteLen()));
+            } else {
+                self.cursor.moveLineEnd(shift);
+            }
         } else if (input.pressed(glfw.KEY_BACKSPACE)) {
             self.cursor.backspace() catch return;
             self.afterEdit();
@@ -860,7 +974,7 @@ pub const Pane = struct {
         // ── Find / replace strip ───────────────────────────────────────────
         // Ctrl+F toggles it. Draw-lists use the screen origin; the widgets
         // listen to window-local coordinates, like every other control here.
-        const find_h: f32 = if (self.find_open) m.row_h() + m.gap() else 0;
+        const strip_h: f32 = if (self.find_open or self.rename_open) m.row_h() + m.gap() else 0;
         if (self.find_open) {
             ui.draw.setCursorPos(.{ .x = local.x + m.panel_pad(), .y = local.y + header_h });
             _ = ui.input.textField(.{
@@ -915,11 +1029,30 @@ pub const Pane = struct {
             }
         }
 
+        // ── Rename strip ───────────────────────────────────────────────────
+        if (self.rename_open) {
+            ui.draw.setCursorPos(.{ .x = local.x + m.panel_pad(), .y = local.y + header_h });
+            _ = ui.input.textField(.{
+                .ctx = ctx,
+                .id = "rename.new",
+                .buf = &self.rename_buf,
+                .capacity = @intCast(self.rename_buf.len - 1),
+                .placeholder = "Rename to…",
+                .width = @min(240.0, @max(avail.x * 0.4, 120.0)),
+                .on_enter = clickRename,
+                .ctx_arg = self,
+            });
+            cimgui.ember_ui_same_line(0, m.gap());
+            if (ui.button.icon(.{ .ctx = ctx, .id = "rename.ok", .icon = .check, .tooltip = "Rename (Enter)", .on_click = clickRename, .ctx_arg = self })) {}
+            cimgui.ember_ui_same_line(0, m.gap());
+            if (ui.button.icon(.{ .ctx = ctx, .id = "rename.no", .icon = .close, .tooltip = "Cancel (Esc)", .on_click = clickRenameCancel, .ctx_arg = self })) {}
+        }
+
         // ── The code view ──────────────────────────────────────────────────
         const footer_h: f32 = 26.0;
-        const code_y = local.y + header_h + find_h; // window-local, for SetCursorPos
-        const code_screen_y = origin.y + header_h + find_h; // screen, for draw-lists
-        const code_h = @max(avail.y - header_h - find_h - footer_h, 40.0);
+        const code_y = local.y + header_h + strip_h; // window-local, for SetCursorPos
+        const code_screen_y = origin.y + header_h + strip_h; // screen, for draw-lists
+        const code_h = @max(avail.y - header_h - strip_h - footer_h, 40.0);
         // `CodeView` asks the CURRENT layout cursor for its rect, so the cursor
         // has to be parked at the panel's top-left before the call.
         ui.draw.setCursorPos(.{ .x = local.x, .y = code_y });
@@ -933,10 +1066,10 @@ pub const Pane = struct {
         var sel: ?ui.code_view.Selection = null;
         if (self.cursor.selection()) |s| sel = .{ .from = s.from, .to = s.to };
 
-        // The token list for THIS version. `tokens()` re-tokenizes only when the
-        // buffer version moved, so this is a re-tag in the steady state and a
-        // lexer pass right after an edit — never once per frame.
-        const toks: []const ui.CodeToken = self.tokens() catch &[_]ui.CodeToken{};
+        // The main loop warms `tokens()` BEFORE tracker.beginFrame(). Reading
+        // the last warmed list here keeps highlighting one frame behind an
+        // edit at worst, instead of allocating inside the guard.
+        const toks: []const ui.CodeToken = self.cachedTokens();
         self.last_tokens = toks.len;
 
         // Map the engine's diagnostics onto the UI's marker shape. This is the
@@ -973,6 +1106,7 @@ pub const Pane = struct {
 
         const panel = ui.draw.rect(origin.x, code_screen_y, origin.x + avail.x, code_screen_y + code_h);
         self.handleMouse(ctx, panel, geom);
+        self.drawHoverTooltip(ctx, panel, geom);
         self.followCaret(geom.line_h, code_h);
 
         // ── Completion popup ───────────────────────────────────────────────
@@ -1067,6 +1201,10 @@ pub const Pane = struct {
             self.buffer.breakRun();
             self.cursor.moveTo(at);
             self.cursor.anchor = at;
+            // Ctrl+Click is the Godot-style "go to definition" gesture. The
+            // name is resolved from the parse at the CLICKED offset, not from
+            // wherever the caret happened to be before.
+            if (ctx.window.input.ctrl()) self.openHelp(at);
         } else if (mouse.down(0)) {
             self.buffer.breakRun();
             self.cursor.moveTo(at);
@@ -1097,6 +1235,33 @@ pub const Pane = struct {
             .x = panel.min.x + geom.gutter + 8.0 + @as(f32, @floatFromInt(col)) * geom.advance,
             .y = panel.min.y + (@as(f32, @floatFromInt(line)) - self.scroll + 1.0) * geom.line_h,
         };
+    }
+
+    /// Hover over a name resolves it through `editor.help` and shows the
+    /// registry summary — the Godot-style documentation hook from M5.5, minus
+    /// the Ctrl+Click panel (which opens the same topic on demand).
+    fn drawHoverTooltip(self: *Pane, ctx: *ui.Context, panel: cimgui.Rect, geom: Geom) void {
+        if (self.popup_open) return;
+        const mouse = &ctx.window.input.mouse;
+        const inside = mouse.x >= panel.min.x and mouse.x <= panel.max.x and
+            mouse.y >= panel.min.y and mouse.y <= panel.max.y;
+        if (!inside) return;
+        const parsed = self.held_parsed orelse return;
+        const at = offsetAtPoint(
+            self.buffer.textBytes(),
+            self.buffer.line_starts.items,
+            .{ .x = mouse.x, .y = mouse.y },
+            panel.min,
+            self.scroll,
+            geom.line_h,
+            geom.advance,
+            geom.gutter,
+            4,
+        );
+        const topic = editor.help.hover(self.buffer.textBytes(), parsed, at) orelse return;
+        const tip = if (topic.summary.len > 0) topic.summary else if (topic.signature.len > 0) topic.signature else topic.name;
+        if (tip.len == 0) return;
+        cimgui.ember_ui_set_tooltip(cimgui.text(tip));
     }
 
     // ── Click handlers (ImGui calls these from inside the draw) ──────────
@@ -1136,6 +1301,14 @@ pub const Pane = struct {
     fn clickFindClose(arg: ?*anyopaque) void {
         const self: *Pane = @ptrCast(@alignCast(arg.?));
         self.request_find_close = true;
+    }
+    fn clickRename(arg: ?*anyopaque) void {
+        const self: *Pane = @ptrCast(@alignCast(arg.?));
+        self.request_rename = true;
+    }
+    fn clickRenameCancel(arg: ?*anyopaque) void {
+        const self: *Pane = @ptrCast(@alignCast(arg.?));
+        self.rename_open = false;
     }
 
     /// Runs the actions a click asked for. Called OUTSIDE the draw, next frame,
@@ -1187,6 +1360,10 @@ pub const Pane = struct {
             self.request_find_close = false;
             self.find_open = false;
             self.find_note_len = 0;
+        }
+        if (self.request_rename) {
+            self.request_rename = false;
+            self.doRename();
         }
     }
 };

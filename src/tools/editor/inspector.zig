@@ -183,7 +183,7 @@ fn scrollBody(ctx: *ui.Context) void {
         .ctx = ctx,
         .id = "insp.name.field",
         .text = label,
-        .icon = .file,
+        .icon = .object,
         .variant = .ghost,
         .width = @max(ui.draw.contentAvail().x - 4, 1),
         .tooltip = "Click to rename (F2)",
