@@ -40,6 +40,7 @@ const sprite_editor = @import("sprite_editor.zig");
 const editor_shell = @import("shell.zig");
 const editor_state = @import("editor_state.zig");
 const script_contexts = @import("script_contexts.zig");
+const inspector = @import("inspector.zig");
 
 const Model = session.model.Model;
 const log = core.log.scoped("editor");
@@ -713,6 +714,26 @@ pub fn main(init: std.process.Init) !void {
     };
     defer lighting.deinit();
 
+    // Automatic occluders in the viewport use the SAME seam as the game: a
+    // page's alpha becomes the silhouette the moment that page uploads. Eager
+    // atlas creation here is the TODO in runtime/main.zig in miniature — a
+    // binding-created manager would be too late for the first scene preview.
+    const atlas_side: u32 = 2048;
+    if (renderer.createAtlasManager(atlas_side, atlas_side)) |atlas_handle| {
+        behaviors.ctx.atlas_manager = atlas_handle;
+        const raw = @intFromPtr(atlas_handle);
+        if (raw > 0 and raw - 1 < dawn.atlas_managers.items.len) {
+            dawn.atlas_managers.items[raw - 1].onPageUploaded(
+                &lighting,
+                lighting_driver.Driver.registerCoverageForPage,
+            );
+        } else {
+            log.warn("atlas coverage hook: handle outside the backend's manager list", .{});
+        }
+    } else {
+        log.info("no sprite atlas (headless or no renderer): viewport shadows fall back to rectangles", .{});
+    }
+
     var fader = fade.Fader{};
 
     var particles = particles_sys.System.init(boot_alloc);
@@ -794,6 +815,10 @@ pub fn main(init: std.process.Init) !void {
     var project_config: ?*project.config.Config = project.config.load(boot_alloc, project.config.default_path) catch null;
     defer if (project_config) |c| c.destroy(boot_alloc);
     applyDisplayConfig(&editor, project_config);
+    // The script flow edits the project's behaviour table, so the editor holds
+    // the same config the runtime reads (and not a copy). A config created by
+    // the first script lands on this pointer in `preFrame`.
+    editor.project_config = project_config;
 
     // The game clock: the global time scale. Owned here and published BEFORE
     // any script starts, exactly like the runtime — a global's `start()` that
@@ -831,6 +856,34 @@ pub fn main(init: std.process.Init) !void {
         .nav = &nav_grid,
         .audio = audio_system,
     });
+
+    // ── Behaviour scripts from the config ────────────────────────────────
+    // The `scripts { behavior "..." }` list, in the same order the runtime
+    // loads it. The ORDER IS THE ID: `setBehaviorId(i + 1, ...)` is what makes
+    // an entity's `Script {script: N}` meaningful, and without this block the
+    // editor attached components the Play loop could never resolve.
+    if (project_config) |c| {
+        for (c.scripts.behavior, 0..) |path, i| {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, boot_alloc, .limited(assets.script_asset.default_max_bytes)) catch {
+                log.warn("behavior script '{s}': file not found, skipping it", .{path});
+                continue;
+            };
+            defer boot_alloc.free(bytes);
+            const v = assets.script_asset.validate(bytes, assets.script_asset.default_max_bytes) catch |err| {
+                log.warn("behavior script '{s}' rejected ({s}), skipping it", .{ path, @errorName(err) });
+                continue;
+            };
+            const id = behaviors.load(path, v.source) catch |err| {
+                log.warn("behavior script '{s}' failed to compile ({s})", .{ path, @errorName(err) });
+                continue;
+            };
+            behaviors.setBehaviorId(@intCast(i + 1), id);
+        }
+        if (behaviors.behaviorCount() != 0) {
+            log.info("behaviors: {d} script(s) declared", .{behaviors.behaviorCount()});
+        }
+    }
 
     // ── Global scripts from the config ───────────────────────────────────
     // The `scripts { global "..." }` section, mounted before the first frame
@@ -1147,6 +1200,24 @@ pub fn main(init: std.process.Init) !void {
         // ── Editor pre-frame (queued edits, asset refresh, scene replace) ─────
         editor.preFrame();
         if (editor.should_quit) break;
+
+        // A document opened THIS frame (Project double-click, Quick Open, the
+        // Open menu) is loaded inside preFrame — AFTER the warm above. Its
+        // token cache is still empty, and drawContents only reads cached
+        // tokens. Re-lexing inside the guard below is the exact SIGABRT that
+        // used to kill the editor when a script was opened. Warm every live
+        // slot here, still outside the guard: an unchanged document costs one
+        // integer compare, so this is not a per-frame lex.
+        // Only the first `pane_count` slots are INITIALISED. `setPanePool`
+        // points all eight slots into the pool, so iterating the whole array
+        // would call tokens() on raw, never-inited Panes — another SIGABRT,
+        // this time from a garbage token buffer.
+        if (editor.workspace == .script) {
+            var slot_i: usize = 0;
+            while (slot_i < @min(editor.pane_count, editor.pane_slots.len)) : (slot_i += 1) {
+                if (editor.pane_slots[slot_i]) |p| _ = p.tokens() catch {};
+            }
+        }
         // A structural edit (spawn, undo, a tile painted into a new entity) OR
         // an inspector edit to Transform/RigidBody/Collider/Layers means new
         // bodies. Both flags are consumed AFTER preFrame, where queued edits
@@ -1199,6 +1270,11 @@ pub fn main(init: std.process.Init) !void {
             // "ears". Without this, pan/attenuation use a listener stuck at 0.
             if (camera_view) |v| sys.setListener(v.cx, v.cy, 0);
         }
+
+        // The lighting driver's world walk grows its scratch arrays; that is
+        // load-time-class work and must happen BEFORE the no-allocation guard.
+        // The render call below only uploads what this prepared.
+        lighting.update(world, @intCast(core.time.monotonicNs()));
 
         // ── The allocation-guarded frame ───────────────────────────────────
         tracker.beginFrame(); // from here on: no allocations outside the arena
@@ -1389,8 +1465,21 @@ pub fn main(init: std.process.Init) !void {
 
 
         // ── Lighting ───────────────────────────────────────────────────────
-        const lighting_env = lighting_driver.Driver.environmentOf(world, defaultEnvironment());
-        _ = lighting.render(world, &r2d, renderer, lighting_env, 0);
+        var lighting_env = lighting_driver.Driver.environmentOf(world, defaultEnvironment());
+        // The Lighting tab edits these live. Ambient, fog, bloom and the grade
+        // still come from the scene's Environment component; only the look dials
+        // are editor state, because bouncing and bleeding are renderer settings
+        // and should not have to live on a scene actor to be editable.
+        const look = inspector.lighting_look;
+        lighting.bounce_intensity = look.bounce;
+        lighting.bleed = look.bleed;
+        lighting.ao_strength = look.ao;
+        lighting.normal_strength = look.normals;
+        lighting_env.bleed = look.bleed;
+        lighting_env.ao_strength = look.ao;
+        lighting_env.normal_strength = look.normals;
+        lighting_env.bounce_intensity = look.bounce;
+        _ = r2d.submitLights(renderer, lighting.frame(lighting_env));
 
         // Fader
         fader.update(real_dt);
