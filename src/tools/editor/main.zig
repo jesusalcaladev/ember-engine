@@ -124,10 +124,13 @@ fn applyDisplayConfig(ed: *editor_state.Editor, cfg: ?*project.config.Config) vo
     };
 }
 
-/// The editor has no ECS signal bus for sound events yet. Draining with a
-/// no-op sink is still correct: the ring stays empty and the audio system can
-/// finish voices, instead of counting dropped events forever.
-fn audioEventIgnored(_: ?*anyopaque, _: engine.audio.events.Kind, _: engine.audio.events.SoundSignal) void {}
+/// The editor has no ECS signal bus yet, but sound events should not vanish:
+/// they go to the console, which is where a designer looks when a cue does not
+/// fire. Draining still keeps the ring empty and lets voices finish.
+fn audioEventToConsole(ctx: ?*anyopaque, kind: engine.audio.events.Kind, _: engine.audio.events.SoundSignal) void {
+    const ed: *editor_state.Editor = @ptrCast(@alignCast(ctx orelse return));
+    ed.log(.info, "audio: {s}", .{engine.audio.events.signalName(kind)});
+}
 
 fn onEngineLog(level: core.log.Level, line: []const u8) void {
     const c = log_console orelse return;
@@ -524,6 +527,10 @@ pub fn main(init: std.process.Init) !void {
     // menu makes, so boot and an interactive switch take one path.
     ui_ctx.theme.usePreset(editor.theme_preset);
     ui_ctx.applyTheme();
+    // Store.get CREATES an entry at its default. Without seeding, opening the
+    // View menu with --physics-debug off wrote `true` into the store and
+    // switched the overlay on without a click.
+    ui_ctx.store.set(editor_state.store_keys.physics_debug, bool, args.physics_debug) catch {};
     editor.setPanePool(pane_pool);
     editor.pane_count = 1;
     editor.active_pane = 0;
@@ -624,13 +631,20 @@ pub fn main(init: std.process.Init) !void {
     // remember" left to get wrong.
     const EditorWiring = struct {
         world: *ecs.World,
+        /// The Lua signal bridge is wired to the WORLD, not to the editor. A
+        /// reload replaces the world, so it has to be re-established here or
+        /// `on_signal("collision")` dies silently after File > Reload.
+        behaviors: *script.Behaviors,
 
         fn reload(ctx: ?*anyopaque, w: *ecs.World) void {
             // The world the hook is handed is the NEW one: the reload
             // REPLACES it, and everything reserved on the old one went with
             // it. A function cannot capture the outer `world`, and it must
             // not: the outer one is the world being replaced.
-            _ = ctx;
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.behaviors.bridgeCollisions(w) catch |err| {
+                log.warn("collision bridge lost after reload: {s}", .{@errorName(err)});
+            };
             w.reserveSignals(4096) catch {};
             w.reserveEntities(4096) catch {};
             // The two component sets a SPAWNED actor can need: a new archetype
@@ -643,7 +657,7 @@ pub fn main(init: std.process.Init) !void {
             engine.script.fields.reserveAddable(w, 128) catch {};
         }
     };
-    var editor_wiring = EditorWiring{ .world = world };
+    var editor_wiring = EditorWiring{ .world = world, .behaviors = &behaviors };
     world.onReload(.{ .ctx = @ptrCast(&editor_wiring), .run = EditorWiring.reload }) catch {};
     EditorWiring.reload(&editor_wiring, world);
     if (!args.empty_scene) spawnDemoScene(world) catch |err| {
@@ -745,7 +759,11 @@ pub fn main(init: std.process.Init) !void {
     // Created AFTER both of its owners exist; the addresses here (`renderer`,
     // `assets_registry`) hold for the whole run, which is what a pointer the
     // editor dereferences every spawn needs to be true.
-    var asset_bridge = editor_state.RenderBridge{ .renderer = &renderer, .assets = &assets_registry };
+    var asset_bridge = editor_state.RenderBridge{
+        .renderer = &renderer,
+        .assets = &assets_registry,
+        .atlas = &behaviors.ctx.atlas_manager,
+    };
     editor.bridge = &asset_bridge;
 
     // ── File watchers ───────────────────────────────────────────────────────
@@ -1174,7 +1192,10 @@ pub fn main(init: std.process.Init) !void {
         // ring fills with drops. Both run BEFORE the no-allocation guard.
         if (audio_system) |sys| {
             sys.beginFrame(frame_count);
-            sys.drainEvents(.{ .ctx = null, .fire = audioEventIgnored });
+            sys.drainEvents(.{ .ctx = &editor, .fire = audioEventToConsole });
+            // The runtime tracks the camera; the editor's viewport is its
+            // "ears". Without this, pan/attenuation use a listener stuck at 0.
+            if (camera_view) |v| sys.setListener(v.cx, v.cy, 0);
         }
 
         // ── The allocation-guarded frame ───────────────────────────────────

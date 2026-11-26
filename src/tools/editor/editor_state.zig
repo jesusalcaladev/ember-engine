@@ -94,7 +94,10 @@ pub const RenderBridge = struct {
     /// The atlas manager (as an opaque backend handle), created on the first
     /// image so a session that never touches the browser never pays for a
     /// 16 MB page.
-    atlas: ?*anyopaque = null,
+    /// POINTER to the one atlas cell the hot-reload sink and the Lua bindings
+    /// read. A second owned copy made the sink see null and count failed
+    /// reloads while the editor showed a perfectly good sprite.
+    atlas: *?*anyopaque,
 };
 
 /// The centre of the editor. One tab bar, and switching a tab swaps ONLY the
@@ -956,6 +959,9 @@ pub const Editor = struct {
                 ) catch return;
             }
         }
+        // Master is a DIFFERENT scalar from bus 0 and lives in its own config
+        // field. Leaving it out made "Save Mixer" lose the master fader.
+        cfg.audio.master_volume = @floatCast(sys.master_gain);
         cfg.audio.bus_gain = gains;
         cfg.audio.bus_muted = mutes;
         cfg.audio.eq_bands = bands;
@@ -1753,12 +1759,12 @@ pub const Editor = struct {
 
         // The atlas director: created lazily on the first image. The handle is
         // opaque on purpose — only the backend resolves it.
-        const atlas = bridge.atlas orelse blk: {
+        const atlas = bridge.atlas.* orelse blk: {
             const a = bridge.renderer.createAtlasManager(atlas_side, atlas_side) orelse {
                 self.log(.err, "could not create the atlas manager", .{});
                 return;
             };
-            bridge.atlas = a;
+            bridge.atlas.* = a;
             break :blk a;
         };
 

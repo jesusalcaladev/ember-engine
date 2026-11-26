@@ -380,7 +380,7 @@ pub const AssetBrowser = struct {
             if (self.editor) |ed| ed.requestSpawnSprite(path);
         }
         cimgui.ember_ui_separator();
-        if (cimgui.ember_ui_menu_item(cimgui.text("Refresh"), cimgui.text("F5"), &selected, 0) != 0) {
+        if (cimgui.ember_ui_menu_item(cimgui.text("Refresh"), null, &selected, 0) != 0) {
             self.want_refresh = true;
         }
     }

@@ -1528,6 +1528,19 @@ fn drawSceneToolbar(ctx: *ui.Context) void {
 
     // 3. How is the scene shown?
     if (ui.button.icon(.{ .ctx = ctx, .id = "tb.grid", .icon = .grid, .variant = if (vp.show_grid) .primary else .ghost, .tooltip = "Show grid" })) vp.show_grid = !vp.show_grid;
+    cimgui.ember_ui_same_line(0, gap);
+    // The opacity slider used to live in a HUD the frame loop no longer draws,
+    // leaving a real render setting with no UI. It belongs next to the toggle.
+    _ = ui.input.slider(.{
+        .ctx = ctx,
+        .id = "tb.grid.opacity",
+        .value = &vp.grid_opacity,
+        .min = 0,
+        .max = 1,
+        .format = "%.2f",
+        .label_slot = 0,
+        .width = 72,
+    });
     cimgui.ember_ui_same_line(0, gap * 2);
 
     // Local/Global changes how the move gizmo interprets its axes.
@@ -1991,7 +2004,9 @@ fn handleShortcuts(ed: *Editor, ctx: *ui.Context) void {
     // In Script, the code pane owns Ctrl+S/Z/Y: it formats and writes the
     // DOCUMENT and undoes document edits. The shell must not also save the
     // scene or undo scene history on the same keystroke.
-    const doc_key = ed.workspace == .script and ctrl and
+    // Ctrl+Shift+S is Save As, never "save the document": the pane only owns
+    // the unmodified chord. The old check swallowed the shifted one too.
+    const doc_key = ed.workspace == .script and ctrl and !shift and
         (keyPressed(.S) or keyPressed(.Z) or keyPressed(.Y));
     // Ctrl+Tab cycles open documents. VS Code trains this into every muscle
     // memory; without it the only way between two files is a mouse click on a

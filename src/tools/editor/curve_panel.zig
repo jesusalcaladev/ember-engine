@@ -133,7 +133,7 @@ pub const Panel = struct {
             .text = if (self.playing) "Pause" else "Play",
             .icon = if (self.playing) .pause else .play,
             .variant = .primary,
-            .tooltip = "Play the easing preview (Space)",
+            .tooltip = "Play the easing preview",
         })) {
             self.playing = !self.playing;
             if (self.playing and self.preview >= 1.0) self.preview = 0.0;
