@@ -482,6 +482,45 @@ pub const Audio = struct {
         return self.eq_bands[id][band];
     }
 
+    /// Applies the persisted mixer state from `project.config.audio`. Called at
+    /// load time by both the editor and the runtime after `defineBuses`, so a
+    /// mix hand-tuned in the panel survives a rebuild. Duck-typed on purpose:
+    /// the audio module must not import `project`.
+    pub fn applyProjectMixer(self: *Self, section: anytype) void {
+        self.setMasterGain(@floatCast(section.master_volume));
+
+        var i: usize = 0;
+        while (i < section.bus_gain.len and i < bus_mod.bus_count) : (i += 1) {
+            const v = std.fmt.parseFloat(f32, section.bus_gain[i]) catch continue;
+            self.setBusGain(@intCast(i), v);
+        }
+        i = 0;
+        while (i < section.bus_muted.len and i < bus_mod.bus_count) : (i += 1) {
+            const on = std.mem.eql(u8, section.bus_muted[i], "true");
+            if (on or std.mem.eql(u8, section.bus_muted[i], "false")) self.setBusMuted(@intCast(i), on);
+        }
+        for (section.eq_bands) |spec| {
+            var tok = std.mem.splitScalar(u8, spec, ':');
+            const bus_s = tok.next() orelse continue;
+            const band_s = tok.next() orelse continue;
+            const on_s = tok.next() orelse continue;
+            const freq_s = tok.next() orelse continue;
+            const q_s = tok.next() orelse continue;
+            const db_s = tok.next() orelse continue;
+            const bus = std.fmt.parseInt(u8, bus_s, 10) catch continue;
+            const band1 = std.fmt.parseInt(usize, band_s, 10) catch continue;
+            if (band1 == 0 or band1 > eq_mod.bands_per_bus) continue;
+            const kinds = [_]eq_mod.BandKind{ .low_shelf, .peaking, .high_shelf };
+            self.setBusEq(bus, band1 - 1, .{
+                .kind = kinds[band1 - 1],
+                .enabled = std.mem.eql(u8, on_s, "true"),
+                .freq_hz = std.fmt.parseFloat(f32, freq_s) catch continue,
+                .q = std.fmt.parseFloat(f32, q_s) catch continue,
+                .gain_db = std.fmt.parseFloat(f32, db_s) catch continue,
+            });
+        }
+    }
+
     /// Advances the frame clock (used to stamp commands and emitted events).
     pub fn beginFrame(self: *Self, tick: u64) void {
         self.tick = tick;

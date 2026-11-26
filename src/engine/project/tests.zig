@@ -16,6 +16,7 @@
 //! 5. **Validation** — ranges, colors, layer rules, action names, and the
 //!    cross-field default-mask rule, each with its own error.
 
+const type_info = @import("type_info");
 const std = @import("std");
 const project = @import("root.zig");
 const config = project.config;
@@ -24,6 +25,23 @@ const parser = project.parser;
 const runtime = project.runtime;
 
 const Config = config.Config;
+
+test "config: persisted mixer state survives a canonical round trip" {
+    var cfg = Config{};
+    cfg.audio.bus_gain = &.{ "0.5", "1.2500" };
+    cfg.audio.bus_muted = &.{ "false", "true" };
+    cfg.audio.eq_bands = &.{"1:2:true:1200.0:1.00:-4.5"};
+    const text = try parser.encodeToString(std.testing.allocator, &cfg);
+    defer std.testing.allocator.free(text);
+
+    var parsed = try parser.parse(std.testing.allocator, text);
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 2), parsed.audio.bus_gain.len);
+    try std.testing.expectEqualStrings("0.5", parsed.audio.bus_gain[0]);
+    try std.testing.expectEqualStrings("true", parsed.audio.bus_muted[1]);
+    try std.testing.expectEqual(@as(usize, 1), parsed.audio.eq_bands.len);
+    try std.testing.expectEqualStrings("1:2:true:1200.0:1.00:-4.5", parsed.audio.eq_bands[0]);
+}
 
 /// The reference document: the sample from the design plan, which
 /// `samples/project.config` mirrors byte for byte.
@@ -140,7 +158,7 @@ test "project.config: the schema table's defaults are the structs' defaults" {
 
 fn expectDefaults(comptime section: []const u8, value: anytype) !void {
     const T = @TypeOf(value.*);
-    inline for (@typeInfo(T).@"struct".fields) |f| {
+    inline for (type_info.fields(T)) |f| {
         // `comptime` so the switch below prunes: only the arm matching the
         // field's schema type is ever analyzed against `v`'s real type.
         const meta = comptime schema.fieldMeta(section, f.name);
@@ -442,7 +460,7 @@ test "project.config: every audio setting is described well enough for a generat
     // from the schema table, with no audio-specific UI code. That only holds if
     // every field says what it is, what it means and where its edges are.
     const section = schema.getSection("audio").?;
-    try std.testing.expectEqual(@as(usize, 8), section.fields.len);
+    try std.testing.expectEqual(@as(usize, 11), section.fields.len);
     for (section.fields) |f| {
         const meta = schema.getMetadata("audio", f.name);
         try std.testing.expect(f.type != .unknown);

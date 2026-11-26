@@ -708,6 +708,38 @@ fn drawExplorer(ctx: *ui.Context) void {
     ed_mod.active.?.assets.drawSidebar(ctx);
 }
 
+/// The document outline: functions and locals from the SAME parse that feeds
+/// diagnostics and completion. Clicking a row jumps the caret; no analysis
+/// happens here — the rows were computed outside the frame guard.
+fn drawOutline(ctx: *ui.Context) void {
+    header(ctx, "Outline", .list_);
+    const ed = ed_mod.active.?;
+    const pane = ed.activePane() orelse {
+        ui.text.caption(ctx, "no document");
+        return;
+    };
+    if (pane.outline_rows.len == 0) {
+        ui.text.caption(ctx, "no symbols in this file");
+        return;
+    }
+    _ = ui.list.scrollable(ctx, "outline.scroll", -1, drawOutlineRows);
+}
+
+fn drawOutlineRows(ctx: *ui.Context) void {
+    const pane = ed_mod.active.?.activePane() orelse return;
+    for (pane.outline_rows) |row| {
+        const r = ui.list.row(.{
+            .id = std.fmt.bufPrint(&outline_id_buf, "outline.{d}", .{row.start}) catch "outline",
+            .label = row.name,
+            .icon = if (row.kind == .fun) .play else .dot_,
+            .depth = row.depth,
+        }, .{ .ctx = ctx, .indent = 12 });
+        if (r.clicked or r.activated) pane.jumpTo(row.start);
+    }
+}
+
+var outline_id_buf: [40]u8 = undefined;
+
 fn drawCurve(ctx: *ui.Context) void {
     const ed = ed_mod.active.?;
     ed.curve_panel.draw(ctx);
@@ -715,6 +747,7 @@ fn drawCurve(ctx: *ui.Context) void {
 
 fn drawAudio(ctx: *ui.Context) void {
     const ed = ed_mod.active.?;
+    ed.audio_panel.save_flag = &ed.pending_save_mixer;
     ed.audio_panel.draw(ctx, ed.audio.audio);
 }
 
@@ -928,12 +961,28 @@ pub fn draw(ed: *Editor, ctx: *ui.Context, fb_w: u32, g: Geometry) void {
 
     // ── Right column: inspector ───────────────────────────────────────────
     if (ed.panels.inspector) {
+        // The Outline sits BETWEEN the Inspector and History — the place VS
+        // Code and Godot give the document's structure. Its height is clamped
+        // so a short window cannot leave the inspector with zero space.
+        const outline_h: f32 = if (ed.panels.outline and ed.workspace == .script)
+            @min(180.0, @max(g.center_h * 0.28, 60.0))
+        else
+            0;
         dock(ctx, "editor.inspector", .{
             .x = w - g.right,
             .y = g.y0,
             .w = g.right,
-            .h = g.center_h - g.history_h,
+            .h = g.center_h - g.history_h - outline_h,
         }, drawInspector);
+
+        if (outline_h > 0) {
+            dock(ctx, "editor.outline", .{
+                .x = w - g.right,
+                .y = g.y0 + g.center_h - g.history_h - outline_h,
+                .w = g.right,
+                .h = outline_h,
+            }, drawOutline);
+        }
 
         if (ed.show_history and g.history_h > 0) {
             dock(ctx, "editor.history", .{
@@ -1916,6 +1965,7 @@ fn drawMenuBar(ctx: *ui.Context) void {
         menuToggle("TileMap", &ed.panels.tilemap);
         menuToggle("Main Toolbar", &ed.show_scene_toolbar);
         menuToggle("History", &ed.show_history);
+        menuToggle("Outline", &ed.panels.outline);
         _ = cimgui.ember_ui_separator();
         // The collision overlay is the reactive store's, not the editor's: the
         // render path reads it by name every frame. This menu item is the only

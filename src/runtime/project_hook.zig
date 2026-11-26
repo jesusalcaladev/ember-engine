@@ -55,6 +55,32 @@ const Built = struct {
     bus_count: usize = 0,
 };
 
+/// The single erased context `project.runtime.apply` hands to EVERY section
+/// callback. `apply` has one `ctx` field, so the runtime cannot give the input
+/// section its `script.Input` and the audio section its hook through different
+/// pointers — they travel together here.
+///
+/// The engine objects the runtime owns are deliberately `*anyopaque`: this file
+/// is also compiled as its OWN test root with only `core`/`project`/`audio` in
+/// scope (build.zig), so naming `script.Input` here would break that build. The
+/// runtime, which does have those types, casts them back in its callbacks. The
+/// mixer is the one section this file implements end to end, so it stays typed.
+pub const ApplyContext = struct {
+    /// The mixer this hook owns. Replaces the old "the hook IS the ctx" shape,
+    /// because the ctx now has to carry the other sections' receivers too.
+    audio: AudioHook = .{},
+    /// `?*script.Input`, set by the runtime before `apply`. Null in a tool that
+    /// has no Lua input snapshot; the callback then warns rather than writing
+    /// action names into nothing.
+    input: ?*anyopaque = null,
+    /// `?*lighting_driver.Driver`. Why this is part of the shared ctx rather
+    /// than a second one: `apply` hands EVERY section the same pointer, and a
+    /// lighting callback that cast the audio hook to a driver would write the
+    /// shadow settings into unrelated memory. Keeping the driver here makes
+    /// that mistake unrepresentable.
+    lighting: ?*anyopaque = null,
+};
+
 /// The `audio` section, and the system built from it.
 pub const AudioHook = struct {
     /// The last section handed over by `apply`. Defaults are a working mixer, so
@@ -116,6 +142,8 @@ pub const AudioHook = struct {
         sys.defineBuses(section.buses) catch |err| {
             log.warn("audio: bus map refused ({s}); running with master only", .{@errorName(err)});
         };
+        // Same order as the editor: buses first, then the persisted mix.
+        sys.applyProjectMixer(section);
 
         self.system = sys;
         self.built = .{

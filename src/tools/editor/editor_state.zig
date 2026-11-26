@@ -106,6 +106,8 @@ pub const Workspace = enum { scene, game, script, sprite, curve, audio };
 /// rather than a copy keeps the device thread's state single-owned.
 pub const AudioBridge = struct {
     audio: ?*engine.audio.Audio = null,
+    /// The loaded project config, so a mixer save can rewrite its audio section.
+    config: ?*engine.project.config.Config = null,
 };
 
 /// The bottom dock is ONE strip with two tabs, the way Unity's is: the project
@@ -145,6 +147,8 @@ pub const PanelVisibility = struct {
     assets: bool = true,
     console: bool = true,
     tilemap: bool = true,
+    /// The Outline of the open Lua document, docked under the Inspector.
+    outline: bool = true,
 };
 
 /// One queued component write. The bytes are the NEW value; the OLD one is read
@@ -427,6 +431,9 @@ pub const Editor = struct {
     /// Layout persistence is I/O, so it is queued like every other editor
     /// action and written in `preFrame`, outside the no-allocation guard.
     pending_save_layout: bool = false,
+    /// Queued by the Audio panel: writing project.config allocates and must
+    /// happen outside the frame guard.
+    pending_save_mixer: bool = false,
     // UI actions that allocate or do I/O must be queued here and performed in
     // `preFrame`, outside the no-allocation guard. Calling them from a menu or
     // the command palette inside `draw` panics in the tracked allocator.
@@ -837,6 +844,43 @@ pub const Editor = struct {
         self.setSceneFile(path);
         self.save_as_open = false;
         self.requestSave();
+    }
+
+    /// Snapshots the LIVE mixer into `project.config.audio` and writes the file.
+    /// Runs from `preFrame`, never from `draw`: encoding the config allocates,
+    /// which the frame guard forbids. The string lists are the config's existing
+    /// representation for parallel per-bus data, so no new syntax is needed.
+    fn saveMixer(self: *Editor) void {
+        const cfg = self.audio.config orelse return;
+        const sys = self.audio.audio orelse return;
+        const alloc = cfg.allocator();
+        const n = engine.audio.bus.bus_count;
+        const gains = alloc.alloc([]const u8, n) catch return;
+        const mutes = alloc.alloc([]const u8, n) catch return;
+        const bands = alloc.alloc([]const u8, n * engine.audio.eq.bands_per_bus) catch return;
+
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            const id: u8 = @intCast(i);
+            gains[i] = std.fmt.allocPrint(alloc, "{d:.4}", .{sys.busGainRaw(id)}) catch return;
+            mutes[i] = if (sys.busMuted(id)) "true" else "false";
+            for (0..engine.audio.eq.bands_per_bus) |b| {
+                const band = sys.busEq(id, b);
+                bands[i * engine.audio.eq.bands_per_bus + b] = std.fmt.allocPrint(
+                    alloc,
+                    "{d}:{d}:{s}:{d:.1}:{d:.2}:{d:.1}",
+                    .{ i, b + 1, if (band.enabled) @as([]const u8, "true") else "false", band.freq_hz, band.q, band.gain_db },
+                ) catch return;
+            }
+        }
+        cfg.audio.bus_gain = gains;
+        cfg.audio.bus_muted = mutes;
+        cfg.audio.eq_bands = bands;
+        engine.project.config.save(cfg, engine.project.config.default_path) catch |err| {
+            self.log(.warn, "could not save mixer: {s}", .{@errorName(err)});
+            return;
+        };
+        self.log(.success, "mixer saved to {s}", .{engine.project.config.default_path});
     }
 
     /// Queues a layout write. The View menu calls this; `preFrame` performs the
@@ -1268,6 +1312,10 @@ pub const Editor = struct {
         if (self.pending_save_layout) {
             self.pending_save_layout = false;
             self.writeLayout();
+        }
+        if (self.pending_save_mixer) {
+            self.pending_save_mixer = false;
+            self.saveMixer();
         }
         if (self.pending_load_layout) {
             self.pending_load_layout = false;

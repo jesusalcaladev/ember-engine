@@ -253,8 +253,14 @@ pub const Audio = struct {
     /// `max_audio_buses` items. Item 0 is bus 0, which is always master and is
     /// never renamed — the entry is conventional (`"master"`) and ignored, the
     /// other names are what `audio.set_bus_volume("music", 0.5)` resolves.
-    /// A bus's gain and mute are RUNTIME mixer state (the panel's sliders),
-    /// not project settings, which is why they are not in this file.
+    /// Bus names, as above. Mixer STATE is persisted alongside the names so a
+    /// hand-tuned mix survives a rebuild; the three lists are parallel to
+    /// `buses` / its bands and are parsed as strings to keep the config format
+    /// (and its canonical encoder) unchanged.
+    bus_gain: []const []const u8 = &.{},
+    bus_muted: []const []const u8 = &.{},
+    /// One entry per EQ band: "bus:band:enabled:freq:q:db", band 1..3.
+    eq_bands: []const []const u8 = &.{},
     buses: []const []const u8 = &default_buses,
 };
 

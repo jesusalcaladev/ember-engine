@@ -17,6 +17,9 @@ const bus_count = engine.audio.bus.bus_count;
 pub const Panel = struct {
     selected_bus: u8 = 0,
     selected_band: usize = 1,
+    /// Set by the shell to the editor's queued save flag: writing project.config
+    /// allocates, so the button only raises a flag for `preFrame`.
+    save_flag: ?*bool = null,
 
     pub fn draw(self: *Panel, ctx: *ui.Context, audio: ?*Audio) void {
         ui.text.title(ctx, "Audio Mixer");
@@ -36,6 +39,18 @@ pub const Panel = struct {
                 stats.xruns,
                 @as(f64, @floatFromInt(sys.mixNsPerBuffer())) / 1e6,
             }) catch "mixer");
+
+        cimgui.ember_ui_same_line(0, ctx.theme.metrics.gap() * 2);
+        if (ui.Button(.{
+            .ctx = ctx,
+            .id = "audio.save",
+            .text = "Save Mixer",
+            .icon = .save,
+            .variant = .secondary,
+            .tooltip = "Write bus gains, mute and EQ to project.config",
+        })) {
+            if (self.save_flag) |flag| flag.* = true;
+        }
 
         ui.layout.space(ctx, 1);
         const avail = ui.draw.contentAvail();

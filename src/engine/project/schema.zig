@@ -23,6 +23,7 @@
 //! in `tests.zig` parses each textual default and compares it to the struct's,
 //! so the copy cannot drift either.
 
+const type_info = @import("type_info");
 const std = @import("std");
 const core = @import("core");
 const config = @import("config.zig");
@@ -191,6 +192,9 @@ pub const sections: []const Section = &.{
             .{ .name = "voices", .type = .int, .default = "256", .min = 1, .max = 256, .tooltip = "Voice pool size, reserved at load. Past it a play steals the quietest voice." },
             .{ .name = "budget_bytes", .type = .int, .default = "33554432", .min = 1048576, .max = 268435456, .tooltip = "Decoded-PCM cache ceiling in bytes (spec §3.15). 32 MiB is about 90 seconds of stereo 48 kHz." },
             .{ .name = "master_volume", .type = .float, .default = "1", .min = 0, .max = 4, .tooltip = "Master gain (bus 0), applied after every bus sum." },
+            .{ .name = "bus_gain", .type = .string_list, .list_style = .bare, .max_items = config.max_audio_buses, .tooltip = "Persisted fader values, one decimal string per bus id. Empty means all 1." },
+            .{ .name = "bus_muted", .type = .string_list, .list_style = .bare, .max_items = config.max_audio_buses, .tooltip = "Persisted mute flags ('true'/'false'), one per bus id. Empty means all off." },
+            .{ .name = "eq_bands", .type = .string_list, .list_style = .bare, .max_items = config.max_audio_buses * 3, .tooltip = "Persisted EQ: 'bus:band:enabled:freq:q:db', band 1 low shelf, 2 mid, 3 high shelf." },
             .{ .name = "buses", .type = .string_list, .list_style = .bare, .default = "\"master\" \"music\" \"sfx\" \"ui\"", .max_items = config.max_audio_buses, .tooltip = "Bus names in id order; the first is master. Names are how scripts and the mixer panel address a bus." },
         },
     },
@@ -316,7 +320,7 @@ pub fn validateDiag(cfg: *const Config, diag: ?*parser.Diagnostics) !void {
 
 fn validateSection(diag: ?*parser.Diagnostics, comptime section: []const u8, value: anytype) !void {
     const T = @TypeOf(value.*);
-    inline for (@typeInfo(T).@"struct".fields) |sf| {
+    inline for (type_info.fields(T)) |sf| {
         const meta = fieldMeta(section, sf.name);
         const v = @field(value, sf.name);
         const full = section ++ "." ++ sf.name;
@@ -519,7 +523,7 @@ fn assertConsistent(comptime section: []const u8, comptime T: type) void {
             break :blk found.?.fields;
         };
         // struct field -> metadata exists, and the facts agree with the type
-        for (@typeInfo(T).@"struct".fields) |sf| {
+        for (type_info.fields(T)) |sf| {
             var m: ?Field = null;
             for (meta_fields) |f| {
                 if (std.mem.eql(u8, f.name, sf.name)) m = f;
@@ -538,10 +542,10 @@ fn assertConsistent(comptime section: []const u8, comptime T: type) void {
                 .bool => if (meta.type != .bool) @compileError("project schema: '" ++ section ++ "." ++ sf.name ++ "' is bool in the struct, " ++ @tagName(meta.type) ++ " in the table"),
                 .int => if (meta.type != .int) @compileError("project schema: '" ++ section ++ "." ++ sf.name ++ "' is int in the struct, " ++ @tagName(meta.type) ++ " in the table"),
                 .float => if (meta.type != .float) @compileError("project schema: '" ++ section ++ "." ++ sf.name ++ "' is float in the struct, " ++ @tagName(meta.type) ++ " in the table"),
-                .@"enum" => |e| {
+                .@"enum" => {
                     if (meta.type != .@"enum") @compileError("project schema: '" ++ section ++ "." ++ sf.name ++ "' is an enum in the struct, " ++ @tagName(meta.type) ++ " in the table");
-                    if (meta.options.len != e.fields.len) @compileError("project schema: '" ++ section ++ "." ++ sf.name ++ "' lists " ++ std.fmt.comptimePrint("{d}", .{meta.options.len}) ++ " options, the enum has " ++ std.fmt.comptimePrint("{d}", .{e.fields.len}));
-                    for (e.fields, 0..) |ef, i| {
+                    if (meta.options.len != type_info.enumFields(sf.type).len) @compileError("project schema: '" ++ section ++ "." ++ sf.name ++ "' lists " ++ std.fmt.comptimePrint("{d}", .{meta.options.len}) ++ " options, the enum has " ++ std.fmt.comptimePrint("{d}", .{type_info.enumFields(sf.type).len}));
+                    for (type_info.enumFields(sf.type), 0..) |ef, i| {
                         if (!std.mem.eql(u8, meta.options[i], ef.name)) @compileError("project schema: option " ++ std.fmt.comptimePrint("{d}", .{i}) ++ " of '" ++ section ++ "." ++ sf.name ++ "' is '" ++ meta.options[i] ++ "', the enum says '" ++ ef.name ++ "'");
                     }
                 },
@@ -559,7 +563,7 @@ fn assertConsistent(comptime section: []const u8, comptime T: type) void {
         // metadata -> struct field exists
         for (meta_fields) |f| {
             var found = false;
-            for (@typeInfo(T).@"struct".fields) |sf| {
+            for (type_info.fields(T)) |sf| {
                 if (std.mem.eql(u8, f.name, sf.name)) found = true;
             }
             if (!found) @compileError("project schema: metadata for '" ++ section ++ "." ++ f.name ++ "' has no struct field");

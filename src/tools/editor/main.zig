@@ -786,6 +786,7 @@ pub fn main(init: std.process.Init) !void {
     // The mixer panel borrows this exact system. Like the asset browser's owner
     // pointer, it is set here rather than in `init`, which returns a copy.
     editor.audio.audio = audio_system;
+    editor.audio.config = project_config;
 
     // Publish EVERY system the editor owns to Lua in one call, BEFORE any
     // global script's `start()` runs — the runtime publishes audio/physics/
