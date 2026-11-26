@@ -34,6 +34,7 @@ const bus_mod = @import("bus.zig");
 const command_mod = @import("command.zig");
 const events_mod = @import("events.zig");
 const mix = @import("mix.zig");
+const eq_mod = @import("eq.zig");
 const voice_mod = @import("voice.zig");
 const backend_null = @import("backend_null.zig");
 const backend_miniaudio = @import("backend_miniaudio.zig");
@@ -62,8 +63,8 @@ pub const Config = struct {
     command_capacity: usize = command_mod.default_capacity,
     event_capacity: usize = events_mod.default_capacity,
     /// Per-bus gains, indexed by bus id. Bus 0 is master.
-    bus_gain: [bus_mod.bus_count]f32 = [_]f32{1} ** bus_mod.bus_count,
-    bus_muted: [bus_mod.bus_count]bool = [_]bool{false} ** bus_mod.bus_count,
+    bus_gain: [bus_mod.bus_count]f32 = @as([bus_mod.bus_count]f32, @splat(1)),
+    bus_muted: [bus_mod.bus_count]bool = @as([bus_mod.bus_count]bool, @splat(false)),
     master_gain: f32 = 1,
 };
 
@@ -108,14 +109,24 @@ pub const Audio = struct {
     /// Solo flags, per bus. When any bus is soloed, every non-soloed bus is
     /// silenced — master excepted, because master is where the soloed signal
     /// ends up and "solo master" would mean "solo everything".
-    bus_solo: [bus_mod.bus_count]bool = [_]bool{false} ** bus_mod.bus_count,
+    bus_solo: [bus_mod.bus_count]bool = @as([bus_mod.bus_count]bool, @splat(false)),
     /// Single-level aux send: bus `b` routes `bus_send_amount[b]` of its signal
     /// into bus `bus_send_to[b]`'s gain path. `no_send` means the bus sends
     /// nowhere. Chains are not followed (a send of a send), by design — one
     /// level is what a reverb/duck bus actually needs and it keeps the frame
     /// cost a fixed two passes over 16 buses.
-    bus_send_to: [bus_mod.bus_count]u8 = [_]u8{no_send} ** bus_mod.bus_count,
-    bus_send_amount: [bus_mod.bus_count]f32 = [_]f32{0} ** bus_mod.bus_count,
+    bus_send_to: [bus_mod.bus_count]u8 = @as([bus_mod.bus_count]u8, @splat(no_send)),
+    bus_send_amount: [bus_mod.bus_count]f32 = @as([bus_mod.bus_count]f32, @splat(0)),
+    /// Per-bus 3-band EQ. Bands are stored for the UI; coefficients are designed
+    /// on the main thread and read by the device at the next buffer.
+    eq_bands: [bus_mod.bus_count][eq_mod.bands_per_bus]eq_mod.Band = @as(
+        [bus_mod.bus_count][eq_mod.bands_per_bus]eq_mod.Band,
+        @splat(@as([eq_mod.bands_per_bus]eq_mod.Band, @splat(.{}))),
+    ),
+    eq_coeffs: [bus_mod.bus_count][eq_mod.bands_per_bus]eq_mod.Coeffs = @as(
+        [bus_mod.bus_count][eq_mod.bands_per_bus]eq_mod.Coeffs,
+        @splat(@as([eq_mod.bands_per_bus]eq_mod.Coeffs, @splat(eq_mod.flat))),
+    ),
     /// Output rate the mixer resamples against: the NEGOTIATED rate, read back
     /// from the device once at create, never the requested one.
     output_rate: u32 = 48000,
@@ -438,6 +449,39 @@ pub const Audio = struct {
         return if (self.bus_muted[id]) 0 else self.bus_gain[id];
     }
 
+    /// The FADER value, before mute is folded in. `busGain()` is the signal
+    /// value and reads 0 while muted; using it as a fader would jump to zero on
+    /// mute and back to the old value on unmute.
+    pub fn busGainRaw(self: *const Self, id: u8) f32 {
+        if (id >= bus_mod.bus_count) return 1;
+        return self.bus_gain[id];
+    }
+
+    pub fn busMuted(self: *const Self, id: u8) bool {
+        if (id >= bus_mod.bus_count) return false;
+        return self.bus_muted[id];
+    }
+
+    /// Designs one EQ band. Called from the main thread (the panel); the device
+    /// reads the coefficient block at the next buffer boundary.
+    pub fn setBusEq(self: *Self, id: u8, band: usize, cfg: eq_mod.Band) void {
+        if (id >= bus_mod.bus_count or band >= eq_mod.bands_per_bus) return;
+        var b = cfg;
+        b.freq_hz = std.math.clamp(b.freq_hz, 20.0, 20000.0);
+        b.q = std.math.clamp(b.q, 0.5, 4.0);
+        b.gain_db = std.math.clamp(b.gain_db, -18.0, 18.0);
+        self.eq_bands[id][band] = b;
+        self.eq_coeffs[id][band] = if (b.enabled)
+            eq_mod.design(b, @floatFromInt(self.output_rate))
+        else
+            eq_mod.flat;
+    }
+
+    pub fn busEq(self: *const Self, id: u8, band: usize) eq_mod.Band {
+        if (id >= bus_mod.bus_count or band >= eq_mod.bands_per_bus) return .{};
+        return self.eq_bands[id][band];
+    }
+
     /// Advances the frame clock (used to stamp commands and emitted events).
     pub fn beginFrame(self: *Self, tick: u64) void {
         self.tick = tick;
@@ -552,6 +596,7 @@ pub const Audio = struct {
             .listener_y = self.listener_y,
             .listener_rot = self.listener_rot,
             .bus_gain = &gains,
+            .eq = &self.eq_coeffs,
             .master_gain = self.master_gain,
         }, out, frames, .{ .ctx = self, .onFinish = onFinish });
 

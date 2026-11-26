@@ -27,6 +27,7 @@ pub const mixer = @import("mixer.zig");
 pub const voice = @import("voice.zig");
 /// Named buses.
 pub const bus = @import("bus.zig");
+pub const eq = @import("eq.zig");
 /// The byte-budgeted PCM cache.
 pub const bank = @import("bank.zig");
 /// The main-thread → device-thread command ring.

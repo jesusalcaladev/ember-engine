@@ -24,6 +24,7 @@ const audio = @import("audio.zig");
 const voice_mod = @import("voice.zig");
 const bank_mod = @import("bank.zig");
 const mixer = @import("mixer.zig");
+const eq_mod = @import("eq.zig");
 
 const Voice = voice_mod.Voice;
 const Bank = bank_mod.Bank;
@@ -48,6 +49,9 @@ pub const Params = struct {
     /// Per-bus effective gain, already folded: mute, solo and any send have
     /// been applied by the caller, so this loop is one multiply per voice.
     bus_gain: []const f32,
+    /// Optional per-bus EQ coefficients, designed by the main thread. Absent
+    /// in tests and in the old call sites, so flat remains the default.
+    eq: ?[]const [eq_mod.bands_per_bus]eq_mod.Coeffs = null,
     master_gain: f32 = 1,
 };
 
@@ -103,16 +107,29 @@ pub fn render(
         var cursor = v.cursor;
         var f: u32 = 0;
         while (f < frames) : (f += 1) {
-            const s = mixer.sampleAt(pcm, cursor, 0) * gains.level;
-            const idx: usize = @as(usize, f) * channels;
-            out[idx] += s * gains.left;
+            var s = mixer.sampleAt(pcm, cursor, 0) * gains.level;
+            var r: f32 = 0;
             if (channels > 1) {
                 // Mono sources pan; a stereo source's right channel is read
                 // when the file has one, otherwise the same sample feeds both.
                 const right_ch: u16 = if (pcm.channels > 1) 1 else 0;
-                const r = mixer.sampleAt(pcm, cursor, right_ch) * gains.level;
-                out[idx + 1] += r * gains.right;
+                r = mixer.sampleAt(pcm, cursor, right_ch) * gains.level;
             }
+            // A biquad is linear and every voice on a bus shares coefficients,
+            // so filtering here equals filtering the summed bus — without a
+            // per-bus delay buffer or any allocation on the device thread.
+            if (params.eq) |coeffs| {
+                if (v.bus < coeffs.len) {
+                    inline for (0..eq_mod.bands_per_bus) |b| {
+                        const c = coeffs[v.bus][b];
+                        s = eq_mod.process(c, &v.eq_state[b][0], s);
+                        r = eq_mod.process(c, &v.eq_state[b][1], r);
+                    }
+                }
+            }
+            const idx: usize = @as(usize, f) * channels;
+            out[idx] += s * gains.left;
+            if (channels > 1) out[idx + 1] += r * gains.right;
             cursor += step;
         }
         v.cursor = cursor;

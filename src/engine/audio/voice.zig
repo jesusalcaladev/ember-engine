@@ -29,6 +29,7 @@ const std = @import("std");
 const audio = @import("audio.zig");
 
 const VoiceId = audio.VoiceId;
+const eq_mod = @import("eq.zig");
 
 /// One playing sound. Plain data, and small enough that a pool of 256 of them is
 /// a few kilobytes reserved at load time.
@@ -65,6 +66,14 @@ pub const Voice = struct {
     /// Current computed level, after attenuation and bus gain. This is what the
     /// steal policy reads to decide what is quietest.
     level: f32 = 0,
+    /// Biquad delay lines for the bus EQ, one state per band per channel.
+    /// Lives on the voice because filtering each voice before summation is
+    /// equivalent to filtering the bus (the filters are linear) and costs no
+    /// per-bus buffer.
+    eq_state: [eq_mod.bands_per_bus][2]eq_mod.State = @as(
+        [eq_mod.bands_per_bus][2]eq_mod.State,
+        @splat(@as([2]eq_mod.State, @splat(.{}))),
+    ),
 
     pub fn isGlobal(self: Voice) bool {
         return self.max_distance <= 0;
