@@ -2,18 +2,15 @@
 //!
 //! ## Why the console owns its own buffer
 //!
-//! The engine's `log` (see `core/log.zig`) writes straight to stderr and is
-//! deliberately sink-free: a Zig function pointer cannot be generic, and the
-//! engine's logging has to stay allocation-free. So the editor cannot "hook"
-//! the engine's log by calling one function — and pretending to would mean
-//! either an allocation per log line or a global mutable callback that the
-//! runtime, the tests and the tools would all fight over.
+//! The engine's `log` still writes every line to stderr, and now also calls an
+//! optional sink (see `core/log.zig`). The editor installs that sink at boot
+//! (`tools/editor/main.zig:onEngineLog`), so these lines are the ENGINE's words
+//! rather than a second, hand-written stream. stderr stays the authoritative
+//! copy: a headless failure must never disappear because a panel was hidden.
 //!
-//! The console therefore has an explicit API: everything the editor does that a
-//! user should be able to read back goes through `push`. That is a smaller
-//! promise than "every engine log line appears here", and it is a promise this
-//! file can keep. Redirecting the engine's `log` into this buffer is a ROADMAP
-//! item that needs a sink in the engine, not a hack here.
+//! `push` remains the explicit API for editor-only messages. It is allocation
+//! free and safe to call from the frame; a sink called from another thread
+//! would need its own synchronisation (documented on `core.log.sink`).
 //!
 //! ## Why a ring and not an `ArrayList`
 //!
@@ -25,6 +22,7 @@
 
 const std = @import("std");
 const ui = @import("ui");
+const cimgui = ui.cimgui;
 
 pub const Level = enum(u8) {
     info = 0,
@@ -55,11 +53,13 @@ pub const Level = enum(u8) {
 
 pub const Console = struct {
     pub const capacity = 512;
-    pub const line_capacity = 192;
+    /// At least core.log's format buffer: a long engine error path is exactly
+    /// the line you need to read in full, not a bare !! marker.
+    pub const line_capacity = 1024;
 
     pub const Line = struct {
         level: Level = .info,
-        text: [line_capacity]u8 = [_]u8{0} ** line_capacity,
+        text: [line_capacity]u8 = @as([line_capacity]u8, @splat(0)),
         len: u16 = 0,
 
         pub fn slice(self: *const Line) []const u8 {
@@ -67,7 +67,7 @@ pub const Console = struct {
         }
     };
 
-    lines: [capacity]Line = [_]Line{.{}} ** capacity,
+    lines: [capacity]Line = @as([capacity]Line, @splat(.{})),
     /// Where the next line is written. The newest line is at `head - 1`.
     head: usize = 0,
     /// Live lines, saturating at `capacity` so an ancient message is dropped
@@ -82,7 +82,44 @@ pub const Console = struct {
     /// log line.
     follow: bool = true,
     /// Counts per level since the last `clear`, for the tab badges.
-    counts: [4]u32 = [_]u32{0} ** 4,
+    counts: [4]u32 = @as([4]u32, @splat(0)),
+
+    // ── Prompt state (the shell owns the command DISPATCH) ──────────────────
+    //
+    // Fixed buffers: the prompt is drawn inside the allocation-guarded frame.
+    command_buf: [160]u8 = @as([160]u8, @splat(0)),
+    command_history: [16][160]u8 = @as([16][160]u8, @splat(@as([160]u8, @splat(0)))),
+    command_history_len: usize = 0,
+    /// One past the newest entry when not browsing; decremented by Up.
+    command_cursor: usize = 0,
+
+    pub fn pushCommand(self: *Console, text: []const u8) void {
+        if (text.len == 0) return;
+        const n = @min(text.len, self.command_buf.len - 1);
+        // Consecutive duplicates are noise: pressing Up twice should not walk
+        // through the same command twice.
+        if (self.command_history_len > 0) {
+            const last = std.mem.sliceTo(&self.command_history[(self.command_history_len - 1) % self.command_history.len], 0);
+            if (std.mem.eql(u8, last, text[0..n])) {
+                self.command_cursor = self.command_history_len;
+                return;
+            }
+        }
+        const slot = &self.command_history[self.command_history_len % self.command_history.len];
+        @memset(slot, 0);
+        @memcpy(slot[0..n], text[0..n]);
+        if (self.command_history_len < self.command_history.len) self.command_history_len += 1;
+        self.command_cursor = self.command_history_len;
+    }
+
+    pub fn historyAt(self: *const Console, ordinal: usize) []const u8 {
+        if (ordinal >= self.command_history_len) return "";
+        const start = if (self.command_history_len < self.command_history.len)
+            0
+        else
+            self.command_history_len % self.command_history.len;
+        return std.mem.sliceTo(&self.command_history[(start + ordinal) % self.command_history.len], 0);
+    }
 
     pub fn push(self: *Console, level: Level, comptime fmt: []const u8, args: anytype) void {
         const line = &self.lines[self.head];
@@ -105,7 +142,7 @@ pub const Console = struct {
     pub fn clear(self: *Console) void {
         self.head = 0;
         self.count = 0;
-        self.counts = [_]u32{0} ** 4;
+        self.counts = @as([4]u32, @splat(0));
     }
 
     /// The `i`th live line, oldest first, or null past the end.
@@ -113,6 +150,16 @@ pub const Console = struct {
         if (i >= self.count) return null;
         const idx = (self.head + capacity - self.count + i) % capacity;
         return &self.lines[idx];
+    }
+
+    /// The slot this logical line occupies in the ring. Unlike the logical
+    /// ordinal `i`, this is stable for a given line while older lines are
+    /// dropped — which is exactly what an ImGui id has to be. Use it for ids,
+    /// never `i`: after the ring wraps, ordinal 0 is a different line each
+    /// frame, so hover and selection jump between messages on their own.
+    pub fn ringIndex(self: *const Console, i: usize) usize {
+        if (i >= self.count) return 0;
+        return (self.head + capacity - self.count + i) % capacity;
     }
 
     /// Lines at or above the current filter. The console row count is this, not
@@ -149,29 +196,51 @@ pub const Console = struct {
 /// is a function pointer needs one of these.
 pub var drawing: ?*Console = null;
 
+const TextRun = struct {
+    list: ui.draw.List,
+    at: cimgui.Vec2,
+    color: ui.Rgba,
+    text: []const u8,
+};
+
+fn drawMono(run: TextRun) void {
+    run.list.text(run.at, run.color, run.text);
+}
+
 fn scrollBody(ctx: *ui.Context) void {
     const c = drawing.?;
+    const t = &ctx.theme;
     const min = @intFromEnum(c.filter);
+    const list = ui.draw.itemList();
+    const row_h: f32 = 17.0;
+    // A terminal reads as a terminal because the MESSAGE is monospace and the
+    // gutter is coloured by severity. `ui.list.row` painted both in the UI face,
+    // which made a stack trace look like another settings row.
     // Ids must be unique among the SIBLINGS ImGui sees, and a filtered list
-    // changes which line is at which position — so the id is the ring index
-    // (`i`), which is stable for a given line, and not the visible ordinal.
+    // changes which line is at which position — so the id is the RING index,
+    // which is stable for a given line, and not the visible ordinal `i`.
     var id_buf: [24]u8 = undefined;
-    var label_buf: [Console.line_capacity + 8]u8 = undefined;
     var i: usize = 0;
     while (i < c.count) : (i += 1) {
         const line = c.nth(i).?;
         if (@intFromEnum(line.level) < min) continue;
-        const id = std.fmt.bufPrint(&id_buf, "cl{d}", .{i}) catch "cl";
-        const label = std.fmt.bufPrint(&label_buf, "{s}  {s}", .{ line.level.tag(), line.slice() }) catch line.slice();
-        _ = ui.list.row(
-            .{
-                .id = id,
-                .label = label,
-                .trailing = "",
-                .selectable = false,
-            },
-            .{ .ctx = ctx, .height = 18.0 },
-        );
+        const id = std.fmt.bufPrint(&id_buf, "cl{d}", .{c.ringIndex(i)}) catch "cl";
+        const hit = ui.widget.submit(cimgui.text(id), @max(ui.draw.contentAvail().x, 1), row_h, false);
+        if (hit.state != .idle) list.rect(hit.rect, ui.theme.fill(t, hit.state), 2.0);
+
+        const y = hit.rect.min.y + 1.0;
+        ctx.withFont(.mono, drawMono, .{TextRun{
+            .list = list,
+            .at = .{ .x = hit.rect.min.x + 2, .y = y },
+            .color = line.level.color(t),
+            .text = line.level.tag(),
+        }});
+        ctx.withFont(.mono, drawMono, .{TextRun{
+            .list = list,
+            .at = .{ .x = hit.rect.min.x + 30, .y = y },
+            .color = if (line.level == .err) t.colors.text else t.colors.text_dim,
+            .text = line.slice(),
+        }});
     }
     if (c.visibleCount() == 0) ui.text.caption(ctx, "no messages at this level");
 
@@ -241,13 +310,43 @@ test "console: oldest-first order and the ring evicting the oldest" {
     try testing.expect(c.nthIsOldestFirst(Console.capacity - 1, newest));
 }
 
+test "console: ids follow the line, not the row position" {
+    var c = Console{};
+    c.push(.info, "anchor", .{});
+    const anchor_slot = c.ringIndex(0);
+
+    // While the ring is not full, a line keeps its slot as newer lines arrive.
+    c.push(.info, "second", .{});
+    try testing.expectEqual(anchor_slot, c.ringIndex(0));
+
+    // Once the ring wraps the anchor is evicted, and ordinal 0 is a DIFFERENT
+    // line. With `i` as the id, hover and selection would silently move to that
+    // other line; with the ring slot they do not.
+    var i: usize = 0;
+    while (i < Console.capacity) : (i += 1) c.push(.info, "filler {d}", .{i});
+    try testing.expectEqual(Console.capacity, c.count);
+    try testing.expect(c.ringIndex(0) != anchor_slot);
+}
+
 test "console: a long line is marked, never silently halved" {
     var c = Console{};
-    const long = "x" ** (Console.line_capacity + 40);
+    const long = @as([Console.line_capacity + 40]u8, @splat('x'))[0..];
     c.push(.info, "{s}", .{long});
     const line = c.nth(0).?;
     // The fallback marker, not a prefix of the message.
     try testing.expectEqualStrings("!!", line.slice());
+}
+
+test "console: prompt history ignores duplicates and keeps its cursor at the end" {
+    var c = Console{};
+    c.pushCommand("help");
+    c.pushCommand("help");
+    c.pushCommand("clear");
+    try testing.expectEqual(@as(usize, 2), c.command_history_len);
+    try testing.expectEqual(@as(usize, 2), c.command_cursor);
+    try testing.expectEqualStrings("help", c.historyAt(0));
+    try testing.expectEqualStrings("clear", c.historyAt(1));
+    try testing.expectEqualStrings("", c.historyAt(2));
 }
 
 test "console: the filter hides but does not delete" {

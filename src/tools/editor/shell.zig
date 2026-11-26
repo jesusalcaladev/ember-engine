@@ -552,6 +552,7 @@ fn drawBottomBody(ctx: *ui.Context, index: usize) void {
     if (ed.panels.console) {
         if (n == index) {
             console_mod.draw(&ed.console, ctx);
+            drawConsolePrompt(ctx);
             return;
         }
         n += 1;
@@ -559,6 +560,117 @@ fn drawBottomBody(ctx: *ui.Context, index: usize) void {
     // A panel was hidden between the tab strip and the body (a queued action
     // can do that). Leave an explanation rather than an unexplained blank.
     ui.text.caption(ctx, "no visible panel");
+}
+
+/// The `>` prompt at the bottom of the console. Commands are dispatched through
+/// the SAME table as the command palette, so adding an action to one cannot
+/// silently miss from the other. History and completion are fixed buffers on
+/// `Console`: nothing here allocates inside the frame.
+fn drawConsolePrompt(ctx: *ui.Context) void {
+    const ed = ed_mod.active.?;
+    const c = &ed.console;
+    const gap = ctx.theme.metrics.gap();
+
+    cimgui.ember_ui_separator();
+    ui.text.caption(ctx, ">");
+    cimgui.ember_ui_same_line(0, gap);
+
+    _ = ui.input.textField(.{
+        .ctx = ctx,
+        .id = "console.prompt",
+        .buf = &c.command_buf,
+        .capacity = @intCast(c.command_buf.len),
+        .placeholder = "command…  (help, clear, echo, or any palette action)",
+        .width = @max(ui.draw.contentAvail().x - 6, 40),
+        .on_enter = onConsoleEnter,
+        .ctx_arg = ed,
+    });
+    const focused = cimgui.ember_ui_is_item_focused() != 0;
+
+    // Up/Down walk the history, Tab completes the first matching palette
+    // action. All three are ignored unless the prompt owns the focus.
+    if (focused and cimgui.ember_ui_is_key_pressed(@intFromEnum(ui.keys.Key.UpArrow), 0) != 0 and c.command_cursor > 0) {
+        c.command_cursor -= 1;
+        copyIntoCommandBuf(c, c.historyAt(c.command_cursor));
+    }
+    if (focused and cimgui.ember_ui_is_key_pressed(@intFromEnum(ui.keys.Key.DownArrow), 0) != 0 and c.command_cursor < c.command_history_len) {
+        c.command_cursor += 1;
+        if (c.command_cursor == c.command_history_len) {
+            c.command_buf[0] = 0;
+        } else {
+            copyIntoCommandBuf(c, c.historyAt(c.command_cursor));
+        }
+    }
+    if (focused and cimgui.ember_ui_is_key_pressed(@intFromEnum(ui.keys.Key.Tab), 0) != 0) {
+        if (firstCommandMatch(std.mem.sliceTo(&c.command_buf, 0))) |title| copyIntoCommandBuf(c, title);
+    }
+
+    if (firstCommandMatch(std.mem.sliceTo(&c.command_buf, 0))) |title| {
+        var hint_buf: [96]u8 = undefined;
+        const hint = std.fmt.bufPrint(&hint_buf, "Tab  {s}", .{title}) catch "";
+        ui.text.caption(ctx, hint);
+    }
+}
+
+fn copyIntoCommandBuf(c: *console_mod.Console, text: []const u8) void {
+    const n = @min(text.len, c.command_buf.len - 1);
+    @memcpy(c.command_buf[0..n], text[0..n]);
+    c.command_buf[n] = 0;
+}
+
+fn startsWithFold(text: []const u8, prefix: []const u8) bool {
+    if (prefix.len > text.len) return false;
+    for (prefix, 0..) |ch, i| {
+        if (std.ascii.toLower(ch) != std.ascii.toLower(text[i])) return false;
+    }
+    return true;
+}
+
+fn firstCommandMatch(query: []const u8) ?[]const u8 {
+    if (query.len == 0) return null;
+    for (commands) |cmd| {
+        if (startsWithFold(cmd.title, query)) return cmd.title;
+    }
+    return null;
+}
+
+fn onConsoleEnter(arg: ?*anyopaque) void {
+    const ed: *ed_mod.Editor = @ptrCast(@alignCast(arg orelse return));
+    const c = &ed.console;
+    const raw = std.mem.sliceTo(&c.command_buf, 0);
+    const line = std.mem.trim(u8, raw, " \t\r");
+    if (line.len == 0) return;
+
+    ed.log(.info, "> {s}", .{line});
+    c.pushCommand(line);
+    c.command_buf[0] = 0;
+
+    if (std.ascii.eqlIgnoreCase(line, "help")) {
+        for (commands) |cmd| ed.log(.info, "  {s}  — {s}", .{ cmd.title, cmd.path });
+        ed.log(.info, "  Clear  — empty the console", .{});
+        ed.log(.info, "  Echo   — repeat the rest of the line", .{});
+        return;
+    }
+    if (std.ascii.eqlIgnoreCase(line, "clear")) {
+        c.clear();
+        return;
+    }
+    if (startsWithFold(line, "echo ")) {
+        ed.log(.info, "{s}", .{std.mem.trim(u8, line[5..], " \t")});
+        return;
+    }
+    if (std.ascii.eqlIgnoreCase(line, "fps")) {
+        ed.log(.info, "{d:.0} fps · {d:.1} ms", .{ if (ed.frame_dt > 0) 1 / ed.frame_dt else @as(f32, 0), ed.frame_dt * 1000.0 });
+        return;
+    }
+    for (commands) |cmd| {
+        if (std.ascii.eqlIgnoreCase(line, cmd.title)) {
+            cmd.run(ed);
+            ed.log(.success, "{s}", .{cmd.title});
+            return;
+        }
+    }
+    ed.log(.err, "unknown command '{s}' — try help", .{line});
 }
 
 fn drawTilemap(ctx: *ui.Context) void {
@@ -1647,7 +1759,14 @@ fn handleShortcuts(ed: *Editor, ctx: *ui.Context) void {
     // a character.
     if (!ctx.shortcutAllowed()) return;
 
-    if (ctrl and shift and keyPressed(.S)) {
+    // In Script, the code pane owns Ctrl+S/Z/Y: it formats and writes the
+    // DOCUMENT and undoes document edits. The shell must not also save the
+    // scene or undo scene history on the same keystroke.
+    const doc_key = ed.workspace == .script and ctrl and
+        (keyPressed(.S) or keyPressed(.Z) or keyPressed(.Y));
+    if (doc_key) {
+        // handled by the pane
+    } else if (ctrl and shift and keyPressed(.S)) {
         ed.requestSaveAs();
     } else if (ctrl and keyPressed(.S)) {
         ed.requestSave();
