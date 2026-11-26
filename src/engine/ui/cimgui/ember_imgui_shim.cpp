@@ -756,6 +756,10 @@ extern "C" void ember_ui_set_tooltip(const char* text) {
     ImGui::SetTooltip("%s", text);
 }
 
+extern "C" void ember_ui_set_clipboard_text(const char* text) {
+    ImGui::SetClipboardText(text);
+}
+
 extern "C" int ember_ui_is_item_hovered(int flags) {
     return ImGui::IsItemHovered((ImGuiHoveredFlags)flags) ? 1 : 0;
 }

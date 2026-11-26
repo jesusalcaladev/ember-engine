@@ -70,6 +70,8 @@ float* ember_ui_style_col(int index); // -> ImVec4 (4 floats)
 void ember_ui_style_set_color(int index, float r, float g, float b, float a);
 void ember_ui_style_set_alpha(float v);
 void ember_ui_style_set_font_size(float px);
+void ember_ui_set_font_scale_main(float scale);
+void ember_ui_style_reset_sizes(void);
 void ember_ui_style_set_WindowPadding(float x, float y);
 void ember_ui_style_set_WindowRounding(float v);
 void ember_ui_style_set_WindowBorderSize(float v);
@@ -179,6 +181,7 @@ void ember_ui_end_popup(void);
 int ember_ui_open_popup(const char* id);
 int ember_ui_begin_popup_modal(const char* id, int flags);
 int ember_ui_is_popup_open(const char* id, int flags);
+void ember_ui_close_current_popup(void);
 int ember_ui_begin_menu_bar(const char* name);
 void ember_ui_end_menu_bar(void);
 int ember_ui_begin_menu(const char* label, int enabled);
@@ -191,6 +194,7 @@ int ember_ui_menu_item(const char* label, const char* shortcut, int* selected, i
 int ember_ui_begin_tooltip(void);
 void ember_ui_end_tooltip(void);
 void ember_ui_set_tooltip(const char* text);
+void ember_ui_set_clipboard_text(const char* text);
 int ember_ui_is_item_hovered(int flags);
 int ember_ui_is_item_clicked(int button);
 int ember_ui_is_item_active(void);

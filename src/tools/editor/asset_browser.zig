@@ -23,6 +23,7 @@
 
 const std = @import("std");
 const ui = @import("ui");
+const cimgui = ui.cimgui;
 const fmt_compat = @import("fmt_compat");
 
 const ed_mod = @import("editor_state.zig");
@@ -55,6 +56,12 @@ pub const AssetBrowser = struct {
     /// because it is still loading" are different pictures.
     scanned: bool = false,
     show_all: bool = false,
+    /// Column the file list is sorted by, and its direction. Sorting is a view
+    /// setting over the CACHED entries: it never walks the filesystem again.
+    sort_by: enum { name, type } = .name,
+    sort_asc: bool = true,
+    /// Row the context menu was opened on.
+    context_index: usize = 0,
     /// Unity's Project panel has both a list and a thumbnail grid. One flag,
     /// no new data: both views walk the same `entries` and share activation.
     grid_view: bool = false,
@@ -178,16 +185,21 @@ pub const AssetBrowser = struct {
             if (is_dir) dirs += 1 else files += 1;
         }
 
-        std.mem.sort(Entry, self.entries.items, {}, lessEntry);
+        std.mem.sort(Entry, self.entries.items, self, lessBy);
         self.scanned = true;
         self.setStatus("{d} dirs, {d} files in {s}", .{ dirs, files, self.pathSlice() });
     }
 
-    fn lessEntry(_: void, a: Entry, b: Entry) bool {
-        // Directories first, then alphabetical: the order every file list on
-        // every platform has agreed on, and disagreeing with it reads as a bug.
+    /// Directories first, then the selected column. A descending sort never
+    /// moves folders below files: that convention is the one thing a file
+    /// browser cannot change without feeling broken.
+    fn lessBy(self: *const AssetBrowser, a: Entry, b: Entry) bool {
         if (a.is_dir != b.is_dir) return a.is_dir;
-        return std.mem.lessThan(u8, a.name, b.name);
+        const ak = if (self.sort_by == .type) extensionOf(a.name) else a.name;
+        const bk = if (self.sort_by == .type) extensionOf(b.name) else b.name;
+        var order = std.mem.order(u8, ak, bk);
+        if (order == .eq and self.sort_by == .type) order = std.mem.order(u8, a.name, b.name);
+        return if (self.sort_asc) order == .lt else order == .gt;
     }
 
     // ── Drawing (INSIDE the frame) ──────────────────────────────────────────
@@ -218,20 +230,35 @@ pub const AssetBrowser = struct {
         if (self.grid_view) self.drawGrid(ctx) else self.drawRows(ctx);
     }
 
-    /// One activation path for both views: a directory navigates, a scene
-    /// opens, everything else is just selected (and can be spawned if an image).
+    /// Double-click means OPEN. A `.lua` that only got selected was a browser
+    /// that lied about its most obvious gesture: scripts are the one file type
+    /// this editor has a real editor for, and they did nothing.
+    fn openEntry(self: *AssetBrowser, entry: Entry) void {
+        const ext = extensionOf(entry.name);
+        if (!std.ascii.eqlIgnoreCase(ext, "zson") and !std.ascii.eqlIgnoreCase(ext, "lua")) return;
+        if (self.editor) |ed| {
+            var buf: [600]u8 = undefined;
+            const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ self.pathSlice(), entry.name }) catch entry.name;
+            if (std.ascii.eqlIgnoreCase(ext, "zson")) {
+                ed.openFile(path);
+            } else {
+                ed.requestOpenDocument(path);
+                ed.workspace = .script;
+            }
+        }
+    }
+
+    /// One activation path for both views: a directory navigates, a scene or
+    /// script opens, everything else is just selected (and can be spawned if
+    /// it is an image).
     fn activate(self: *AssetBrowser, index: usize) void {
         if (index >= self.entries.items.len) return;
         self.selected = index;
         const entry = self.entries.items[index];
         if (entry.is_dir) {
             self.pushPath(entry.name);
-        } else if (std.ascii.eqlIgnoreCase(extensionOf(entry.name), "zson")) {
-            if (self.editor) |ed| {
-                var buf: [600]u8 = undefined;
-                const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ self.pathSlice(), entry.name }) catch entry.name;
-                ed.openFile(path);
-            }
+        } else {
+            self.openEntry(entry);
         }
     }
 
@@ -305,6 +332,11 @@ pub const AssetBrowser = struct {
                 },
                 .{ .ctx = ctx },
             );
+            if (cimgui.ember_ui_is_item_clicked(@intFromEnum(cimgui.MouseButton.Right)) != 0) {
+                self.selected = i;
+                self.context_index = i;
+                _ = cimgui.ember_ui_open_popup(cimgui.text("ab.context"));
+            }
             if (r.clicked) {
                 self.selected = i;
                 if (entry.is_dir) self.pushPath(entry.name);
@@ -312,14 +344,44 @@ pub const AssetBrowser = struct {
             if (r.activated) {
                 if (entry.is_dir) {
                     self.pushPath(entry.name);
-                } else if (std.ascii.eqlIgnoreCase(extensionOf(entry.name), "zson")) {
-                    if (self.editor) |ed| {
-                        var buf: [600]u8 = undefined;
-                        const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ self.pathSlice(), entry.name }) catch entry.name;
-                        ed.openFile(path);
-                    }
+                } else {
+                    self.openEntry(entry);
                 }
             }
+        }
+    }
+
+    /// The right-click menu on a file row. Every action here uses the same
+    /// entry the selection points at, so the menu can never act on a different
+    /// row than the one it was opened on.
+    fn drawContextMenu(self: *AssetBrowser, ctx: *ui.Context) void {
+        _ = ctx;
+        if (cimgui.ember_ui_begin_popup(cimgui.text("ab.context"), 0) == 0) return;
+        defer cimgui.ember_ui_end_popup();
+
+        if (self.context_index >= self.entries.items.len) {
+            cimgui.ember_ui_close_current_popup();
+            return;
+        }
+        const entry = self.entries.items[self.context_index];
+        var path_buf: [600]u8 = undefined;
+        // The fallback must stay NUL-terminated: set_clipboard_text takes a
+        // sentinel pointer, and `entry.name` is a plain slice.
+        const path = fmt_compat.bufPrintZ(&path_buf, "{s}/{s}", .{ self.pathSlice(), entry.name }) catch "";
+
+        var selected: c_int = 0;
+        if (cimgui.ember_ui_menu_item(cimgui.text("Open"), cimgui.text("Enter"), &selected, 0) != 0 and !entry.is_dir) {
+            self.openEntry(entry);
+        }
+        if (cimgui.ember_ui_menu_item(cimgui.text("Copy Path"), null, &selected, 0) != 0) {
+            cimgui.ember_ui_set_clipboard_text(path);
+        }
+        if (self.selectedImageSlice().len > 0 and cimgui.ember_ui_menu_item(cimgui.text("Spawn Sprite"), null, &selected, 0) != 0) {
+            if (self.editor) |ed| ed.requestSpawnSprite(path);
+        }
+        cimgui.ember_ui_separator();
+        if (cimgui.ember_ui_menu_item(cimgui.text("Refresh"), cimgui.text("F5"), &selected, 0) != 0) {
+            self.want_refresh = true;
         }
     }
 
@@ -349,36 +411,130 @@ pub const AssetBrowser = struct {
         }
     }
 
-    /// A real column header over the file list. `ui.list.row` right-aligns its
-    /// trailing value, so the "Type" label has to sit at the same edge for the
-    /// rows below to read as columns.
-    fn drawColumnHeader(ctx: *ui.Context) void {
+    /// Clickable column headers: clicking the active column flips direction,
+    /// clicking the other one switches to it. The rows below read as a table
+    /// because the same sort keys are what the header is showing.
+    fn drawColumnHeader(self: *AssetBrowser, ctx: *ui.Context) void {
         const t = &ctx.theme;
-        const m = t.metrics;
-        const avail = ui.draw.contentAvail();
-        const p = ui.draw.cursorScreenPos();
-        const type_w = ui.draw.textSize("Type").x;
+        const gap = t.metrics.gap();
+        const type_w = 64.0;
+        const name_w = @max(ui.draw.contentAvail().x - type_w - gap, 60.0);
 
-        ui.draw.itemList().text(.{ .x = p.x + m.pad_x(), .y = p.y + 2 }, t.colors.text_dim, "Name");
-        ui.draw.itemList().text(
-            .{ .x = p.x + avail.x - type_w - m.pad_x(), .y = p.y + 2 },
-            t.colors.text_dim,
-            "Type",
-        );
-        ui.draw.itemList().rect(
-            ui.draw.rect(p.x, p.y + 19, p.x + avail.x, p.y + 20),
-            t.colors.border_strong,
-            0,
-        );
-        ui.cimgui.ember_ui_dummy(1, 21);
+        const arrow: []const u8 = if (self.sort_asc) "▲" else "▼";
+        var name_buf: [32]u8 = undefined;
+        var type_buf: [32]u8 = undefined;
+        const name_label = if (self.sort_by == .name)
+            std.fmt.bufPrint(&name_buf, "Name {s}", .{arrow}) catch "Name"
+        else
+            "Name";
+        const type_label = if (self.sort_by == .type)
+            std.fmt.bufPrint(&type_buf, "Type {s}", .{arrow}) catch "Type"
+        else
+            "Type";
+
+        if (ui.Button(.{
+            .ctx = ctx,
+            .id = "ab.sort.name",
+            .text = name_label,
+            .variant = if (self.sort_by == .name) .primary else .ghost,
+            .width = name_w,
+            .tooltip = "Sort by name",
+        })) self.setSort(.name);
+        cimgui.ember_ui_same_line(0, gap);
+        if (ui.Button(.{
+            .ctx = ctx,
+            .id = "ab.sort.type",
+            .text = type_label,
+            .variant = if (self.sort_by == .type) .primary else .ghost,
+            .width = type_w,
+            .tooltip = "Sort by type",
+        })) self.setSort(.type);
+    }
+
+    fn setSort(self: *AssetBrowser, by: @TypeOf(self.sort_by)) void {
+        if (self.sort_by == by) {
+            self.sort_asc = !self.sort_asc;
+        } else {
+            self.sort_by = by;
+            self.sort_asc = true;
+        }
+        std.mem.sort(Entry, self.entries.items, self, lessBy);
+    }
+
+    /// Breadcrumbs instead of a flat path label: every component is a button,
+    /// so going up three levels is three clicks instead of three `..` clicks.
+    fn drawBreadcrumbs(self: *AssetBrowser, ctx: *ui.Context) void {
+        var parts = std.mem.splitScalar(u8, self.pathSlice(), '/');
+        var acc: [512]u8 = undefined;
+        var acc_len: usize = 0;
+        var first = true;
+        var id_buf: [32]u8 = undefined;
+        while (parts.next()) |part| {
+            if (part.len == 0) continue;
+            if (!first) {
+                cimgui.ember_ui_same_line(0, 2);
+                ui.text.caption(ctx, "/");
+                cimgui.ember_ui_same_line(0, 2);
+            }
+            if (acc_len > 0) {
+                acc[acc_len] = '/';
+                acc_len += 1;
+            }
+            const n = @min(part.len, acc.len - acc_len - 1);
+            @memcpy(acc[acc_len .. acc_len + n], part[0..n]);
+            acc_len += n;
+            const current = acc[0..acc_len];
+            if (ui.Button(.{
+                .ctx = ctx,
+                .id = std.fmt.bufPrint(&id_buf, "ab.crumb.{d}", .{acc_len}) catch "ab.crumb",
+                .text = part,
+                .variant = .ghost,
+                .tooltip = current,
+            })) self.setPath(current);
+            first = false;
+        }
+    }
+
+    /// The VS Code-style sidebar: folders and files always visible while you
+    /// edit. It is the SAME browser as the bottom Project panel — one cached
+    /// listing, one selection, two views — so there is no second model to keep
+    /// in sync and no extra filesystem walk in the frame.
+    pub fn drawSidebar(self: *AssetBrowser, ctx: *ui.Context) void {
+        drawing = self;
+        ui.text.caption(ctx, "Explorer");
+        ui.layout.space(ctx, 0.5);
+        _ = ui.input.search(.{
+            .ctx = ctx,
+            .id = "ab.side.search",
+            .buf = &self.filter_buf,
+            .capacity = @intCast(self.filter_buf.len),
+            .placeholder = "Search files…",
+        });
+        ui.layout.space(ctx, 1);
+
+        const avail = ui.draw.contentAvail();
+        const tree_h = @min(@as(f32, 180), @max(avail.y * 0.4, 60));
+        ui.cimgui.ember_ui_push_id_str(ui.cimgui.text("ab.side"));
+        const child_flags: c_int = @intCast(ui.cimgui.ChildFlags.Borders);
+
+        const tree_visible = ui.cimgui.ember_ui_begin_child("tree", 0, tree_h, child_flags, 0) != 0;
+        if (tree_visible) self.drawFolderPane(ctx);
+        ui.cimgui.ember_ui_end_child();
+
+        ui.layout.space(ctx, 1);
+        const files_visible = ui.cimgui.ember_ui_begin_child("files", 0, @max(avail.y - tree_h - 32, 40), child_flags, 0) != 0;
+        if (files_visible) scrollBody(ctx);
+        ui.cimgui.ember_ui_end_child();
+        ui.cimgui.ember_ui_pop_id();
     }
 
     pub fn draw(self: *AssetBrowser, ctx: *ui.Context) void {
         const t = &ctx.theme;
         drawing = self;
 
-        // Header: where we are, then the navigation controls on the right.
-        ui.text.caption(ctx, self.pathSlice());
+        // Header: clickable path components, then the navigation controls.
+        self.drawBreadcrumbs(ctx);
+        cimgui.ember_ui_same_line(0, t.metrics.gap());
         if (ui.button.icon(.{ .ctx = ctx, .id = "ab.up", .icon = .chevron_up, .variant = .icon, .tooltip = "Parent directory" })) {
             self.popPath();
         }
@@ -432,8 +588,9 @@ pub const AssetBrowser = struct {
         ui.cimgui.ember_ui_push_id_str(ui.cimgui.text("ab.files.pane"));
         const files_visible = ui.cimgui.ember_ui_begin_child("pane", 0, pane_h, child_flags, 0) != 0;
         if (files_visible) {
-            if (!self.grid_view) drawColumnHeader(ctx);
+            if (!self.grid_view) self.drawColumnHeader(ctx);
             scrollBody(ctx);
+            self.drawContextMenu(ctx);
         }
         ui.cimgui.ember_ui_end_child();
         ui.cimgui.ember_ui_pop_id();
@@ -534,6 +691,26 @@ fn dirExists(path: []const u8) bool {
 }
 
 const testing = std.testing;
+
+test "asset browser: sorting keeps folders first in both directions" {
+    var b = AssetBrowser{ .allocator = testing.allocator };
+    const dir = AssetBrowser.Entry{ .name = @constCast("textures"), .is_dir = true };
+    const a = AssetBrowser.Entry{ .name = @constCast("a.lua"), .is_dir = false };
+    const z = AssetBrowser.Entry{ .name = @constCast("z.png"), .is_dir = false };
+
+    b.sort_by = .name;
+    b.sort_asc = true;
+    try std.testing.expect(b.lessBy(a, z));
+    try std.testing.expect(b.lessBy(dir, z));
+    b.sort_asc = false;
+    try std.testing.expect(b.lessBy(z, a));
+    try std.testing.expect(b.lessBy(dir, z));
+
+    b.sort_by = .type;
+    b.sort_asc = true;
+    try std.testing.expect(b.lessBy(a, z)); // "lua" before "png"
+    try std.testing.expect(b.lessBy(dir, a));
+}
 
 test "asset browser: extension parsing" {
     try testing.expectEqualStrings("png", extensionOf("hero.png"));
