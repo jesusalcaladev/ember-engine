@@ -21,19 +21,20 @@
 //!
 //! ## The scale guards
 //!
-//! Two passes here are quadratic (`hasChildren` scans the world per row; the
-//! ancestor walk scans per row). A 2000-entity scene of a real level is
-//! thousands of rows; past that ceiling the panel degrades to the FLAT
-//! rendering rather than to a stall — an editor that hangs announcing a big
-//! scene is worse than one that shows a list.
+//! Child detection is ONE pass per frame into a bitset (`buildChildMarks`),
+//! so drawing n rows is O(n) rather than the quadratic scan it used to be.
+//! The ancestor walk is bounded to 32 hops. Past `tree_limit` the panel falls
+//! back to flat rendering: at that size the indent is less useful than the
+//! frame time it would cost.
 //!
 //! ## Pick-parent mode
 //!
 //! `Editor.pick_parent` turns the next row click into "make the selection a
 //! child of what was clicked". The mode is entered from the inspector's
-//! `Parent` section — drag-and-drop re-parenting is parked with the M-group
-//! docking work until the ImGui drag-drop shim exists (grep the shim: there
-//! is no BeginDragDropSource in it yet) — and the click that lands is routed
+//! `Parent` section — drag-and-drop re-parenting ALSO works: rows are drag
+//! sources of `ember/entity` and drop targets for entities and files (see
+//! `onRowDrop`), so the two ways to set a parent share the same queued act.
+//! The click that lands is routed
 //! through `Editor.pickParentClick`, so one click has one meaning.
 
 const std = @import("std");
@@ -78,15 +79,28 @@ fn depthOf(world: *ecs.World, e: Entity) u16 {
 /// A linear scan per row, which is why `tree_limit` exists: the alternative is
 /// a per-frame child index, and building one without allocating is work the
 /// ECS has not been asked for yet.
-fn hasChildren(world: *ecs.World, e: Entity) bool {
+/// One bit per entity SLOT, rebuilt in a single pass each frame. The old
+/// `hasChildren` scanned every entity for every row: 2000 entities meant four
+/// million parent lookups per frame, which is why a big scene crawled. Here it
+/// is O(n) to build and O(1) per row, with no allocation in the frame.
+const max_marked_entities = 65536;
+var child_mark: [max_marked_entities]bool = undefined;
+
+fn buildChildMarks(world: *ecs.World) void {
+    @memset(&child_mark, false);
     var slot: usize = 0;
     while (slot < world.slotCount()) : (slot += 1) {
         const other = world.entityAtSlot(slot) orelse continue;
         if (world.get(other, ecs.components.Parent)) |p| {
-            if (p.parent.index == e.index and p.parent.generation == e.generation) return true;
+            const idx = p.parent.index;
+            if (!world.isAlive(p.parent)) continue;
+            if (idx < child_mark.len) child_mark[idx] = true;
         }
     }
-    return false;
+}
+
+fn hasChildren(e: Entity) bool {
+    return e.index < child_mark.len and child_mark[e.index];
 }
 
 /// True when a COLLAPSED ancestor owns this row: the tree does not draw what a
@@ -136,6 +150,16 @@ fn onRenameEnter(_: ?*anyopaque) void {
     ed_mod.active.?.commitRename();
 }
 
+fn matchesChip(world: *ecs.World, e: Entity, chip: ed_mod.HierarchyFilter) bool {
+    return switch (chip) {
+        .all => true,
+        .camera => world.has(e, ecs.components.Camera2D),
+        .physics => world.has(e, ecs.components.RigidBody2D) or world.has(e, ecs.components.Collider2D),
+        .script => world.has(e, ecs.components.Script),
+        .particles => world.has(e, ecs.components.ParticleEmitter2D),
+    };
+}
+
 fn scrollBody(ctx: *ui.Context) void {
     const ed = drawing.?;
     const world = ed.world();
@@ -153,6 +177,7 @@ fn scrollBody(ctx: *ui.Context) void {
         const e = world.entityAtSlot(slot) orelse continue;
         const label = labelOf(world, e, &label_buf);
         if (!containsIgnoreCase(label, std.mem.sliceTo(&ed.filter_buf, 0))) continue;
+        if (!matchesChip(world, e, ed.hierarchy_filter)) continue;
         if (as_tree and hiddenByFold(world, ed, e)) continue;
 
         // The rename row replaces the normal row rather than sitting next to
@@ -182,7 +207,7 @@ fn scrollBody(ctx: *ui.Context) void {
         }
 
         const depth = depthOf(world, e);
-        const kids = as_tree and hasChildren(world, e);
+        const kids = as_tree and hasChildren(e);
 
         // The drag payload, built per row: 8 fixed bytes nobody else writes.
         var entity_bytes: [8]u8 = undefined;
@@ -334,30 +359,54 @@ fn isImageExt(ext: []const u8) bool {
 pub fn draw(ed: *Editor, ctx: *ui.Context) void {
     drawing = ed;
     const world = ed.world();
+    buildChildMarks(world);
 
     // Toolbar. Icons only: the panel is 260px wide and "Create Entity" as a
-    // caption is a third of it.
+    // caption is a third of it. Two-pixel gaps made five icons read as one
+    // smeared glyph; a full spacing step gives each control its own hit area.
+    const gap = ctx.theme.metrics.gap();
     if (ui.button.icon(.{ .ctx = ctx, .id = "h.create", .icon = .plus, .variant = .ghost, .tooltip = "Create entity" })) {
         ed.requestCreate();
     }
-    ui.cimgui.ember_ui_same_line(0, 2);
+    ui.cimgui.ember_ui_same_line(0, gap);
     if (ui.button.icon(.{ .ctx = ctx, .id = "h.dup", .icon = .copy, .variant = .ghost, .tooltip = "Duplicate (Ctrl+D)" })) {
         ed.requestDuplicate();
     }
-    ui.cimgui.ember_ui_same_line(0, 2);
+    ui.cimgui.ember_ui_same_line(0, gap);
     if (ui.button.icon(.{ .ctx = ctx, .id = "h.del", .icon = .trash, .variant = .ghost, .tooltip = "Delete (Del)" })) {
         ed.requestDelete();
     }
-    ui.cimgui.ember_ui_same_line(0, 2);
+    ui.cimgui.ember_ui_same_line(0, gap);
     if (ui.button.icon(.{ .ctx = ctx, .id = "h.openall", .icon = .chevron_down, .variant = .icon, .tooltip = "Expand all" })) {
         ed.setAllTreeOpen(true);
     }
-    ui.cimgui.ember_ui_same_line(0, 2);
+    ui.cimgui.ember_ui_same_line(0, gap);
     if (ui.button.icon(.{ .ctx = ctx, .id = "h.closeall", .icon = .chevron_right, .variant = .icon, .tooltip = "Collapse all" })) {
         ed.setAllTreeOpen(false);
     }
-    ui.cimgui.ember_ui_same_line(0, ctx.theme.metrics.gap());
+    // The count is a readout, not another button: give it a wider berth than
+    // the controls so it does not look like a sixth icon.
+    ui.cimgui.ember_ui_same_line(0, gap * 2);
     ui.text.caption(ctx, std.fmt.bufPrint(&count_buf, "{d} entities", .{world.entityCount()}) catch "");
+
+    // Component chips: one click filters the tree by what an entity HAS,
+    // which is the question a 4000-row ECS hierarchy actually gets asked.
+    const chips = [_]struct { label: []const u8, value: ed_mod.HierarchyFilter }{
+        .{ .label = "All", .value = .all },
+        .{ .label = "Camera", .value = .camera },
+        .{ .label = "Phys", .value = .physics },
+        .{ .label = "Script", .value = .script },
+        .{ .label = "FX", .value = .particles },
+    };
+    for (chips, 0..) |chip, ci| {
+        if (ci != 0) cimgui.ember_ui_same_line(0, gap);
+        if (ui.Button(.{
+            .ctx = ctx,
+            .id = std.fmt.bufPrint(&count_buf, "h.chip.{d}", .{ci}) catch "h.chip",
+            .text = chip.label,
+            .variant = if (ed.hierarchy_filter == chip.value) .primary else .ghost,
+        })) ed.hierarchy_filter = chip.value;
+    }
 
     ui.layout.space(ctx, 1);
     _ = ui.input.search(.{
@@ -374,7 +423,12 @@ pub fn draw(ed: *Editor, ctx: *ui.Context) void {
         ui.layout.space(ctx, 1);
         const t = &ctx.theme;
         var buf: [128]u8 = undefined;
-        const child = ed.selection.?;
+        // The child can disappear between the click that armed the pick and
+        // this draw (Delete, Stop, Open, New Scene). Never assume the handle.
+        const child = ed.selection orelse {
+            ed.pick_parent = false;
+            return;
+        };
         const name = if (world.get(child, ecs.components.Name)) |n| n.slice() else "select";
         const msg = std.fmt.bufPrint(&buf, "picking parent for {s} — Esc to cancel", .{name}) catch "picking parent";
         const list = ui.draw.itemList();
@@ -387,7 +441,14 @@ pub fn draw(ed: *Editor, ctx: *ui.Context) void {
     }
 
     ui.layout.space(ctx, 1);
-    _ = ui.list.scrollable(ctx, "h.scroll", -1, scrollBody);
+    _ = ui.list.scrollable(ctx, "h.scroll", -22, scrollBody);
+
+    // The footer is a COUNT, not decoration: when a filter is active the user
+    // must be able to tell that the tree is shorter on purpose.
+    ui.text.caption(ctx, std.fmt.bufPrint(&count_buf, "{d} entities · filter: {s}", .{
+        world.entityCount(),
+        @tagName(ed.hierarchy_filter),
+    }) catch "entities");
 }
 
 var count_buf: [40]u8 = undefined;

@@ -740,6 +740,67 @@ fn drawOutlineRows(ctx: *ui.Context) void {
 
 var outline_id_buf: [40]u8 = undefined;
 
+/// The Godot-style Help panel. It takes the Outline's slot while open, so the
+/// right column never grows a fourth dock and the answer appears where the user
+/// was already looking. Ctrl+Click fills `help_topic`.
+fn drawHelp(ctx: *ui.Context) void {
+    header(ctx, "Help", .file);
+    const pane = ed_mod.active.?.activePane() orelse {
+        ui.text.caption(ctx, "no document");
+        return;
+    };
+    if (pane.help_topic == null) {
+        ui.text.caption(ctx, "Ctrl+Click a name to read its documentation");
+        return;
+    }
+    _ = ui.list.scrollable(ctx, "help.scroll", -1, drawHelpBody);
+}
+
+fn drawHelpBody(ctx: *ui.Context) void {
+    const pane = ed_mod.active.?.activePane() orelse return;
+    const topic = pane.help_topic orelse return;
+    if (ui.button.icon(.{
+        .ctx = ctx,
+        .id = "help.close",
+        .icon = .close,
+        .variant = .icon,
+        .tooltip = "Close help",
+    })) {
+        pane.help_open = false;
+        pane.help_topic = null;
+    }
+    ui.layout.space(ctx, 0.5);
+    ui.text.caption(ctx, topic.name);
+    if (topic.signature.len > 0) ui.text.caption(ctx, topic.signature);
+    if (topic.summary.len > 0) {
+        ui.layout.space(ctx, 0.5);
+        ui.text.caption(ctx, topic.summary);
+    }
+    for (topic.params) |p| {
+        var line_buf: [160]u8 = undefined;
+        var def_buf: [64]u8 = undefined;
+        const default = if (p.default) |d|
+            std.fmt.bufPrint(&def_buf, " = {s}", .{d}) catch ""
+        else
+            "";
+        const line = std.fmt.bufPrint(&line_buf, "{s}: {s}{s}", .{
+            p.name, @tagName(p.kind), default,
+        }) catch continue;
+        ui.text.caption(ctx, line);
+        if (p.doc.len > 0) ui.text.caption(ctx, p.doc);
+    }
+    for (topic.returns) |r| {
+        var buf: [128]u8 = undefined;
+        const line = std.fmt.bufPrint(&buf, "→ {s}  {s}", .{ @tagName(r.kind), r.doc }) catch continue;
+        ui.text.caption(ctx, line);
+    }
+    if (topic.example.len > 0) {
+        ui.layout.space(ctx, 1);
+        ui.text.caption(ctx, "Example:");
+        ui.text.caption(ctx, topic.example);
+    }
+}
+
 fn drawCurve(ctx: *ui.Context) void {
     const ed = ed_mod.active.?;
     ed.curve_panel.draw(ctx);
@@ -761,6 +822,7 @@ fn drawPane(ctx: *ui.Context) void {
     // VSCode-style document tabs. The label is the basename; the full path is
     // the tooltip, because two `player.lua` files in different folders are
     // different documents and a designer must be able to tell them apart.
+    var tab_rects: [ed_mod.max_panes]cimgui.Rect = undefined;
     var i: usize = 0;
     while (i < ed.pane_count) : (i += 1) {
         const pane = ed.pane_slots[i] orelse continue;
@@ -789,7 +851,9 @@ fn drawPane(ctx: *ui.Context) void {
         })) {
             ed.active_pane = i;
             ed.pane = pane;
+            if (ed.split) ed.split_left = i;
         }
+        tab_rects[i] = ui.draw.itemRect();
         cimgui.ember_ui_same_line(0, ctx.theme.metrics.gap());
         if (ui.button.icon(.{
             .ctx = ctx,
@@ -799,12 +863,91 @@ fn drawPane(ctx: *ui.Context) void {
             .tooltip = "Close document (Ctrl+W)",
         })) ed.requestClosePane(i);
     }
+
+    // ── Drag to reorder ────────────────────────────────────────────────────
+    // `tab_rects` came from the buttons themselves, so the hit area matches
+    // what the user sees instead of an estimate from the label width.
+    {
+        const mouse = &ctx.window.input.mouse;
+        if (mouse.justPressed(0)) {
+            ed.drag_tab = null;
+            for (tab_rects[0..ed.pane_count], 0..) |r, idx| {
+                if (mouse.x >= r.min.x and mouse.x <= r.max.x and
+                    mouse.y >= r.min.y and mouse.y <= r.max.y)
+                {
+                    ed.drag_tab = idx;
+                    ed.drag_start_x = mouse.x;
+                    break;
+                }
+            }
+        }
+        if (ed.drag_tab) |from| {
+            if (!mouse.down(0)) {
+                ed.drag_tab = null;
+            } else {
+                const width = @max(tab_rects[from].max.x - tab_rects[from].min.x, 40.0);
+                const dx = mouse.x - ed.drag_start_x;
+                if (dx >= width and from + 1 < ed.pane_count) {
+                    ed.moveTab(from, from + 1);
+                    ed.drag_tab = null;
+                } else if (dx <= -width and from > 0) {
+                    ed.moveTab(from, from - 1);
+                    ed.drag_tab = null;
+                }
+            }
+        }
+    }
     ui.cimgui.ember_ui_separator();
     ui.layout.space(ctx, 0.5);
 
-    if (ed.activePane()) |pane| {
-        pane.drawContents(ctx, 0);
+    // ── Split editor ──────────────────────────────────────────────────────
+    // Two child regions inside the SAME dock: the outer shell, the menu and
+    // the tab strip stay shared, and each half gets the full pane chrome.
+    if (!ed.split or ed.pane_count < 2) {
+        ed.split = false;
+        if (ed.activePane()) |pane| pane.drawContents(ctx, 0);
+        return;
     }
+
+    const avail = ui.draw.contentAvail();
+    const area = ui.draw.cursorScreenPos();
+    const gap = ctx.theme.metrics.gap();
+    const half_w = @max((avail.x - gap) * 0.5, 80.0);
+    const left_i = @min(ed.split_left, ed.pane_count - 1);
+    const right_i = @min(ed.split_right, ed.pane_count - 1);
+
+    // The divider is published BEFORE the draw ends so the input loop of the
+    // NEXT frame can choose the half under the pointer without waiting for a
+    // click to be processed here.
+    ed.split_divider_x = area.x + half_w + gap * 0.5;
+    const mouse = &ctx.window.input.mouse;
+    if (mouse.x >= area.x and mouse.x <= area.x + avail.x and mouse.justPressed(0)) {
+        ed.split_side = if (mouse.x < ed.split_divider_x) .left else .right;
+    }
+
+    ui.cimgui.ember_ui_push_id_str(ui.cimgui.text("split.left"));
+    const left_visible = ui.cimgui.ember_ui_begin_child("pane", half_w, avail.y, 0, 0) != 0;
+    if (left_visible) {
+        if (ed.pane_slots[left_i]) |p| p.drawContents(ctx, 0);
+    }
+    ui.cimgui.ember_ui_end_child();
+    ui.cimgui.ember_ui_pop_id();
+
+    ui.cimgui.ember_ui_same_line(0, gap);
+
+    ui.cimgui.ember_ui_push_id_str(ui.cimgui.text("split.right"));
+    const right_visible = ui.cimgui.ember_ui_begin_child("pane", 0, avail.y, 0, 0) != 0;
+    if (right_visible) {
+        if (ed.pane_slots[right_i]) |p| p.drawContents(ctx, 0);
+    }
+    ui.cimgui.ember_ui_end_child();
+    ui.cimgui.ember_ui_pop_id();
+
+    // A visible seam. Without it two code views read as one document with a
+    // mysterious gap in the middle.
+    const list = ui.draw.itemList();
+    const sx = area.x + half_w + gap * 0.5;
+    list.rect(ui.draw.rect(sx - 1, area.y, sx + 1, area.y + avail.y), ctx.theme.colors.border_strong, 0);
 }
 
 /// A panel's own title. Pinned docks have no ImGui title bar, so without this
@@ -964,7 +1107,8 @@ pub fn draw(ed: *Editor, ctx: *ui.Context, fb_w: u32, g: Geometry) void {
         // The Outline sits BETWEEN the Inspector and History — the place VS
         // Code and Godot give the document's structure. Its height is clamped
         // so a short window cannot leave the inspector with zero space.
-        const outline_h: f32 = if (ed.panels.outline and ed.workspace == .script)
+        const show_help = ed.workspace == .script and if (ed.activePane()) |p| p.help_open else false;
+        const slot_h: f32 = if (ed.workspace == .script and (ed.panels.outline or show_help))
             @min(180.0, @max(g.center_h * 0.28, 60.0))
         else
             0;
@@ -972,16 +1116,16 @@ pub fn draw(ed: *Editor, ctx: *ui.Context, fb_w: u32, g: Geometry) void {
             .x = w - g.right,
             .y = g.y0,
             .w = g.right,
-            .h = g.center_h - g.history_h - outline_h,
+            .h = g.center_h - g.history_h - slot_h,
         }, drawInspector);
 
-        if (outline_h > 0) {
-            dock(ctx, "editor.outline", .{
+        if (slot_h > 0) {
+            dock(ctx, if (show_help) "editor.help" else "editor.outline", .{
                 .x = w - g.right,
-                .y = g.y0 + g.center_h - g.history_h - outline_h,
+                .y = g.y0 + g.center_h - g.history_h - slot_h,
                 .w = g.right,
-                .h = outline_h,
-            }, drawOutline);
+                .h = slot_h,
+            }, if (show_help) drawHelp else drawOutline);
         }
 
         if (ed.show_history and g.history_h > 0) {
@@ -1624,7 +1768,9 @@ fn cmdDuplicate(ed: *ed_mod.Editor) void { ed.requestDuplicate(); }
 fn cmdDelete(ed: *ed_mod.Editor) void { ed.requestDelete(); }
 fn cmdUndo(ed: *ed_mod.Editor) void { ed.requestUndo(); }
 fn cmdRedo(ed: *ed_mod.Editor) void { ed.requestRedo(); }
-fn cmdPlay(ed: *ed_mod.Editor) void { if (ed.play != .playing) ed.togglePlay(); }
+/// Always toggles. The old guard made the palette and console entry point a
+/// no-op while the world was running, even though its name says "Play / Pause".
+fn cmdPlay(ed: *ed_mod.Editor) void { ed.togglePlay(); }
 fn cmdStop(ed: *ed_mod.Editor) void { if (ed.play != .stopped) ed.stop(); }
 fn cmdStep(ed: *ed_mod.Editor) void { ed.step(); }
 fn cmdInstantiatePrefab(ed: *ed_mod.Editor) void { ed.requestPrefabPicker(); }
@@ -1847,6 +1993,29 @@ fn handleShortcuts(ed: *Editor, ctx: *ui.Context) void {
     // scene or undo scene history on the same keystroke.
     const doc_key = ed.workspace == .script and ctrl and
         (keyPressed(.S) or keyPressed(.Z) or keyPressed(.Y));
+    // Ctrl+Tab cycles open documents. VS Code trains this into every muscle
+    // memory; without it the only way between two files is a mouse click on a
+    // tab that may be off-screen.
+    if (ed.workspace == .script and ctrl and keyPressed(.Tab) and ed.pane_count > 1) {
+        ed.active_pane = (ed.active_pane + 1) % ed.pane_count;
+        ed.pane = ed.activePane();
+        if (ed.split) ed.split_left = ed.active_pane;
+        return;
+    }
+    if (ed.workspace == .script and ctrl and keyPressed(.Backslash)) {
+        ed.toggleSplit();
+        return;
+    }
+    // Ctrl+Shift+Left/Right reorders the active tab — the keyboard form of the
+    // drag gesture, and the one that works when the strip has scrolled away.
+    if (ed.workspace == .script and ctrl and shift and keyPressed(.LeftArrow) and ed.active_pane > 0) {
+        ed.moveTab(ed.active_pane, ed.active_pane - 1);
+        return;
+    }
+    if (ed.workspace == .script and ctrl and shift and keyPressed(.RightArrow) and ed.active_pane + 1 < ed.pane_count) {
+        ed.moveTab(ed.active_pane, ed.active_pane + 1);
+        return;
+    }
     if (doc_key) {
         // handled by the pane
     } else if (ctrl and shift and keyPressed(.S)) {
@@ -1966,6 +2135,7 @@ fn drawMenuBar(ctx: *ui.Context) void {
         menuToggle("Main Toolbar", &ed.show_scene_toolbar);
         menuToggle("History", &ed.show_history);
         menuToggle("Outline", &ed.panels.outline);
+        if (menuItem("Split Editor", "Ctrl+\\", ed.pane_count > 1)) ed.toggleSplit();
         _ = cimgui.ember_ui_separator();
         // The collision overlay is the reactive store's, not the editor's: the
         // render path reads it by name every frame. This menu item is the only

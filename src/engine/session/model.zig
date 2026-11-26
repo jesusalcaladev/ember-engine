@@ -88,7 +88,7 @@ const Edit = struct {
     remove_fn: ?*const fn (*World, Entity) bool = null,
     add_fn: ?*const fn (*World, Entity, []const u8) bool = null,
     label: []const u8 = "",
-    key_buf: [24]u8 = [_]u8{0} ** 24,
+    key_buf: [24]u8 = @as([24]u8, @splat(0)),
     key_len: u8 = 0,
 
     fn key(e: *const Edit) []const u8 {
@@ -157,6 +157,40 @@ pub const Model = struct {
 
     pub fn redoLabel(self: *const Model) ?[]const u8 {
         return self.stack.redoLabel();
+    }
+
+    /// The labels of recorded acts, for the editor's History panel. Index `i`
+    /// is the state AFTER act `i` was applied; `undoDepth()` is the cursor.
+    pub fn historyLen(self: *const Model) usize {
+        return self.stack.acts.items.len;
+    }
+
+    pub fn historyLabel(self: *const Model, index: usize) []const u8 {
+        if (index >= self.stack.acts.items.len) return "";
+        return self.stack.acts.items[index].label;
+    }
+
+    /// Reverse acts until the cursor sits at `target`. Used by the History
+    /// panel's "revert to here"; every intermediate act really runs.
+    pub fn revertTo(self: *Model, target: usize) usize {
+        // Going straight to `UndoStack.undoTo` skips Model's own bookkeeping:
+        // `at`, `dirty` and selection pruning. The next Ctrl+Z would then read
+        // a different payload than the row the History panel had highlighted.
+        const t = @min(target, self.stack.acts.items.len);
+        while (self.at > t) {
+            if (self.undo() == null) break;
+        }
+        return self.at;
+    }
+
+    /// Move the undo cursor FORWARD to `target`, re-applying acts. The History
+    /// panel uses this for rows that are currently undone.
+    pub fn redoTo(self: *Model, target: usize) usize {
+        const t = @min(target, self.stack.acts.items.len);
+        while (self.at < t) {
+            if (self.redo() == null) break;
+        }
+        return self.at;
     }
 
     pub fn undo(self: *Model) ?[]const u8 {
@@ -632,6 +666,29 @@ test "a slider drag is one act, and undo returns to before it" {
     try testing.expectEqual(@as(f32, 1.5), m.world().get(player, components.Transform).?.position.x);
     _ = m.redo();
     try testing.expectEqual(@as(f32, 4), m.world().get(player, components.Transform).?.position.x);
+}
+
+test "history jumps go through Model so the cursor and payload stay in sync" {
+    var m = try testModel();
+    defer m.deinit();
+    const before = m.entityCount();
+
+    // Spawns carry no coalesce key, so this is unambiguously three acts.
+    _ = try m.spawn(.{components.Name.init("a")});
+    _ = try m.spawn(.{components.Name.init("b")});
+    _ = try m.spawn(.{components.Name.init("c")});
+    try testing.expectEqual(@as(usize, 3), m.undoDepth());
+
+    // Reverting to act 1 must really undo two acts through Model.undo(), the
+    // only path that moves `at`, marks dirty and prunes the selection.
+    _ = m.revertTo(1);
+    try testing.expectEqual(@as(usize, 1), m.undoDepth());
+    try testing.expect(m.dirty);
+    try testing.expectEqual(before + 1, m.entityCount());
+
+    _ = m.redoTo(3);
+    try testing.expectEqual(@as(usize, 3), m.undoDepth());
+    try testing.expectEqual(before + 3, m.entityCount());
 }
 
 test "a despawn restores the exact world, hierarchy included" {

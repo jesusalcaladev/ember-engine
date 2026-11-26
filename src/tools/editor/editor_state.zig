@@ -228,6 +228,12 @@ pub const Editor = struct {
     play: PlayState = .stopped,
     /// A single fixed tick requested while paused.
     step_pending: bool = false,
+    /// `Step` from a stopped world queues `begin_play`; the transaction lands in
+    /// paused so the single pending tick happens on a snapshotted world.
+    play_after_begin: PlayState = .playing,
+    /// An inspector edit to a physics/transform component changed collider
+    /// geometry. `main` consumes this and rebuilds bodies + nav before drawing.
+    world_geometry_dirty: bool = false,
 
     // ── Play-in-editor: the M5 snapshot contract ────────────────────────────
     //
@@ -362,6 +368,24 @@ pub const Editor = struct {
     pane_count: usize = 0,
     active_pane: usize = 0,
 
+    // ── Split editor ──────────────────────────────────────────────────────
+    /// Two documents side by side, the way every code editor works. The two
+    /// slots are INDICES into `pane_slots`, never pointers: closing a tab shifts
+    /// the pointers and an index can be repaired, a stale pointer cannot.
+    split: bool = false,
+    split_left: usize = 0,
+    split_right: usize = 0,
+    /// Which half owns the keyboard when the pointer is not over either half.
+    split_side: enum { left, right } = .left,
+    /// Screen x of the divider, published by the shell each frame so the input
+    /// loop (which runs BEFORE the draw) can route the mouse without a lag.
+    split_divider_x: f32 = 0,
+
+    /// Tab being dragged, and the pointer x where the drag started. The rects
+    /// come from the tab buttons themselves, so the hit area is exact.
+    drag_tab: ?usize = null,
+    drag_start_x: f32 = 0,
+
     /// The name the next "create prefab" act will use. Empty means "ask".
     prefab_name: [64]u8 = undefined,
     prefab_name_len: usize = 0,
@@ -493,6 +517,47 @@ pub const Editor = struct {
     // ── Methods ──────────────────────────────────────────────────────────────
 
     // ── Methods ──────────────────────────────────────────────────────────────
+
+    /// Toggles the split, seeding the right half with the next open document.
+    pub fn toggleSplit(self: *Editor) void {
+        if (self.pane_count == 0) return;
+        self.split = !self.split;
+        if (self.split) {
+            self.split_left = @min(self.active_pane, self.pane_count - 1);
+            self.split_right = if (self.pane_count > 1) (self.split_left + 1) % self.pane_count else self.split_left;
+            self.split_side = .left;
+        }
+    }
+
+    /// The pane that receives document input this frame.
+    pub fn inputPane(self: *Editor) ?*code_pane.Pane {
+        if (self.pane_count == 0) return null;
+        if (self.split and self.split_side == .right) {
+            const i = @min(self.split_right, self.pane_count - 1);
+            return self.pane_slots[i];
+        }
+        return self.activePane();
+    }
+
+    /// Moves the active tab one position left or right, keeping every slot and
+    /// both split halves pointing at the SAME document after the swap.
+    pub fn moveTab(self: *Editor, from: usize, to: usize) void {
+        if (from == to or from >= self.pane_count or to >= self.pane_count) return;
+        const moving = self.pane_slots[from].?;
+        if (from < to) {
+            var i = from;
+            while (i < to) : (i += 1) self.pane_slots[i] = self.pane_slots[i + 1];
+        } else {
+            var i = from;
+            while (i > to) : (i -= 1) self.pane_slots[i] = self.pane_slots[i - 1];
+        }
+        self.pane_slots[to] = moving;
+        // Remap every index that named a document, not a slot.
+        if (self.active_pane == from) self.active_pane = to else if (from < self.active_pane and self.active_pane <= to) self.active_pane -= 1 else if (to <= self.active_pane and self.active_pane < from) self.active_pane += 1;
+        if (self.split_left == from) self.split_left = to else if (from < self.split_left and self.split_left <= to) self.split_left -= 1 else if (to <= self.split_left and self.split_left < from) self.split_left += 1;
+        if (self.split_right == from) self.split_right = to else if (from < self.split_right and self.split_right <= to) self.split_right -= 1 else if (to <= self.split_right and self.split_right < from) self.split_right += 1;
+        self.pane = self.activePane();
+    }
 
     /// Non-allocating version used by the Inspector's per-frame drawing.
     pub fn overridesInto(self: *Editor, e: Entity, buf: []prefab_mod.Override) []prefab_mod.Override {
@@ -803,6 +868,24 @@ pub const Editor = struct {
         } else if (self.active_pane >= self.pane_count) {
             self.active_pane = if (self.pane_count > 0) self.pane_count - 1 else 0;
         }
+        // The split halves are indices too: a closed tab shifts them exactly
+        // the way it shifts active_pane. Leaving them stale made the right
+        // editor show a different document after every close.
+        if (index < self.split_left) {
+            self.split_left -= 1;
+        } else if (self.split_left >= self.pane_count) {
+            self.split_left = if (self.pane_count > 0) self.pane_count - 1 else 0;
+        }
+        if (index < self.split_right) {
+            self.split_right -= 1;
+        } else if (self.split_right >= self.pane_count) {
+            self.split_right = if (self.pane_count > 0) self.pane_count - 1 else 0;
+        }
+        if (self.split_left == self.split_right and self.pane_count > 1) {
+            // Keep the split useful after closing one of its two documents.
+            self.split_right = (self.split_left + 1) % self.pane_count;
+        }
+        if (self.pane_count <= 1) self.split = false;
         self.pane = self.activePane();
     }
 
@@ -1231,6 +1314,7 @@ pub const Editor = struct {
     /// highlights. Clearing one and not the other leaves an editor that says
     /// "nothing is selected" and "four things are selected" at the same time.
     pub fn clearSelection(self: *Editor) void {
+        self.cancelPickParent();
         self.selection = null;
         self.pending_select = null;
         self.pending_select_add = null;
@@ -1342,6 +1426,8 @@ pub const Editor = struct {
             self.pending_history_target = null;
             const at = self.model.undoDepth();
             const n = if (target > at) self.model.redoTo(target) else self.model.revertTo(target);
+            // A history jump can retire the entity the inspector was showing.
+            self.pruneSelection();
             self.log(.info, "history: moved {d} act(s) to {d}", .{ n, target });
         }
         if (self.assets.want_refresh) self.assets.refresh();
@@ -1491,6 +1577,14 @@ pub const Editor = struct {
                 self.model.set(T, e, value) catch |err| {
                     self.log(.err, "set {s}: {s}", .{ entry.name, @errorName(err) });
                 };
+                // The journal stores bytes; the solver needs a body rebuild.
+                if (comptime T == ecs.components.Transform or
+                    T == ecs.components.RigidBody2D or
+                    T == ecs.components.Collider2D or
+                    T == ecs.components.CollisionLayers)
+                {
+                    self.world_geometry_dirty = true;
+                }
             }
         }
     }
@@ -1830,6 +1924,9 @@ pub const Editor = struct {
         };
         self.log(.info, "deleted entity {d}", .{e.index});
         self.dirty = true;
+        // A pending "pick parent" holds this same handle; leaving it armed
+        // made hierarchy.zig dereference a null selection next frame.
+        self.cancelPickParent();
         self.selection = null;
         self.pending_select = null;
         // The model's selection is its own list, and a handle that names a
@@ -2333,9 +2430,16 @@ pub const Editor = struct {
         }
     }
 
-    /// Step: pause, then run exactly one fixed tick on the next frame.
+    /// Step: run exactly one fixed tick on the next frame. From a STOPPED world
+    /// that tick still needs a snapshot, or Play/Stop later would restore an old
+    /// one — so begin the transaction first and let `beginPlay` land in PAUSED.
     pub fn step(self: *Editor) void {
-        self.play = .paused;
+        if (self.play == .stopped) {
+            self.play_after_begin = .paused;
+            self.pushAction(.begin_play);
+        } else {
+            self.play = .paused;
+        }
         self.step_pending = true;
     }
 
@@ -2366,7 +2470,8 @@ pub const Editor = struct {
         self.play_hash = ecs.zson.hash(self.world());
         self.dirty_before_play = self.dirty;
         self.selection_before_play = self.selection;
-        self.play = .playing;
+        self.play = self.play_after_begin;
+        self.play_after_begin = .playing;
 
         // Idempotent, on purpose: actors already started are skipped. It runs
         // AFTER the snapshot, so everything a Lua `start` does (spawning,
@@ -2430,6 +2535,11 @@ pub const Editor = struct {
         } else {
             self.log(.warn, "stop: world restored ({d} → {d} entities) but hash differs", .{ before, w.entityCount() });
         }
+        // A snapshot belongs to ONE play transaction. Keeping it would let a
+        // later Stop (from a state that never began) restore stale bytes.
+        self.allocator.free(snap);
+        self.play_snapshot = null;
+        self.step_pending = false;
     }
 };
 
@@ -2832,6 +2942,40 @@ test "closing a document tab keeps the survivors and recycles the freed pane" {
     // The freed pane is parked at the tail for the NEXT open, not aliased.
     try testing.expectEqual(&pool[1], ed.pane_slots[2].?);
     try testing.expectEqual(&pool[2], ed.pane.?);
+
+    for (ed.pane_slots[0..ed.pane_count]) |maybe| maybe.?.deinit();
+}
+
+test "moving a tab keeps every document index pointing at the same document" {
+    var model = Model.init(testing.allocator, ecs.World.init(testing.allocator)) catch return error.OutOfMemory;
+    defer model.deinit();
+    var ed = Editor.init(testing.allocator, &model);
+    defer ed.deinit();
+
+    var pool = testing.allocator.alloc(code_pane.Pane, max_panes) catch return error.OutOfMemory;
+    defer testing.allocator.free(pool);
+    ed.setPanePool(pool);
+    for (pool[0..3], 0..) |*pane, i| {
+        pane.init(testing.allocator, "", if (i == 0) "a" else if (i == 1) "b" else "c") catch return error.OutOfMemory;
+        pane.buffer.markSaved();
+    }
+    ed.pane_count = 3;
+    ed.active_pane = 1;
+    ed.pane = &pool[1];
+    ed.split = true;
+    ed.split_left = 1;
+    ed.split_right = 2;
+
+    // Drag C (index 2) to the front: [A,B,C] -> [C,A,B].
+    ed.moveTab(2, 0);
+    try testing.expectEqual(&pool[2], ed.pane_slots[0].?);
+    try testing.expectEqual(&pool[0], ed.pane_slots[1].?);
+    try testing.expectEqual(&pool[1], ed.pane_slots[2].?);
+    // Active B moved from 1 to 2; the right half kept its DOCUMENT (C), now 0.
+    try testing.expectEqual(@as(usize, 2), ed.active_pane);
+    try testing.expectEqual(&pool[1], ed.pane.?);
+    try testing.expectEqual(@as(usize, 0), ed.split_right);
+    try testing.expectEqual(&pool[2], ed.pane_slots[ed.split_right].?);
 
     for (ed.pane_slots[0..ed.pane_count]) |maybe| maybe.?.deinit();
 }
