@@ -278,7 +278,17 @@ pub const Renderer2D = struct {
                     self.stats.overflowed += 1;
                     continue;
                 }
-                const t = transforms[i].interpolated(alpha);
+                var t = transforms[i].interpolated(alpha);
+                // A parented entity's Transform is LOCAL. The hierarchy is the
+                // derived world transform; renderers read it, never the local
+                // one (hierarchy.zig:31). Falling back to local keeps worlds
+                // that never enabled hierarchy — every existing test — exact.
+                if (world.hierarchy.enabled) {
+                    const wt = world.hierarchy.at(batch.entitySlice()[i].index);
+                    t.position = wt.position;
+                    t.rotation = wt.rotation;
+                    t.scale = wt.scale;
+                }
                 self.instances[self.count] = instanceFor(t, sprite);
                 // The shape rides in the instance's former padding byte; see
                 // SpriteInstance for why it is not a field of its own.
@@ -332,6 +342,18 @@ pub const Renderer2D = struct {
             counts[idx] += 1;
         }
         @memcpy(self.instances[0..n], self.scratch[0..n]);
+        // Keep the parallel layer array in step with the reordered instances.
+        // It was left stale here, so a second sort in the same frame would
+        // have counted the OLD order and silently undone the first one.
+        for (self.instances[0..n], 0..) |inst, i| self.layers[i] = inst.layer;
+    }
+
+    /// Explicit layer sort for callers that add instances from several sources
+    /// (the editor pushes sprites, physics overlay and tiles). Idempotent when
+    /// the scene is already layer-monotonic, which is the normal game path.
+    pub fn sortByLayerNow(self: *Renderer2D) void {
+        if (!self.layers_monotonic) self.sortByLayer();
+        self.buildRuns();
     }
 
     /// Recomputes the draw runs over the (possibly reordered) instances.
@@ -858,4 +880,29 @@ test "the rotation reaches the instance, and the corners turn with it" {
     };
     try testing.expectApproxEqAbs(@as(f32, 1), turned[0], 0.0001);
     try testing.expectApproxEqAbs(@as(f32, 2), turned[1], 0.0001);
+}
+
+test "beginFrame clears the per-frame instance list" {
+    // The production loops must call this before collecting. Without it, a
+    // long session accumulates every frame's sprites and the layer flags go
+    // stale, which reads as a frozen scene and a growing HUD counter.
+    var r2d = Renderer2D.init(testing.allocator);
+    defer r2d.deinit();
+    try r2d.reserve(8);
+    r2d.lock();
+    r2d.beginFrame();
+    _ = r2d.pushInstance(.{
+        .pos = .{ 0, 0 },
+        .half = .{ 1, 1 },
+        .uv = .{ 0, 0, 0, 0 },
+        .color = .{ 255, 255, 255, 255 },
+        .slot = 0,
+        .layer = 7,
+    });
+    try testing.expectEqual(@as(usize, 1), r2d.count);
+    try testing.expectEqual(@as(u16, 7), r2d.max_layer_seen);
+    r2d.beginFrame();
+    try testing.expectEqual(@as(usize, 0), r2d.count);
+    try testing.expectEqual(@as(u16, 0), r2d.max_layer_seen);
+    try testing.expect(r2d.layers_monotonic);
 }

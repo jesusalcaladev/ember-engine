@@ -461,6 +461,9 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
     defer tile_store.deinit();
+    // Play-in-editor must use the SAME tile colliders as the exported game.
+    var tilemap_physics = physics.tilemap.Tilemap.init(boot_alloc);
+    defer tilemap_physics.deinit();
     var tilemap = tilemap_panel.Panel{ .store = &tile_store };
     tilemap_panel.Panel.host_ctx = &ui_ctx;
 
@@ -1024,23 +1027,6 @@ pub fn main(init: std.process.Init) !void {
             physics_debug.collect(world, physics_sys.getWorld());
         }
 
-        // A structural edit (spawn, undo, a tile painted into a new entity)
-        // means new bodies. Rebuilt here rather than at the edit site because
-        // the edit site is inside a frame.
-        const entity_count = world.entityCount();
-        if (entity_count != last_entity_count) {
-            last_entity_count = entity_count;
-            physics_dirty = true;
-        }
-        if (physics_dirty) {
-            physics_dirty = false;
-            physics_sys.syncLoad(world);
-            // The navigation grid is a SNAPSHOT of the colliders a script's
-            // `ai.*` queries. A gizmo drag or a painted wall changes it, and a
-            // rebuild allocates — hence here, not inside the guard.
-            nav_grid.rebuild(world) catch |err| log.warn("navigation rebuild failed: {s}", .{@errorName(err)});
-        }
-
         // The code pane's frame work is the one part of the overlay that
         // ALLOCATES: an edit re-lexes the document, and applying the pane's
         // pending requests grows its undo stack. It runs here, ahead of the
@@ -1052,13 +1038,28 @@ pub fn main(init: std.process.Init) !void {
         // the open document too, because the pane got raw input regardless of
         // workspace or ImGui's capture flags.
         if (editor.workspace == .script and ui_ctx.shortcutAllowed() and !ui_ctx.wantsKeyboard()) {
-            if (editor.activePane()) |active_pane| {
+            // Route typing to the half under the pointer. The divider was
+            // published by last frame's draw, so this is immediate, not a
+            // one-frame-late reaction to a click.
+            if (editor.split) {
+                editor.split_side = if (window.input.mouse.x >= editor.split_divider_x) .right else .left;
+            }
+            if (editor.inputPane()) |active_pane| {
                 if (has_window) {
                     active_pane.handleInput(&window.input);
                     active_pane.handleText(&window.input);
                 }
                 active_pane.applyRequests();
                 _ = active_pane.tokens() catch {};
+            }
+            // The unfocused half still needs its diagnostics and outline kept
+            // in sync — its draw reads the same cache the focused half writes.
+            if (editor.split) {
+                const other_i = if (editor.split_side == .right) editor.split_left else editor.split_right;
+                if (editor.pane_slots[@min(other_i, editor.pane_count - 1)]) |p| {
+                    p.applyRequests();
+                    _ = p.tokens() catch {};
+                }
             }
         }
 
@@ -1126,6 +1127,28 @@ pub fn main(init: std.process.Init) !void {
         // ── Editor pre-frame (queued edits, asset refresh, scene replace) ─────
         editor.preFrame();
         if (editor.should_quit) break;
+        // A structural edit (spawn, undo, a tile painted into a new entity) OR
+        // an inspector edit to Transform/RigidBody/Collider/Layers means new
+        // bodies. Both flags are consumed AFTER preFrame, where queued edits
+        // land; rebuilding earlier left the solver a frame behind the panel.
+        const entity_count = world.entityCount();
+        if (entity_count != last_entity_count) {
+            last_entity_count = entity_count;
+            physics_dirty = true;
+        }
+        if (editor.world_geometry_dirty) {
+            editor.world_geometry_dirty = false;
+            physics_dirty = true;
+        }
+        if (physics_dirty) {
+            physics_dirty = false;
+            physics_sys.syncLoad(world);
+            // The navigation grid is a SNAPSHOT of the colliders a script's
+            // `ai.*` queries. A gizmo drag or a painted wall changes it, and a
+            // rebuild allocates — hence here, not inside the guard.
+            nav_grid.rebuild(world) catch |err| log.warn("navigation rebuild failed: {s}", .{@errorName(err)});
+        }
+
         if (editor.takeSceneReplaced()) {
             physics_dirty = true;
             // `zson.replace` rebuilt the world in place: the layer actor the
@@ -1219,16 +1242,33 @@ pub fn main(init: std.process.Init) !void {
             // blends from, so it must be captured before anything writes a
             // transform this tick.
             world.captureTransforms();
-            // The tweens, before the behaviors: a script reads the tweened
-            // value in the same tick it was written.
+            // The SAME order as the runtime. A different order in the editor
+            // made timers fire a tick late and let the solver overwrite root
+            // motion — Play-in-editor was playing a different game.
+            ecs.timer.tick(world, fixed_dt, timer_bridge);
+            anim_system.update(world, fixed_dt, timer_bridge);
             behaviors.tickTweens(fixed_dt);
             behaviors.fixedUpdate(fixed_dt);
             particles.fixedUpdate(world, fixed_dt);
-            anim_system.update(world, fixed_dt, timer_bridge);
-            anim_system.applyRootMotion(world, fixed_dt);
+            tilemap_physics.sync(world, &tile_store.backend, physics_sys.getWorld());
             _ = physics_sys.step(world, fixed_dt);
-            ecs.timer.tick(world, fixed_dt, timer_bridge);
+            // Root motion is LAST: a solver or behavior that wrote Transform
+            // this tick must not overwrite the clip's baked displacement.
+            anim_system.applyRootMotion(world, fixed_dt);
         }
+        // The parent chains are DERIVED data: nothing refreshed them, so
+        // Actor.worldPosition() read uninitialised scratch and "Set Parent"
+        // changed nothing on screen. Resolve after the last transform write.
+        if (steps_to_run > 0) world.hierarchy.resolve(world);
+        // The activity tiers are distance-based: the editor's focus used to
+        // stay at the origin, so a scene away from it tiered everything as far.
+        physics_sys.setFocus(if (camera_view) |v|
+            .{ .x = v.cx, .y = v.cy }
+        else
+            .{ .x = 0, .y = 0 });
+        // A spawn+despawn inside one frame left a body for an actor that no
+        // longer exists; the solver kept falling it forever.
+        physics_sys.sweepDead(world);
 
         // ── Variable-step ──────────────────────────────────────────────────
         // The SCALED delta, the same one the accumulator got: a script must

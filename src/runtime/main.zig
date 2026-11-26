@@ -64,6 +64,13 @@ const animation_asset_dir = "assets/animations";
 /// derives it another would pack a second copy AND reload nothing.
 const image_asset_dir = "assets/sprites";
 
+/// Where a project's `.lua` files live, relative to the project root. The same
+/// convention the other asset dirs follow: `project.config` spells script paths
+/// from the root ("scripts/globals/game.lua"), so a name the watcher reports is
+/// a suffix of a path a script was LOADED under — which is what lets a reload
+/// find the exact name `Behaviors.reload` keyed the prototype on.
+const script_asset_dir = "scripts";
+
 /// How many changed entries one poll may report. A `git checkout` of the sound
 /// directory touches every file in it; the watcher truncates past this and the
 /// poll reports the rest on the next frame, which is harmless because a reload
@@ -73,6 +80,16 @@ const audio_watch_capacity = 16;
 /// The image watcher's capacity. Separate constant, same contract: a checked-out
 /// sprite folder is a burst, and a reload is idempotent so truncation is fine.
 const image_watch_capacity = 16;
+
+/// The script watcher's capacity. A `git checkout` of `scripts/` rewrites every
+/// `.lua` at once; recompiling one twice is harmless, so truncation is fine.
+const script_watch_capacity = 16;
+
+/// One watcher per distinct script DIRECTORY. `DirectoryWatcher` is a single
+/// inotify watch, not a recursive tree, and projects put globals in
+/// `scripts/globals/` and behaviors in `scripts/` — so one watch on the parent
+/// would miss every global. Eight is far more than a project has script folders.
+const max_script_watchers = 8;
 
 /// Side of the sprite atlas, in texels. 2048² RGBA8 is 16 MB — the M6 per-page
 /// budget — and it is the SAME 2048 the Lua binding uses, on purpose: the binding
@@ -102,7 +119,7 @@ const UiRuntime = struct {
     /// Kept so a font loaded later can attach its own glyph atlas. By value
     /// because `Renderer` is a vtable-plus-pointer handle, like `Context.renderer`.
     renderer: render.Renderer,
-    entries: [max_fonts]?Entry = [_]?Entry{null} ** max_fonts,
+    entries: [max_fonts]?Entry = @as([max_fonts]?Entry, @splat(null)),
     /// Number of id slots in use. Id 0 is RESERVED for the default font even
     /// when it failed to load, so `ui.font_load` ids never collide with "the
     /// default".
@@ -122,7 +139,7 @@ const UiRuntime = struct {
         handle: *render.font.Font,
         pixel_height: f32,
         path_len: u16 = 0,
-        path: [max_path]u8 = [_]u8{0} ** max_path,
+        path: [max_path]u8 = @as([max_path]u8, @splat(0)),
 
         fn sameRequest(self: *const Entry, path: []const u8, px: f32) bool {
             if (self.pixel_height != px) return false;
@@ -453,28 +470,194 @@ fn reloadChangedImages(hot: *assets.HotReload, watcher: *platform.DirectoryWatch
     }
 }
 
+/// Creates the renderer's atlas and arms the α→silhouette hook on it, BEFORE any
+/// script can call `sprite.set_image` and create one behind our back.
+///
+/// Why the runtime does this at all: the binding that lazily creates the atlas
+/// (`sprite.set_image` in `bindings.zig`) is engine code and deliberately knows
+/// nothing about lighting; and `onPageUploaded`, the one seam that hands a
+/// page's authoritative pixels to `registerAtlasCoverage`, lives on the real
+/// `AtlasManager`, which the renderer only exposes as an opaque index handle.
+/// The runtime is the one owner that can see the driver AND the renderer's
+/// backend, so it forces the atlas into existence here (the driver must exist
+/// first), installs the hook, and stores the handle in `ctx.atlas_manager` —
+/// the binding then FINDS a non-null handle and reuses it instead of allocating
+/// a second, unhooked atlas.
+///
+/// The cost is one 2048² page of CPU pixels at boot (the GPU texture is still
+/// lazy, created on the first upload): a project with no sprites pays 16 MB it
+/// would not have paid before. That is the price of the seam staying a function
+/// pointer rather than a new renderer API.
+/// TODO(bindings/render): add `Renderer.setAtlasCoverageHook(handle, cb, ctx)`
+/// and call it from the binding's creation point; then this eager creation can
+/// go back to lazy without losing the hook.
+fn createAtlasWithCoverage(
+    renderer: render.Renderer,
+    dawn_handle: ?*anyopaque,
+    driver: *lighting_driver.Driver,
+) ?*anyopaque {
+    const handle = renderer.createAtlasManager(atlas_side, atlas_side) orelse {
+        log.info("no sprite atlas (headless or no renderer): automatic occluder silhouettes are off", .{});
+        return null;
+    };
+    const dh = dawn_handle orelse {
+        log.warn("atlas created without a Dawn backend: automatic occluder silhouettes are unavailable", .{});
+        return handle;
+    };
+    // The handle is `idx + 1` (0 means "none"); the Dawn backend keeps the real
+    // managers in a public list. Decode it here rather than add a renderer API
+    // for this single consumer — see the TODO above.
+    const backend: *backend_dawn.Backend = @ptrCast(@alignCast(dh));
+    const raw = @intFromPtr(handle);
+    const idx = raw - 1;
+    if (idx >= backend.atlas_managers.items.len) {
+        log.warn("atlas coverage hook: handle {d} is outside the backend's manager list", .{raw});
+        return handle;
+    }
+    backend.atlas_managers.items[idx].onPageUploaded(
+        driver,
+        lighting_driver.Driver.registerCoverageForPage,
+    );
+    // The driver learns the world on its first `update`, which the frame loop
+    // runs BEFORE any atlas upload. Until then the hook correctly no-ops.
+    return handle;
+}
+
+fn isLuaAsset(name: []const u8) bool {
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return false;
+    return std.ascii.eqlIgnoreCase(name[dot + 1 ..], "lua");
+}
+
+/// Watches every DISTINCT parent directory of the project's scripts. One
+/// `DirectoryWatcher` is one inotify watch (not recursive), so a project with
+/// `scripts/foo.lua` and `scripts/globals/bar.lua` needs two of them.
+fn watchScriptDirectories(
+    cfg: *const project.config.Config,
+    alloc: std.mem.Allocator,
+    out: *[max_script_watchers]platform.DirectoryWatcher,
+) usize {
+    var count: usize = 0;
+    const lists = [_][]const []const u8{ cfg.scripts.global, cfg.scripts.behavior };
+    for (lists) |list| {
+        for (list) |path| {
+            const dir = std.fs.path.dirname(path) orelse script_asset_dir;
+            var duplicate = false;
+            for (out[0..count]) |w| {
+                if (std.mem.eql(u8, w.path(), dir)) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate or count == out.len) continue;
+            out[count] = platform.watchDirectory(alloc, dir) catch |err| {
+                log.info("no script watch ({s} at '{s}')", .{ @errorName(err), dir });
+                continue;
+            };
+            log.info("watching {s} for script changes", .{dir});
+            count += 1;
+        }
+    }
+    return count;
+}
+
+/// One changed `.lua` reaches `Behaviors.reload` under the EXACT name it was
+/// loaded with. Behaviors are keyed by their full config path, globals by their
+/// basename (see `loadBehaviorScripts` / `mountGlobalScripts`); an edit that is
+/// neither is ignored, because `Scripts.reload` CREATES an entry for an unknown
+/// name, and packing a prototype nobody runs is worse than doing nothing.
+fn reloadOneScript(behaviors: *script.Behaviors, path: []const u8, alloc: std.mem.Allocator) void {
+    const base = if (std.mem.lastIndexOfScalar(u8, path, '/')) |s| path[s + 1 ..] else path;
+    const path_hit = behaviors.scripts.by_name.get(path) != null;
+    const base_hit = !std.mem.eql(u8, path, base) and behaviors.scripts.by_name.get(base) != null;
+    if (!path_hit and !base_hit) {
+        log.info("script '{s}' changed but no loaded behavior or global uses it; ignoring", .{path});
+        return;
+    }
+
+    // File I/O and validation live here, OUTSIDE the frame guard, like the
+    // audio and image reloads. Both keys may refer to the same source, so read
+    // and validate once and recompile each consumer from the same bytes.
+    const bytes = readFileAlloc(alloc, path) catch |err| {
+        log.warn("script reload of '{s}' failed to read: {s}", .{ path, @errorName(err) });
+        return;
+    };
+    defer alloc.free(bytes);
+    const v = assets.script_asset.validate(bytes, assets.script_asset.default_max_bytes) catch |err| {
+        log.warn("script reload of '{s}' rejected: {s}", .{ path, @errorName(err) });
+        return;
+    };
+    // `reload` swaps the prototype behind the shared metatable and re-resolves
+    // every instance's cached methods, preserving each `self` table's state.
+    if (path_hit) behaviors.reload(path, v.source) catch |err| {
+        log.warn("behavior reload of '{s}' failed: {s}", .{ path, @errorName(err) });
+    };
+    if (base_hit) behaviors.reload(base, v.source) catch |err| {
+        log.warn("global reload of '{s}' failed: {s}", .{ base, @errorName(err) });
+    };
+}
+
+fn reloadChangedScripts(
+    behaviors: *script.Behaviors,
+    watchers: []platform.DirectoryWatcher,
+    alloc: std.mem.Allocator,
+) void {
+    var names: [script_watch_capacity][]const u8 = undefined;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    for (watchers) |*w| {
+        const n = w.pollNames(&names);
+        for (names[0..n]) |name| {
+            if (!isLuaAsset(name)) continue;
+            const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ w.path(), name }) catch continue;
+            reloadOneScript(behaviors, path, alloc);
+        }
+    }
+}
+
 // ── Project config apply callbacks ──────────────────────────────────────
 // These are called by `project.runtime.apply` to push config values into
 // engine subsystems. Kept here so the runtime owns the engine objects.
 
 fn applyDisplay(_: *anyopaque, d: *const project.config.Display) void {
-    // Window size/title changes would require GLFW API additions (not yet exposed)
-    // For now, log what would change.
-    // TODO: window.resize(d.width, d.height); window.setTitle(d.name);
-    //       window.setFullscreen(d.fullscreen); window.setVsync(d.vsync);
-    _ = d;
+    // LOUD no-op, never a silent one: `platform.Window` has no resize/title/
+    // fullscreen/vsync setter, so none of these values can reach GLFW. Logging
+    // the requested numbers is what stops a config edit from looking applied.
+    // The CLI flags --vsync/--max-fps are the ones the runtime honours; editing
+    // this section mid-session changes nothing until the setters exist.
+    log.warn(
+        "project.config [display] NOT applied: no window API yet (wanted {d}x{d}, vsync={}, fullscreen={}, max_fps={d}); use the CLI flags until it exists",
+        .{ d.width, d.height, d.vsync, d.fullscreen, d.max_fps },
+    );
+    // TODO(platform.Window): add setSize/setTitle/setFullscreen/setVsync, then
+    //       call them here AND resize the offscreen target in the frame loop's
+    //       resize branch; a window that changes size without its target is a
+    //       stretched frame.
 }
 
 fn applyRendering(_: *anyopaque, r: *const project.config.Rendering) void {
-    // Renderer sort mode and max_sprites are boot-time only (need re-create).
-    // SMAA quality is per-frame via renderer.endScene().
-    _ = r;
+    // Same contract as display: say which values did not land. `max_sprites`
+    // is genuinely boot-time (`Renderer2D.reserve`), and the engine currently
+    // reads antialiasing/sort from the CLI, so applying the config here would
+    // silently override an explicit `--smaa off` / `--sort` on every launch.
+    log.warn(
+        "project.config [rendering] NOT applied: antialiasing={s}, sort_mode={s}, max_sprites={d} are owned by the CLI/backend at boot",
+        .{ @tagName(r.antialiasing), @tagName(r.sort_mode), r.max_sprites },
+    );
+    // TODO(render): make these runtime-mutable (endScene already takes an AA
+    //       bool per frame; r2d.options.sort is a plain field), then decide an
+    //       explicit precedence between config and CLI instead of guessing.
 }
 
 fn applyPhysics(_: *anyopaque, p: *const project.config.Physics) void {
-    // Physics gravity and solver settings are creation-time in current engine.
-    // Would need physics.setGravity() and physics.setSolverIterations().
-    _ = p;
+    // `physics.System` creates its world with gravity in `init`; `World` has a
+    // per-BODY setGravityScale but no WORLD-level setter, and the solver's
+    // iteration count lives in box2d's world-definition at creation time.
+    log.warn(
+        "project.config [physics] NOT applied: gravity={d}, solver_iterations={d} are creation-time only in the current solver",
+        .{ p.gravity, p.solver_iterations },
+    );
+    // TODO(physics): add `World.setGravity`/`setSolverIterations` to the VTable
+    //       (both backends must implement them) and call them here; changing a
+    //       body's gravity_scale is NOT equivalent — it misses every new body.
 }
 
 /// The `lighting` section, applied to the live driver.
@@ -494,7 +677,12 @@ fn applyPhysics(_: *anyopaque, p: *const project.config.Physics) void {
 /// too large to allocate gets the driver's previous settings and a warning,
 /// rather than no window.
 fn applyLighting(ctx: *anyopaque, l: *const project.config.Lighting) void {
-    const driver: *lighting_driver.Driver = @ptrCast(@alignCast(ctx));
+    const apply_ctx: *project_hook.ApplyContext = @ptrCast(@alignCast(ctx));
+    const opaque_driver = apply_ctx.lighting orelse {
+        log.warn("lighting config not applied: no driver in the apply context", .{});
+        return;
+    };
+    const driver: *lighting_driver.Driver = @ptrCast(@alignCast(opaque_driver));
     driver.applyLightingConfig(l.*) catch |err| {
         log.warn("lighting config not applied ({s}); keeping the previous settings", .{
             @errorName(err),
@@ -516,14 +704,52 @@ fn applyLighting(ctx: *anyopaque, l: *const project.config.Lighting) void {
 }
 
 fn applyLayers(_: *anyopaque, l: *const project.config.Layers) void {
-    // Collision layer names would need ecs.collision_layers.Registry integration.
-    _ = l;
+    // `collision_layers.Registry.fromNames(l.names)` exists, but the runtime
+    // owns no registry — no component, query or physics shape reads one — so
+    // building it here would be a second silent no-op in disguise. Say so.
+    log.warn(
+        "project.config [layers] NOT applied: the runtime has no collision_layers.Registry consumer ({d} name(s), default '{s}')",
+        .{ l.names.len, l.default_mask },
+    );
+    // TODO(ecs/runtime): own a Registry in the runtime, hand it to the physics
+    //       body factory and the layer queries, then apply l.names/l.default_mask
+    //       here. Until then a scene that names layers gets no filtering.
 }
 
-fn applyInputMap(_: *anyopaque, actions: []const project.config.InputAction) void {
-    // Input bindings would need to be resolved and pushed to script.Input.
-    // Currently: input_state.set(action_name, key_down, key_pressed)
-    _ = actions;
+/// The audio section's delegate. `AudioHook.apply` is written against the hook
+/// itself as ctx (it is also used directly by the hook's own tests); the shared
+/// apply ctx now carries the hook, so this unwraps it first.
+fn applyAudio(ctx: *anyopaque, section: *const project.config.Audio) void {
+    const apply_ctx: *project_hook.ApplyContext = @ptrCast(@alignCast(ctx));
+    project_hook.AudioHook.apply(@ptrCast(&apply_ctx.audio), section);
+}
+
+fn applyInputMap(ctx: *anyopaque, actions: []const project.config.InputAction) void {
+    const apply_ctx: *project_hook.ApplyContext = @ptrCast(@alignCast(ctx));
+    const opaque_input = apply_ctx.input orelse {
+        log.warn("project.config [input_map] NOT applied: no script input snapshot in the apply context", .{});
+        return;
+    };
+    const input: *script.Input = @ptrCast(@alignCast(opaque_input));
+    // THIS section has a real API: `Input.define` interns an action name into
+    // the same snapshot the frame loop drives and Lua reads, idempotently.
+    // Defining names is enough — the per-frame `Input.set` calls still come
+    // from the platform keys, and `project.runtime.resolve` maps the config's
+    // device names to GLFW codes. The remaining gap is reported below.
+    for (actions) |action| input.define(action.name);
+    if (actions.len != 0) {
+        log.info("input: {d} action(s) from project.config interned", .{actions.len});
+    }
+    // The binding itself (KEY_A -> the action's down/pressed flags) is not
+    // wired: `resolve` produces codes but the frame loop has no action-driven
+    // key write yet, so a config-only action exists in Lua but never goes down.
+    log.warn(
+        "project.config [input_map] partial: {d} action name(s) interned, but key bindings are not driven yet",
+        .{actions.len},
+    );
+    // TODO(runtime/input): in the frame loop, use project.runtime.resolve's
+    //       key codes to call input.set(action.name, key_down, key_pressed)
+    //       before behaviors.update, so a config-only action actually fires.
 }
 
 // ── Global scripts ───────────────────────────────────────────────────────
@@ -949,7 +1175,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // Spawn the canonical scene: a grid of sprites, one per cell.
     const capped_sprites: u32 = @min(args.sprites, 65_536);
-    const rows: u32 = @max(1, (capped_sprites + 1) / 2); // ~square grid
+    // A square-ish grid: rows ~= sqrt(n), cols = ceil(n / rows). The old
+    // `rows = n / 2` made `cols` always 2, so `cell = min(w/2, h/(n/2))` was a
+    // fraction of a pixel and the whole scene rendered as an empty clear
+    // colour. Keep the tile a real size on screen.
+    const rows: u32 = @max(1, @as(u32, @intFromFloat(@sqrt(@as(f32, @floatFromInt(capped_sprites))))));
     const cols: u32 = @max(1, (capped_sprites + rows - 1) / rows);
     const cell_w: f32 = @as(f32, @floatFromInt(view_w)) / @as(f32, @floatFromInt(cols));
     const cell_h: f32 = @as(f32, @floatFromInt(view_h)) / @as(f32, @floatFromInt(rows));
@@ -959,12 +1189,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var row: u32 = 0;
     // The canonical scene is the DEFAULT: a project that ships its own scene
     // (`--scene game.zson`) must not also get 50 000 demo sprites under it.
-    while (args.scene.len == 0 and row < capped_sprites / cols + 1) : (row += 1) {
+    while (args.scene.len == 0 and row < rows) : (row += 1) {
         var col: u32 = 0;
         while (col < cols) : (col += 1) {
             if (i >= capped_sprites) break;
             const x = (@as(f32, @floatFromInt(col)) - @as(f32, @floatFromInt(cols)) * 0.5) * cell;
-            const y = (@as(f32, @floatFromInt(row)) - @as(f32, @floatFromInt(capped_sprites / cols + 1)) * 0.5) * cell;
+            const y = (@as(f32, @floatFromInt(row)) - @as(f32, @floatFromInt(rows)) * 0.5) * cell;
             const half = cell * 0.35;
             const h = @as(f32, @floatFromInt(i % 16)) / 16.0;
             const tint = [4]f32{ 0.25 + 0.75 * h, 0.5, 1.0 - 0.75 * h, 1.0 };
@@ -1012,15 +1242,26 @@ pub fn main(init: std.process.Init.Minimal) !void {
     lighting_hooks.ctx = &lighting;
     behaviors.ctx.lighting = &lighting_hooks;
 
+    // ── α coverage → silhouette shadows ─────────────────────────────────
+    // Both owners exist now: the renderer (line ~870) and the driver (above).
+    // No script has packed an image yet, so forcing the atlas into existence
+    // here gives the binding a handle to REUSE rather than a second, unhooked
+    // atlas to create. See `createAtlasWithCoverage` for the seam and the cost.
+    behaviors.ctx.atlas_manager = createAtlasWithCoverage(renderer, dawn_handle, &lighting);
+
     // ── Project config hot-reload ────────────────────────────────────────
     // Load project.config, apply it to engine subsystems, and watch for changes.
     var project_config = project.config.Config{};
     var config_watcher: ?platform.FileWatcher = null;
-    // The apply callbacks all share ONE context pointer, and for audio that
-    // context is the hook itself: it stores the section, and `create` below
-    // turns it into a running mixer.
-    var audio_hook = project_hook.AudioHook{};
-    defer audio_hook.destroy();
+    // The apply callbacks all share ONE context pointer. It carries every
+    // receiver the sections reach: the mixer (which `create` below turns into a
+    // running system), the input snapshot (so `[input_map]` can intern action
+    // names), and the lighting driver (so `[lighting]` cannot cast the mixer to
+    // a driver the way the old code did).
+    var apply_ctx = project_hook.ApplyContext{};
+    apply_ctx.input = @ptrCast(&input_state);
+    apply_ctx.lighting = @ptrCast(&lighting);
+    defer apply_ctx.audio.destroy();
     if (!args.headless) {
         // Load config (or defaults if file doesn't exist)
         const loaded = project.config.load(boot_alloc, project.config.default_path);
@@ -1033,13 +1274,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
         // Apply config to engine subsystems
         project.runtime.apply(&project_config, .{
-            .ctx = &audio_hook,
+            .ctx = &apply_ctx,
             .display = applyDisplay,
             .rendering = applyRendering,
             .physics = applyPhysics,
             .layers = applyLayers,
             .lighting = applyLighting,
-            .audio = project_hook.AudioHook.apply,
+            .audio = applyAudio,
             .input_map = applyInputMap,
         }) catch |err| {
             log.warn("project.config apply failed: {s}", .{@errorName(err)});
@@ -1064,8 +1305,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // backend, the pool size, the PCM budget and the bus map. In headless mode
     // nothing was applied, so the defaults stand and the NULL backend is forced:
     // CI has no sound card and must not need one to exercise the mixer.
-    if (args.headless) audio_hook.section.backend = .null;
-    var audio_system: ?*engine.audio.Audio = audio_hook.create(boot_alloc) catch |err| blk: {
+    if (args.headless) apply_ctx.audio.section.backend = .null;
+    var audio_system: ?*engine.audio.Audio = apply_ctx.audio.create(boot_alloc) catch |err| blk: {
         // No device, no mixer: the engine keeps running silent (spec: a missing
         // sound card must not stop a game) and the log says which it was.
         log.warn("audio unavailable: {s} — running silent", .{@errorName(err)});
@@ -1115,6 +1356,30 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // are: the scene may not exist, and `actor.spawn` needs the table either
     // way.
     if (!args.headless) loadBehaviorScripts(&behaviors, &project_config, boot_alloc);
+
+    // ── Lua script hot-reload (inotify on the scripts' directories) ─────────
+    // Installed AFTER the boot load above, for the same reason the audio and
+    // image watches come after their systems: `Behaviors.reload` recompiles a
+    // prototype and re-resolves every live instance's cached methods, so a name
+    // that was never loaded has nothing to re-resolve. The watch itself is one
+    // inotify descriptor per distinct parent directory, because projects keep
+    // globals in `scripts/globals/` and behaviors in `scripts/`.
+    //
+    // The poll runs with the config/audio/image polls, OUTSIDE the frame guard
+    // and BEFORE `tracker.beginFrame`: reading and compiling a `.lua` does real
+    // I/O and allocates on the Lua heap, neither of which belongs in a frame
+    // the profiler is measuring.
+    var script_watchers: [max_script_watchers]platform.DirectoryWatcher = undefined;
+    var script_watcher_count: usize = 0;
+    if (!args.headless) {
+        script_watcher_count = watchScriptDirectories(&project_config, boot_alloc, &script_watchers);
+    }
+    defer for (script_watchers[0..script_watcher_count]) |*w| w.deinit(boot_alloc);
+    // A later `project.config` reload re-runs the config apply callbacks but
+    // does NOT re-mount scripts or rebuild these watches; that stays a
+    // restart-required edit, as it was before this watcher existed.
+    // TODO(runtime): on config reload, re-run mount/load and rebuild the watch
+    //       set when the `scripts` section actually changed.
 
     // ── The navigation grid, rastered from the level's colliders ───────────
     // The `ai.*` bindings read it: a path is an A* over it. It is built HERE,
@@ -1463,9 +1728,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
     behaviors.ctx.renderer = &renderer;
 
     // The reload manager and its sink. The sink reads `ctx.atlas_manager` at call
-    // time (see `ImageSink.forRenderer`), so the atlas stays lazily created by
-    // the first `sprite.set_image` rather than being forced into existence here
-    // for a scene that may never load an image.
+    // time (see `ImageSink.forRenderer`): the handle was installed EARLIER, when
+    // the driver was created, so a reload always reaches the same hooked atlas
+    // the binding packs into. Reading the slot at call time still matters — the
+    // handle can be null on the null backend, and a sink built with a snapshot
+    // of it would be wrong for every frame after a backend without atlases.
     const image_io = std.Io.Threaded.global_single_threaded.io();
     var asset_hot = assets.HotReload.init(boot_alloc, image_io, &asset_registry);
     defer asset_hot.deinit();
@@ -1557,6 +1824,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var limiter = core.loop.FrameLimiter.init(args.max_fps, args.vsync);
     var last_ns = core.time.monotonicNs();
     var frame_count: u64 = 0;
+    // Entities spawn and despawn at runtime too (Lua `actor.create`, signals,
+    // prefabs). The solver only sees `active` bodies, so a new RigidBody2D
+    // needs a syncLoad before the next step. Compared BEFORE the frame guard
+    // because syncLoad can grow the body arrays.
+    var physics_entity_count: usize = 0;
     var draw_calls_max: u32 = 0;
 
     // ── M4.5: the Timer → Lua signal bridge.
@@ -1645,12 +1917,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     };
                     // Re-apply config after reload
                     project.runtime.apply(&project_config, .{
-                        .ctx = &audio_hook,
+                        .ctx = &apply_ctx,
                         .display = applyDisplay,
                         .rendering = applyRendering,
                         .physics = applyPhysics,
                         .layers = applyLayers,
-                        .audio = project_hook.AudioHook.apply,
+                        // A live edit to shadow_resolution must re-apply too —
+                        // the boot-time call alone would leave the dial inert
+                        // for the rest of the session.
+                        .lighting = applyLighting,
+                        .audio = applyAudio,
                         .input_map = applyInputMap,
                     }) catch |err| {
                         log.warn("project.config re-apply failed: {s}", .{@errorName(err)});
@@ -1661,7 +1937,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     // OTHER section does not, which is what `sync` decides. An
                     // edit to `display.width` restarting the mixer would drop
                     // every voice and glitch the device for no reason.
-                    audio_system = audio_hook.sync(boot_alloc) catch |err| blk: {
+                    audio_system = apply_ctx.audio.sync(boot_alloc) catch |err| blk: {
                         log.warn("audio reload failed: {s} — running silent", .{@errorName(err)});
                         break :blk null;
                     };
@@ -1687,6 +1963,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // reload decodes a file and writes a texture, and blocking I/O plus a GPU
         // upload both belong outside the frame the profiler is measuring.
         if (image_watcher) |*w| reloadChangedImages(&asset_hot, w);
+
+        // ── Lua script hot-reload: poll the script directories.
+        // Same placement, same reason: recompiling a chunk does I/O and Lua
+        // allocations, so it happens next to the other polls and before the
+        // guard is armed — an artist's save never costs a measured frame.
+        if (script_watcher_count != 0) {
+            reloadChangedScripts(&behaviors, script_watchers[0..script_watcher_count], boot_alloc);
+        }
 
         // ── M7: the lighting mask is sized HERE, before the allocation guard is
         // armed, and not in the render section below where it used to live.
@@ -1715,6 +1999,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
             lighting.lighting.reserve(lighting_budget.lights, lighting_budget.occluders) catch {};
         }
 
+        {
+            const count = world.entityCount();
+            if (count != physics_entity_count) {
+                physics_entity_count = count;
+                physics_sys.syncLoad(&world);
+            }
+        }
         prof.beginFrame(frame_count >= args.warmup);
         var z = prof.zone("frame_total");
         tracker.beginFrame(); // from here on: no allocations outside the arena
@@ -1827,6 +2118,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
             // not overwrite the clip's baked displacement.
             anim_system.applyRootMotion(&world, fixed_dt);
         }
+        // Parent chains are derived from Transform. Without this, every
+        // Actor.worldPosition() in a parented scene reads uninitialised scratch
+        // and the renderer ignores the chain entirely.
+        if (steps > 0) world.hierarchy.resolve(&world);
         // ── M4.5: the Camera2D system, once per fixed window (not per step).
         // The camera is what the player LOOKS at, so it belongs to the rendered
         // frame, and stepping it once per sub-step would advance follow and
@@ -1881,6 +2176,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // M15: the tilemap. The tiles are collected from the store and pushed
         // into the SAME batcher as the sprites ✓ — the sprite pass clears the
         // target ✓, so a second draw call would erase the scene ✓.
+        // Reset the sprite/particle/tile instance list BEFORE any collector
+        // pushes into it. The batcher's count and layer flags are per-frame
+        // state; without this the game redraws stale geometry from frame 1.
+        r2d.beginFrame();
         tilemap_renderer.beginFrame();
         tilemap_renderer.collect(
             &world,
