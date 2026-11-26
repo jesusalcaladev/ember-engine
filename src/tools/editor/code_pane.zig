@@ -215,6 +215,33 @@ pub const Pane = struct {
     request_format: bool = false,
     request_undo: bool = false,
     request_redo: bool = false,
+    /// A click on a completion row is detected during draw; the buffer is
+    /// mutated only in applyRequests, after the window has closed.
+    request_accept: bool = false,
+
+    // ── Find / replace ─────────────────────────────────────────────────────
+    // The find ENGINE lives in engine/editor/doc/find.zig and is fully tested;
+    // these fields are only the UI state around it. Ctrl+F opens the strip,
+    // Enter/Shift+Enter navigate, and both replace buttons are deferred like
+    // every other mutation that originates in a draw callback.
+    find_open: bool = false,
+    find_needle: [96]u8 = @as([96]u8, @splat(0)),
+    find_replacement: [96]u8 = @as([96]u8, @splat(0)),
+    find_replace_mode: bool = false,
+    find_case: bool = false,
+    find_word: bool = false,
+    find_note: [80]u8 = undefined,
+    find_note_len: usize = 0,
+    request_find_next: bool = false,
+    request_find_prev: bool = false,
+    request_replace_one: bool = false,
+    request_replace_all: bool = false,
+    request_find_close: bool = false,
+
+    // ── Diagnostics (error lens) ──────────────────────────────────────────
+    diags: []editor.diagnostics.Diagnostic = &.{},
+    diags_version: u64 = std.math.maxInt(u64),
+    diag_cursor: usize = 0,
 
     // ── Completion state ─────────────────────────────────────────────────
     items: []editor.complete.Item = &.{},
@@ -230,6 +257,9 @@ pub const Pane = struct {
     prefix_buf: [96]u8 = undefined,
     prefix_len: usize = 0,
     prefix_start: u32 = 0,
+    /// End of the identifier being replaced, including characters after the
+    /// caret. Mid-word completion has to overwrite the whole word.
+    prefix_end: u32 = 0,
 
     /// Frames on which the tokenizer actually ran. The cache's own counter, shown
     /// in the footer: it is the number that proves a big file is not being
@@ -249,11 +279,26 @@ pub const Pane = struct {
         // taking that pointer before the assignment would point at the temporary.
         self.cursor = Cursor.init(&self.buffer);
         try self.buffer.load(source);
+        // A file that was just read from disk is CLEAN. Without this every
+        // opened document showed `*` immediately and `requestClosePane`
+        // refused to close it until the user saved an unmodified file.
+        self.buffer.markSaved();
         if (path.len > 0) self.path = try allocator.dupe(u8, path);
+    }
+
+    /// Replace the document with a file on disk. One entry point so Quick Open
+    /// and the project-file double click cannot disagree about how a file is
+    /// loaded (or about the 4 MB read cap).
+    pub fn loadFile(self: *Pane, io: std.Io, allocator: std.mem.Allocator, path: []const u8) !void {
+        const source = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4 << 20));
+        defer allocator.free(source);
+        self.deinit();
+        try self.init(allocator, path, source);
     }
 
     pub fn deinit(self: *Pane) void {
         self.dropCompletions();
+        if (self.diags.len > 0) self.allocator.free(self.diags);
         if (self.path.len > 0) self.allocator.free(self.path);
         self.view_tokens.deinit(self.allocator);
         self.item_views.deinit(self.allocator);
@@ -285,6 +330,14 @@ pub const Pane = struct {
     /// Formats the document as ONE undo step and reports whether it changed.
     pub fn formatDocument(self: *Pane) !bool {
         const changed = try editor.format.formatBuffer(self.allocator, &self.buffer, .{});
+        // The formatter replaces the whole buffer as one act and can SHORTEN it
+        // (blank runs, trailing spaces). The caret kept its old byte offset,
+        // which could be past the new end — the next keystroke then called
+        // ArrayList.insertSlice with an out-of-range index and crashed.
+        const len_after = self.buffer.byteLen();
+        self.cursor.pos = @min(self.cursor.pos, len_after);
+        self.cursor.anchor = null;
+        self.cursor.preferred_column = null;
         self.dropCompletions();
         return changed;
     }
@@ -303,7 +356,9 @@ pub const Pane = struct {
             };
         }
         if (self.path.len == 0) {
-            self.buffer.markSaved();
+            // Formatting an untitled buffer is an EDIT, not a save. Marking it
+            // saved here made closing the tab discard the change without a
+            // warning.
             self.notice = "no path: formatted in memory only";
             return;
         }
@@ -367,6 +422,7 @@ pub const Pane = struct {
         @memcpy(self.prefix_buf[0..n], ctx.prefix[0..n]);
         self.prefix_len = n;
         self.prefix_start = ctx.start;
+        self.prefix_end = ctx.end;
         self.popup_selected = 0;
         self.popup_open = items.len > 0;
         self.syncItemViews();
@@ -382,6 +438,7 @@ pub const Pane = struct {
             self.item_views.appendAssumeCapacity(.{
                 .label = it.label,
                 .detail = it.detail,
+                .doc = it.doc,
                 .kind = switch (it.kind) {
                     .keyword => .keyword,
                     .module => .module,
@@ -400,15 +457,113 @@ pub const Pane = struct {
         const item = self.items[idx];
         const bytes = item.text();
         const caret_rel: u32 = if (item.insert.len > 0) item.caret else @intCast(bytes.len);
-        // One undo step for a completion, so Ctrl+Z takes back the whole insert
-        // rather than one character of it.
-        self.buffer.breakRun();
-        self.cursor.moveTo(self.prefix_start);
-        self.buffer.beginRun();
-        self.cursor.insert(bytes) catch return;
-        self.buffer.breakRun();
+        // Replace the WHOLE identifier, not just the bytes before the caret:
+        // accepting "actor" on "ac|to" used to produce "actorto".
+        self.buffer.replace(self.prefix_start, @max(self.prefix_end, self.prefix_start), bytes) catch return;
         self.cursor.moveTo(self.prefix_start + caret_rel);
         self.dropCompletions();
+    }
+
+    // ── Find / replace ─────────────────────────────────────────────────────
+
+    fn setFindNote(self: *Pane, comptime fmt: []const u8, args: anytype) void {
+        const s = std.fmt.bufPrint(&self.find_note, fmt, args) catch return;
+        self.find_note_len = s.len;
+    }
+
+    fn findOptions(self: *const Pane) editor.find.Options {
+        return .{ .case_sensitive = self.find_case, .whole_word = self.find_word };
+    }
+
+    /// Runs the parse + diagnostic rules only when the buffer version moved.
+    /// The engine already has these rules; the editor was never drawing them.
+    fn refreshDiagnostics(self: *Pane) void {
+        if (self.diags_version == self.buffer.version) return;
+        if (self.diags.len > 0) self.allocator.free(self.diags);
+        self.diags = &.{};
+        const src = self.buffer.textBytes();
+        var parsed = editor.parser.parse(self.allocator, src) catch return;
+        defer parsed.deinit(self.allocator);
+        self.diags = editor.diagnostics.analyze(self.allocator, src, parsed) catch return;
+        self.diags_version = self.buffer.version;
+        if (self.diag_cursor >= self.diags.len) self.diag_cursor = 0;
+    }
+
+    fn diagCounts(self: *const Pane) struct { errors: usize, warnings: usize } {
+        var e: usize = 0;
+        var w: usize = 0;
+        for (self.diags) |d| {
+            switch (d.severity) {
+                .err => e += 1,
+                .warn => w += 1,
+                .hint => {},
+            }
+        }
+        return .{ .errors = e, .warnings = w };
+    }
+
+    fn nextDiagnostic(self: *Pane) void {
+        if (self.diags.len == 0) return;
+        self.diag_cursor = (self.diag_cursor + 1) % self.diags.len;
+        const d = self.diags[self.diag_cursor];
+        self.cursor.anchor = d.start;
+        self.cursor.moveTo(d.start + d.len);
+        self.scroll = @max(@as(f32, @floatFromInt(self.buffer.lineOfOffset(d.start))) - 4.0, 0.0);
+    }
+
+    /// Moves the caret to the next (or previous) match and SELECTS it, so a
+    /// plain typing keystroke overwrites the match — the behaviour every editor
+    /// has trained people to expect from Find.
+    fn doFind(self: *Pane, backwards: bool) void {
+        const needle = std.mem.sliceTo(&self.find_needle, 0);
+        if (needle.len == 0) return;
+        const f = editor.find.Finder{ .needle = needle, .options = self.findOptions() };
+        const bytes = self.buffer.textBytes();
+        const hit = if (backwards)
+            f.findPrev(bytes, self.cursor.pos)
+        else
+            f.findNext(bytes, @min(self.cursor.pos + 1, @as(u32, @intCast(bytes.len))));
+        if (hit) |m| {
+            self.cursor.anchor = m.start;
+            self.cursor.moveTo(m.end());
+            self.setFindNote("match", .{});
+        } else {
+            self.setFindNote("no matches", .{});
+        }
+    }
+
+    fn doReplaceOne(self: *Pane) void {
+        const needle = std.mem.sliceTo(&self.find_needle, 0);
+        if (needle.len == 0) return;
+        const sel = self.cursor.selection() orelse {
+            self.doFind(false);
+            return;
+        };
+        const selected = self.buffer.textBytes()[sel.from..sel.to];
+        if (!std.ascii.eqlIgnoreCase(selected, needle)) {
+            self.doFind(false);
+            return;
+        }
+        const rep = std.mem.sliceTo(&self.find_replacement, 0);
+        self.buffer.replace(sel.from, sel.to, rep) catch return;
+        self.cursor.anchor = null;
+        self.cursor.moveTo(sel.from + @as(u32, @intCast(rep.len)));
+        self.doFind(false);
+    }
+
+    fn doReplaceAll(self: *Pane) void {
+        const needle = std.mem.sliceTo(&self.find_needle, 0);
+        if (needle.len == 0) return;
+        const n = editor.find.replaceAll(
+            &self.buffer,
+            self.allocator,
+            needle,
+            std.mem.sliceTo(&self.find_replacement, 0),
+            self.findOptions(),
+        ) catch return;
+        self.cursor.anchor = null;
+        self.cursor.moveTo(@min(self.cursor.pos, self.buffer.byteLen()));
+        self.setFindNote("{d} replaced", .{n});
     }
 
     // ── Input ────────────────────────────────────────────────────────────
@@ -438,6 +593,23 @@ pub const Pane = struct {
                 self.acceptCompletion();
                 return;
             }
+        }
+
+        // ── Find strip ─────────────────────────────────────────────────────
+        if (ctrl and input.pressed(glfw.KEY_F)) {
+            self.find_open = !self.find_open;
+            self.dropCompletions();
+            return;
+        }
+        if (self.find_open and input.pressed(glfw.KEY_ESCAPE)) {
+            self.find_open = false;
+            return;
+        }
+        // F8 walks the diagnostics the panel underlines; the counts in the
+        // footer are useless if there is no way to reach the offending line.
+        if (input.pressed(glfw.KEY_F8)) {
+            self.nextDiagnostic();
+            return;
         }
 
         // ── Commands ───────────────────────────────────────────────────────
@@ -599,7 +771,13 @@ pub const Pane = struct {
         const m = t.metrics;
 
         const list = ui.draw.List.window();
+        // Draw-lists take SCREEN coordinates; `SetCursorPos` takes WINDOW-local
+        // ones. The pane used to feed the same screen-space `origin` to both,
+        // so when the dock was not at x=0 the text started hundreds of pixels
+        // to the right of its own header. Keep both origins, use each for what
+        // it is for.
         const origin = ui.draw.cursorScreenPos();
+        const local = ui.draw.cursorPos();
         const avail = ui.draw.contentAvail();
 
         // ── Header ─────────────────────────────────────────────────────────
@@ -608,37 +786,143 @@ pub const Pane = struct {
         list.rect(bar, t.colors.surface, 0);
         list.separator(ui.draw.rect(bar.min.x, bar.max.y - 1, bar.max.x, bar.max.y), t.colors.border);
 
-        ui.draw.setCursorPos(.{ .x = origin.x + m.panel_pad(), .y = origin.y + 8 });
+        ui.draw.setCursorPos(.{ .x = local.x + m.panel_pad(), .y = local.y + 8 });
         const name = if (self.path.len > 0) std.fs.path.basename(self.path) else "(unsaved)";
         var title_buf: [160]u8 = undefined;
         const title = std.fmt.bufPrint(&title_buf, "{s}{s}", .{ name, if (self.buffer.isDirty()) " *" else "" }) catch name;
         list.text(.{ .x = origin.x + m.panel_pad(), .y = origin.y + 12 }, t.colors.text, title);
 
+        // A breadcrumb, the way every code editor shows where the file lives.
+        // Two files called `main.lua` in different folders are indistinguishable
+        // from the basename alone, which is the exact moment a developer opens
+        // the wrong one.
+        if (self.path.len > 0) {
+            if (std.fs.path.dirname(self.path)) |dir| {
+                if (dir.len > 0) {
+                    const tx = origin.x + m.panel_pad() + ui.draw.textSize(title).x + m.gap();
+                    list.text(.{ .x = tx, .y = origin.y + 12 }, t.colors.text_faint, dir);
+                }
+            }
+        }
+
         // Buttons, drawn with the framework's own component. The labels carry
         // their shortcut, which is the cheapest documentation an editor has.
         //
-        // Every one is preceded by an explicit `setCursorPos`: the title above is
-        // a DRAW-LIST text, not an ImGui item, so it does not advance the layout
-        // cursor, and a button without one would land on top of it. The x values
-        // are fixed rather than accumulated so that changing one label cannot
-        // silently overlap the next control.
-        const btn_y = origin.y + 6;
-        ui.draw.setCursorPos(.{ .x = origin.x + 240.0, .y = btn_y });
-        _ = ui.Button(.{ .ctx = ctx, .id = "save", .text = "Save (Ctrl+S)", .on_click = clickSave, .ctx_arg = self });
-        ui.draw.setCursorPos(.{ .x = origin.x + 380.0, .y = btn_y });
-        _ = ui.Button(.{ .ctx = ctx, .id = "format", .text = "Format", .on_click = clickFormat, .ctx_arg = self });
-        ui.draw.setCursorPos(.{ .x = origin.x + 490.0, .y = btn_y });
-        _ = ui.Button(.{ .ctx = ctx, .id = "undo", .text = "Undo", .variant = .ghost, .on_click = clickUndo, .ctx_arg = self });
-        ui.draw.setCursorPos(.{ .x = origin.x + 578.0, .y = btn_y });
-        _ = ui.Button(.{ .ctx = ctx, .id = "redo", .text = "Redo", .variant = .ghost, .on_click = clickRedo, .ctx_arg = self });
+        // The title above is a DRAW-LIST text, not an ImGui item, so it does not
+        // advance the layout cursor — each button still needs an explicit
+        // `setCursorPos`. The positions are measured from the RIGHT edge now,
+        // though: the old fixed offsets (240/380/490/578) put Redo 578px into a
+        // dock that can legally be 260px wide, so the actions vanished or drew
+        // on top of the inspector. Drop actions from the right when the title
+        // and the buttons cannot both fit.
+        const btn_y = local.y + 6;
+        const btn_gap = m.gap();
+        const action_text = [_][]const u8{ "Save (Ctrl+S)", "Format", "Undo", "Redo" };
+        var action_w: [action_text.len]f32 = undefined;
+        var actions_total: f32 = 0;
+        for (action_text, 0..) |label, idx| {
+            action_w[idx] = ui.draw.textSize(label).x + m.pad_x() * 2;
+            actions_total += action_w[idx];
+        }
+        actions_total += btn_gap * @as(f32, @floatFromInt(action_text.len - 1));
+
+        const title_right = local.x + m.panel_pad() + ui.draw.textSize(title).x + btn_gap;
+        var shown = action_text.len;
+        while (shown > 0) {
+            const left = local.x + avail.x - m.panel_pad() - actions_total;
+            if (left >= title_right) break;
+            shown -= 1; // drop the rightmost action (Redo, then Undo, ...)
+            actions_total -= action_w[shown];
+            if (shown > 0) actions_total -= btn_gap;
+        }
+
+        var bx = local.x + avail.x - m.panel_pad() - actions_total;
+        if (shown >= 1) {
+            ui.draw.setCursorPos(.{ .x = bx, .y = btn_y });
+            _ = ui.Button(.{ .ctx = ctx, .id = "save", .text = action_text[0], .on_click = clickSave, .ctx_arg = self });
+            bx += action_w[0] + btn_gap;
+        }
+        if (shown >= 2) {
+            ui.draw.setCursorPos(.{ .x = bx, .y = btn_y });
+            _ = ui.Button(.{ .ctx = ctx, .id = "format", .text = action_text[1], .on_click = clickFormat, .ctx_arg = self });
+            bx += action_w[1] + btn_gap;
+        }
+        if (shown >= 3) {
+            ui.draw.setCursorPos(.{ .x = bx, .y = btn_y });
+            _ = ui.Button(.{ .ctx = ctx, .id = "undo", .text = action_text[2], .variant = .ghost, .on_click = clickUndo, .ctx_arg = self });
+            bx += action_w[2] + btn_gap;
+        }
+        if (shown >= 4) {
+            ui.draw.setCursorPos(.{ .x = bx, .y = btn_y });
+            _ = ui.Button(.{ .ctx = ctx, .id = "redo", .text = action_text[3], .variant = .ghost, .on_click = clickRedo, .ctx_arg = self });
+        }
+
+        // ── Find / replace strip ───────────────────────────────────────────
+        // Ctrl+F toggles it. Draw-lists use the screen origin; the widgets
+        // listen to window-local coordinates, like every other control here.
+        const find_h: f32 = if (self.find_open) m.row_h() + m.gap() else 0;
+        if (self.find_open) {
+            ui.draw.setCursorPos(.{ .x = local.x + m.panel_pad(), .y = local.y + header_h });
+            _ = ui.input.textField(.{
+                .ctx = ctx,
+                .id = "find.needle",
+                .buf = &self.find_needle,
+                .capacity = @intCast(self.find_needle.len - 1),
+                .placeholder = "Find…",
+                .width = @min(240.0, @max(avail.x * 0.4, 120.0)),
+                .on_enter = clickFindNext,
+                .ctx_arg = self,
+            });
+            cimgui.ember_ui_same_line(0, m.gap());
+            if (ui.button.icon(.{ .ctx = ctx, .id = "find.prev", .icon = .chevron_up, .variant = .icon, .tooltip = "Previous match (Shift+Enter)", .on_click = clickFindPrev, .ctx_arg = self })) {}
+            cimgui.ember_ui_same_line(0, 2);
+            if (ui.button.icon(.{ .ctx = ctx, .id = "find.next", .icon = .chevron_down, .variant = .icon, .tooltip = "Next match (Enter)", .on_click = clickFindNext, .ctx_arg = self })) {}
+            cimgui.ember_ui_same_line(0, m.gap());
+            if (ui.toggle.checkbox(.{ .ctx = ctx, .id = "find.case", .label = "Aa", .value = &self.find_case })) self.doFind(false);
+            cimgui.ember_ui_same_line(0, m.gap());
+            if (ui.toggle.checkbox(.{ .ctx = ctx, .id = "find.word", .label = "word", .value = &self.find_word })) self.doFind(false);
+            cimgui.ember_ui_same_line(0, m.gap());
+            if (ui.button.icon(.{
+                .ctx = ctx,
+                .id = "find.mode",
+                .icon = .copy,
+                .variant = if (self.find_replace_mode) .primary else .icon,
+                .tooltip = "Show replace field",
+            })) self.find_replace_mode = !self.find_replace_mode;
+            if (self.find_replace_mode) {
+                cimgui.ember_ui_same_line(0, m.gap());
+                _ = ui.input.textField(.{
+                    .ctx = ctx,
+                    .id = "find.replacement",
+                    .buf = &self.find_replacement,
+                    .capacity = @intCast(self.find_replacement.len - 1),
+                    .placeholder = "Replace…",
+                    .width = @min(200.0, @max(avail.x * 0.3, 100.0)),
+                    .on_enter = clickReplaceOne,
+                    .ctx_arg = self,
+                });
+                cimgui.ember_ui_same_line(0, m.gap());
+                if (ui.button.icon(.{ .ctx = ctx, .id = "find.replace", .icon = .check, .variant = .ghost, .tooltip = "Replace this match", .on_click = clickReplaceOne, .ctx_arg = self })) {}
+                cimgui.ember_ui_same_line(0, 2);
+                if (ui.button.icon(.{ .ctx = ctx, .id = "find.replace_all", .icon = .refresh, .variant = .ghost, .tooltip = "Replace all matches", .on_click = clickReplaceAll, .ctx_arg = self })) {}
+            }
+            cimgui.ember_ui_same_line(0, m.gap());
+            if (ui.button.icon(.{ .ctx = ctx, .id = "find.close", .icon = .close, .variant = .icon, .tooltip = "Close find (Esc)", .on_click = clickFindClose, .ctx_arg = self })) {}
+            if (self.find_note_len > 0) {
+                const note_w = ui.draw.textSize(self.find_note[0..self.find_note_len]).x;
+                const nx = origin.x + avail.x - note_w - m.icon_btn() - m.pad_x() * 2;
+                list.text(.{ .x = nx, .y = origin.y + header_h + 2 }, t.colors.text_dim, self.find_note[0..self.find_note_len]);
+            }
+        }
 
         // ── The code view ──────────────────────────────────────────────────
         const footer_h: f32 = 26.0;
-        const code_y = origin.y + header_h;
-        const code_h = @max(avail.y - header_h - footer_h, 40.0);
+        const code_y = local.y + header_h + find_h; // window-local, for SetCursorPos
+        const code_screen_y = origin.y + header_h + find_h; // screen, for draw-lists
+        const code_h = @max(avail.y - header_h - find_h - footer_h, 40.0);
         // `CodeView` asks the CURRENT layout cursor for its rect, so the cursor
         // has to be parked at the panel's top-left before the call.
-        ui.draw.setCursorPos(.{ .x = origin.x, .y = code_y });
+        ui.draw.setCursorPos(.{ .x = local.x, .y = code_y });
 
         // The caret's screen position is computed from the SAME numbers the
         // widget uses (`gutter + 8`, the mono line height, the advance of "0"),
@@ -655,6 +939,24 @@ pub const Pane = struct {
         const toks: []const ui.CodeToken = self.tokens() catch &[_]ui.CodeToken{};
         self.last_tokens = toks.len;
 
+        // Map the engine's diagnostics onto the UI's marker shape. This is the
+        // same module boundary the syntax tokens already cross.
+        var markers: [128]ui.code_view.Marker = undefined;
+        var marker_count: usize = 0;
+        for (self.diags) |d| {
+            if (marker_count >= markers.len) break;
+            markers[marker_count] = .{
+                .start = d.start,
+                .len = d.len,
+                .severity = switch (d.severity) {
+                    .err => .err,
+                    .warn => .warn,
+                    .hint => .hint,
+                },
+            };
+            marker_count += 1;
+        }
+
         ui.CodeView(.{
             .ctx = ctx,
             .id = "code",
@@ -664,11 +966,12 @@ pub const Pane = struct {
             .scroll = &self.scroll,
             .caret = self.cursor.pos,
             .selection = sel,
+            .markers = markers[0..marker_count],
             .width = avail.x,
             .height = code_h,
         });
 
-        const panel = ui.draw.rect(origin.x, code_y, origin.x + avail.x, code_y + code_h);
+        const panel = ui.draw.rect(origin.x, code_screen_y, origin.x + avail.x, code_screen_y + code_h);
         self.handleMouse(ctx, panel, geom);
         self.followCaret(geom.line_h, code_h);
 
@@ -686,25 +989,30 @@ pub const Pane = struct {
                 .header = header,
             })) |picked| {
                 self.popup_selected = picked;
-                self.acceptCompletion();
+                self.request_accept = true;
             }
         }
 
         // ── Footer ─────────────────────────────────────────────────────────
-        const fy = code_y + code_h;
+        const fy = code_screen_y + code_h;
         const foot = ui.draw.rect(origin.x, fy, origin.x + avail.x, fy + footer_h);
         list.rect(foot, t.colors.surface, 0);
         list.separator(ui.draw.rect(foot.min.x, foot.min.y, foot.max.x, foot.min.y + 1), t.colors.border);
 
         const lc = self.buffer.lineColOfOffset(self.cursor.pos);
-        var sbuf: [256]u8 = undefined;
+        const counts = self.diagCounts();
+        var problems_buf: [48]u8 = undefined;
+        const problems = std.fmt.bufPrint(&problems_buf, "{d} errors · {d} warnings (F8)", .{
+            counts.errors, counts.warnings,
+        }) catch "";
+        var sbuf: [320]u8 = undefined;
         const status = if (self.notice.len > 0)
-            std.fmt.bufPrint(&sbuf, "{s}   ·   Ln {d}, Col {d}   ·   {d} lines", .{
-                self.notice, lc.line + 1, lc.col + 1, self.buffer.lineCount(),
+            std.fmt.bufPrint(&sbuf, "{s}   ·   {s}   ·   Ln {d}, Col {d}   ·   {d} lines", .{
+                self.notice, problems, lc.line + 1, lc.col + 1, self.buffer.lineCount(),
             }) catch ""
         else
-            std.fmt.bufPrint(&sbuf, "Ln {d}, Col {d}   ·   {d} lines   ·   {d} tokens   ·   {d} tokenize(s)", .{
-                lc.line + 1, lc.col + 1, self.buffer.lineCount(), self.last_tokens, self.cache.builds,
+            std.fmt.bufPrint(&sbuf, "{s}   ·   Ln {d}, Col {d}   ·   {d} lines   ·   {d} tokens", .{
+                problems, lc.line + 1, lc.col + 1, self.buffer.lineCount(), self.last_tokens,
             }) catch "";
         list.text(.{ .x = foot.min.x + m.panel_pad(), .y = foot.min.y + 5 }, t.colors.text_dim, status);
 
@@ -809,10 +1117,33 @@ pub const Pane = struct {
         const self: *Pane = @ptrCast(@alignCast(arg.?));
         self.request_redo = true;
     }
+    fn clickFindNext(arg: ?*anyopaque) void {
+        const self: *Pane = @ptrCast(@alignCast(arg.?));
+        self.request_find_next = true;
+    }
+    fn clickFindPrev(arg: ?*anyopaque) void {
+        const self: *Pane = @ptrCast(@alignCast(arg.?));
+        self.request_find_prev = true;
+    }
+    fn clickReplaceOne(arg: ?*anyopaque) void {
+        const self: *Pane = @ptrCast(@alignCast(arg.?));
+        self.request_replace_one = true;
+    }
+    fn clickReplaceAll(arg: ?*anyopaque) void {
+        const self: *Pane = @ptrCast(@alignCast(arg.?));
+        self.request_replace_all = true;
+    }
+    fn clickFindClose(arg: ?*anyopaque) void {
+        const self: *Pane = @ptrCast(@alignCast(arg.?));
+        self.request_find_close = true;
+    }
 
     /// Runs the actions a click asked for. Called OUTSIDE the draw, next frame,
     /// so no buffer mutation happens while ImGui is walking its window stack.
     pub fn applyRequests(self: *Pane) void {
+        // The parse + diagnostic rules allocate, so they run HERE — ahead of
+        // the frame's no-allocation guard — and the draw only reads the cache.
+        self.refreshDiagnostics();
         if (self.request_save) {
             self.request_save = false;
             self.save(true);
@@ -831,6 +1162,31 @@ pub const Pane = struct {
             self.request_redo = false;
             _ = self.buffer.redo();
             self.afterEdit();
+        }
+        if (self.request_accept) {
+            self.request_accept = false;
+            self.acceptCompletion();
+        }
+        if (self.request_find_next) {
+            self.request_find_next = false;
+            self.doFind(false);
+        }
+        if (self.request_find_prev) {
+            self.request_find_prev = false;
+            self.doFind(true);
+        }
+        if (self.request_replace_one) {
+            self.request_replace_one = false;
+            self.doReplaceOne();
+        }
+        if (self.request_replace_all) {
+            self.request_replace_all = false;
+            self.doReplaceAll();
+        }
+        if (self.request_find_close) {
+            self.request_find_close = false;
+            self.find_open = false;
+            self.find_note_len = 0;
         }
     }
 };
