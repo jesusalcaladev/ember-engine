@@ -197,7 +197,10 @@ pub const MOD_ALT: c_int = 0x0004;
 pub const MOD_SUPER: c_int = 0x0008;
 
 pub const CURSOR: c_int = 0x00033001;
-pub const FOCUS_ON_SHOW: c_int = 0x00020004;
+/// `GLFW_FOCUS_ON_SHOW`. The value is `0x0002000C`; `0x00020004` is
+/// `GLFW_VISIBLE`, which would make the window hint do nothing (and asking
+/// for a hint nobody reads is worse than not asking).
+pub const FOCUS_ON_SHOW: c_int = 0x0002000C;
 
 pub extern fn glfwInit() c_int;
 pub extern fn glfwTerminate() void;
@@ -208,6 +211,12 @@ pub extern fn glfwWindowShouldClose(window: *GLFWwindow) c_int;
 pub extern fn glfwSetWindowShouldClose(window: *GLFWwindow, value: c_int) void;
 pub extern fn glfwPollEvents() void;
 pub extern fn glfwGetFramebufferSize(window: *GLFWwindow, width: *c_int, height: *c_int) void;
+/// Window (logical) size, as opposed to the framebuffer's pixel size. Their
+/// ratio is the content scale the UI must use or it renders at half size on a
+/// HiDPI monitor.
+pub extern fn glfwGetWindowSize(window: *GLFWwindow, width: *c_int, height: *c_int) void;
+pub const WindowSizeCallback = *const fn (?*GLFWwindow, c_int, c_int) callconv(.c) void;
+pub extern fn glfwSetWindowSizeCallback(window: *GLFWwindow, cb: ?WindowSizeCallback) ?WindowSizeCallback;
 pub extern fn glfwGetKey(window: *GLFWwindow, key: c_int) c_int;
 pub extern fn glfwSetKeyCallback(window: *GLFWwindow, cb: ?KeyCallback) ?KeyCallback;
 pub extern fn glfwSetFramebufferSizeCallback(window: *GLFWwindow, cb: ?FramebufferSizeCallback) ?FramebufferSizeCallback;
@@ -221,6 +230,18 @@ pub extern fn glfwSetCursorEnterCallback(window: *GLFWwindow, cb: ?CursorEnterCa
 /// this note is here rather than in a changelog nobody opens.
 pub extern fn glfwSetWindowFocusCallback(window: *GLFWwindow, cb: ?FocusCallback) ?FocusCallback;
 pub extern fn glfwGetCursorPos(window: *GLFWwindow, x: *f64, y: *f64) void;
+pub const CURSOR_NORMAL: c_int = 0x00034001;
+pub const CURSOR_HIDDEN: c_int = 0x00034002;
+pub const CURSOR_DISABLED: c_int = 0x00034003;
+/// Shapes accepted by `glfwCreateStandardCursor`. The arrow is the only shape
+/// the editor needs: ImGui has no platform cursor backend here, so the OS
+/// cursor is the ONLY cursor and losing it means losing the pointer.
+pub const ARROW_CURSOR: c_int = 0x00036001;
+pub const GLFWcursor = opaque {};
+pub extern fn glfwCreateStandardCursor(shape: c_int) ?*GLFWcursor;
+pub extern fn glfwSetCursor(window: *GLFWwindow, cursor: ?*GLFWcursor) void;
+pub extern fn glfwDestroyCursor(cursor: *GLFWcursor) void;
+pub extern fn glfwSetInputMode(window: *GLFWwindow, mode: c_int, value: c_int) void;
 pub extern fn glfwSetCursorPos(window: *GLFWwindow, x: f64, y: f64) void;
 pub extern fn glfwGetMouseButton(window: *GLFWwindow, button: c_int) c_int;
 pub extern fn glfwGetWindowAttrib(window: *GLFWwindow, attrib: c_int) c_int;

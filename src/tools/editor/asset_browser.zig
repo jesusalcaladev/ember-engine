@@ -32,7 +32,7 @@ const ed_mod = @import("editor_state.zig");
 /// `show_all` is on — the list is a filter, not a permission system.
 const asset_extensions = [_][]const u8{
     "png",  "jpg",  "jpeg", "bmp",  "tga", "webp", "gif",
-    "wav",  "ogg",  "mp3",  "flac", "lua",  "zson", "anim",
+    "wav",  "ogg",  "mp3",  "flac", "lua",  "zig",  "zson", "anim",
     "ttf",  "otf",  "json", "config", "atlas", "wgsl",
 };
 
@@ -41,6 +41,11 @@ pub const AssetBrowser = struct {
         name: []u8,
         is_dir: bool,
     };
+
+    /// Unity's Favorites are shortcuts to KINDS of asset. Naming them after
+    /// kinds this engine actually has is the difference between a familiar
+    /// shape and three buttons that lead nowhere.
+    pub const Kind = enum { none, scripts, scenes, images };
 
     allocator: std.mem.Allocator,
 
@@ -62,9 +67,15 @@ pub const AssetBrowser = struct {
     sort_asc: bool = true,
     /// Row the context menu was opened on.
     context_index: usize = 0,
-    /// Unity's Project panel has both a list and a thumbnail grid. One flag,
-    /// no new data: both views walk the same `entries` and share activation.
-    grid_view: bool = false,
+    /// Unity's Project panel opens on ICONS, with the list one toggle away.
+    /// Both views walk the same `entries` and share activation — the view is
+    /// presentation, never a second copy of the filesystem.
+    grid_view: bool = true,
+    /// Active Favorites shortcut, mirrored as a filter over the cached list.
+    favorite: Kind = .none,
+    /// Last folder clicked in the tree, so the tree shows a real selection.
+    tree_selected: [128]u8 = @as([128]u8, @splat(0)),
+    tree_selected_len: usize = 0,
     /// The owning editor, set once in `Editor.init`. It is what makes the
     /// browser CONNECTED rather than a read-only listing: a double click on a
     /// `.zson` opens that scene through the editor's queued Open act.
@@ -187,7 +198,7 @@ pub const AssetBrowser = struct {
 
         std.mem.sort(Entry, self.entries.items, self, lessBy);
         self.scanned = true;
-        self.setStatus("{d} dirs, {d} files in {s}", .{ dirs, files, self.pathSlice() });
+        self.setStatus("{d} objects  ·  {d} folders, {d} files in {s}", .{ dirs + files, dirs, files, self.pathSlice() });
     }
 
     /// Directories first, then the selected column. A descending sort never
@@ -197,8 +208,8 @@ pub const AssetBrowser = struct {
         if (a.is_dir != b.is_dir) return a.is_dir;
         const ak = if (self.sort_by == .type) extensionOf(a.name) else a.name;
         const bk = if (self.sort_by == .type) extensionOf(b.name) else b.name;
-        var order = std.mem.order(u8, ak, bk);
-        if (order == .eq and self.sort_by == .type) order = std.mem.order(u8, a.name, b.name);
+        var order = orderFold(ak, bk);
+        if (order == .eq and self.sort_by == .type) order = orderFold(a.name, b.name);
         return if (self.sort_asc) order == .lt else order == .gt;
     }
 
@@ -215,15 +226,47 @@ pub const AssetBrowser = struct {
         return filterMatches(self, name);
     }
 
+    /// The view filter every pane shares: the search box AND the active
+    /// Favorites shortcut. Folders always survive the kind filter — hiding
+    /// them would leave a tree with no way back out of a category.
+    fn matches(self: *const AssetBrowser, name: []const u8, is_dir: bool) bool {
+        if (!self.matchesFilter(name)) return false;
+        if (is_dir) return true;
+        return switch (self.favorite) {
+            .none => true,
+            .scripts => blk: {
+                const ext = extensionOf(name);
+                break :blk std.ascii.eqlIgnoreCase(ext, "lua") or std.ascii.eqlIgnoreCase(ext, "zig");
+            },
+            .scenes => std.ascii.eqlIgnoreCase(extensionOf(name), "zson"),
+            .images => isImageFile(name),
+        };
+    }
+
+    /// Clicking the active shortcut again clears it — a filter with no escape
+    /// is a trap, and Unity's Favorites behave the same way.
+    fn setFavorite(self: *AssetBrowser, kind: Kind) void {
+        self.favorite = if (self.favorite == kind) .none else kind;
+        self.tree_selected_len = 0;
+        self.selected = 0;
+    }
+
     fn scrollBody(ctx: *ui.Context) void {
         const self = drawing.?;
         if (self.entries.items.len > 0) {
             var visible: usize = 0;
             for (self.entries.items) |entry| {
-                if (self.matchesFilter(entry.name)) visible += 1;
+                if (self.matches(entry.name, entry.is_dir)) visible += 1;
             }
             if (visible == 0) {
-                ui.text.caption(ctx, "no matching assets — clear the search");
+                // Say which filter is hiding the assets. "No assets" when a
+                // category or a search string is active is a lie the user
+                // has to debug themselves.
+                if (self.filter_buf[0] != 0 or self.favorite != .none) {
+                    ui.text.caption(ctx, "no matching assets — clear the search or category");
+                } else {
+                    ui.text.caption(ctx, if (self.scanned) "empty folder" else "scanning…");
+                }
                 return;
             }
         }
@@ -235,7 +278,11 @@ pub const AssetBrowser = struct {
     /// this editor has a real editor for, and they did nothing.
     fn openEntry(self: *AssetBrowser, entry: Entry) void {
         const ext = extensionOf(entry.name);
-        if (!std.ascii.eqlIgnoreCase(ext, "zson") and !std.ascii.eqlIgnoreCase(ext, "lua")) return;
+        // Zig sources are scripts too: the engine is written in Zig, and a
+        // browser that lists .zig but refuses to open it is broken.
+        if (!std.ascii.eqlIgnoreCase(ext, "zson") and
+            !std.ascii.eqlIgnoreCase(ext, "lua") and
+            !std.ascii.eqlIgnoreCase(ext, "zig")) return;
         if (self.editor) |ed| {
             var buf: [600]u8 = undefined;
             const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ self.pathSlice(), entry.name }) catch entry.name;
@@ -262,42 +309,78 @@ pub const AssetBrowser = struct {
         }
     }
 
+    /// Unity's Project grid: a BIG folder glyph with the name UNDER it, not a
+    /// 92px button with a label squeezed next to a 16px icon. The hit area and
+    /// the paint share one rectangle — the rule every custom control here
+    /// follows — and the cursor is parked per cell because ImGui has no flow
+    /// layout. The cells are a view over `entries`; nothing is duplicated.
     fn drawGrid(self: *AssetBrowser, ctx: *ui.Context) void {
         if (self.entries.items.len == 0) {
-            ui.text.caption(ctx, if (self.scanned) "empty" else "scanning…");
+            ui.text.caption(ctx, if (self.scanned) "empty folder" else "scanning…");
             return;
         }
-        // Thumbnails need room to be thumbnails. The old 92×50 cells were
-        // toolbar chips with a filename — you could not tell a sprite from a
-        // scene without reading the label, which defeats the point of a grid.
-        const cell_w: f32 = 116;
-        const cell_h: f32 = 92;
-        const gap = ctx.theme.metrics.gap();
+        const t = &ctx.theme;
+        const m = t.metrics;
+        const list = ui.draw.itemList();
+        const gap = m.gap();
+        const cell_w: f32 = 92;
+        const cell_h: f32 = 84;
+        const avail = @max(ui.draw.contentAvail().x, cell_w);
+        const start = ui.draw.cursorPos();
+
+        var x: f32 = 0;
+        var y: f32 = 0;
         var id_buf: [640]u8 = undefined;
         for (self.entries.items, 0..) |entry, i| {
-            if (!self.matchesFilter(entry.name)) continue;
-            // Wrap by reserving a full-width dummy when the next cell would
-            // not fit. ImGui has no flow layout; this is the one-line version.
-            if (ui.draw.contentAvail().x < cell_w + gap) {
-                ui.cimgui.ember_ui_dummy(@max(ui.draw.contentAvail().x, 1), 1);
+            if (!self.matches(entry.name, entry.is_dir)) continue;
+            if (x > 0 and x + cell_w > avail) {
+                x = 0;
+                y += cell_h + gap;
             }
+
+            ui.cimgui.ember_ui_set_cursor_pos(start.x + x, start.y + y);
+            const id = std.fmt.bufPrint(&id_buf, "ab.grid.{s}", .{entry.name}) catch "ab.grid.item";
+            const hit = ui.widget.submit(ui.cimgui.text(id), cell_w, cell_h, false);
+            const sel = self.selected == i;
+
+            const bg = if (sel) t.colors.accent_soft else t.colors.surface;
+            list.rect(hit.rect, bg, m.radius_sm());
+            list.rectOutline(hit.rect, if (sel) t.colors.accent else t.colors.border, m.radius_sm(), 1);
+
+            const icon_col = if (entry.is_dir) t.colors.text else extensionColor(ctx, entry.name) orelse t.colors.text_dim;
+            ui.icons.render(list, if (entry.is_dir) .folder else .file, .{
+                .x = hit.rect.min.x + cell_w * 0.5,
+                .y = hit.rect.min.y + 30,
+            }, icon_col, 38, 0);
+
             var name_buf: [28]u8 = undefined;
-            const name = if (entry.name.len > 17)
-                std.fmt.bufPrint(&name_buf, "{s}…", .{entry.name[0..16]}) catch entry.name
+            const name = if (entry.name.len > 14)
+                std.fmt.bufPrint(&name_buf, "{s}…", .{entry.name[0..13]}) catch entry.name
             else
                 entry.name;
-            if (ui.Button(.{
-                .ctx = ctx,
-                .id = std.fmt.bufPrint(&id_buf, "ab.grid.{s}", .{entry.name}) catch "ab.grid.item",
-                .text = name,
-                .icon = if (entry.is_dir) .folder else .file,
-                .variant = if (self.selected == i) .primary else .secondary,
-                .width = cell_w,
-                .height = cell_h,
-                .tooltip = entry.name,
-            })) self.activate(i);
-            ui.cimgui.ember_ui_same_line(0, gap);
+            const label_w = ui.draw.textSize(name).x;
+            list.text(.{
+                .x = hit.rect.min.x + (cell_w - label_w) * 0.5,
+                .y = hit.rect.min.y + cell_h - 20,
+            }, if (sel) t.colors.text else t.colors.text_dim, name);
+
+            // Click SELECTS, double click OPENS. A single click that opened
+            // every file made the grid impossible to browse: every attempt to
+            // look at the next asset replaced the pane.
+            if (hit.clicked) self.selected = i;
+            if (cimgui.ember_ui_is_item_clicked(@intFromEnum(cimgui.MouseButton.Right)) != 0) {
+                self.selected = i;
+                self.context_index = i;
+                _ = cimgui.ember_ui_open_popup(cimgui.text("ab.context"));
+            }
+            if (hit.hovered and cimgui.ember_ui_is_mouse_double_clicked(@intFromEnum(cimgui.MouseButton.Left)) != 0) {
+                self.activate(i);
+            }
+            if (hit.hovered) ui.cimgui.ember_ui_set_tooltip(ui.cimgui.text(entry.name));
+            x += cell_w + gap;
         }
+        // The last invisible button already advanced the cursor past its cell,
+        // so the scroll extent and the next row both start below the grid.
     }
 
     pub fn drawRows(self: *AssetBrowser, ctx: *ui.Context) void {
@@ -307,7 +390,7 @@ pub const AssetBrowser = struct {
         }
         var path_buf: [640]u8 = undefined;
         for (self.entries.items, 0..) |entry, i| {
-            if (!self.matchesFilter(entry.name)) continue;
+            if (!self.matches(entry.name, entry.is_dir)) continue;
             const dot: ?ui.Rgba = if (entry.is_dir) null else extensionColor(ctx, entry.name);
             // Files are drag sources: the payload is the path relative to the
             // cwd, the same one `AssetManager.getOrLoad` takes. Directories
@@ -325,8 +408,13 @@ pub const AssetBrowser = struct {
                     .id = entry.name,
                     .label = entry.name,
                     .icon = if (entry.is_dir) .folder else .file,
+                    // A tile per kind, the way Unity's Project panel colours
+                    // a script, a sprite and a scene differently. The dot
+                    // column was doing the same job with 3px, which nobody
+                    // can read at a glance.
+                    .icon_box = true,
+                    .icon_tint = dot orelse ctx.theme.colors.text_dim,
                     .trailing = if (entry.is_dir) "" else extensionOf(entry.name),
-                    .dot = dot,
                     .selected = self.selected == i,
                     .drag = src,
                 },
@@ -379,7 +467,24 @@ pub const AssetBrowser = struct {
         if (self.selectedImageSlice().len > 0 and cimgui.ember_ui_menu_item(cimgui.text("Spawn Sprite"), null, &selected, 0) != 0) {
             if (self.editor) |ed| ed.requestSpawnSprite(path);
         }
+        // The Project → GameObject gesture, without the drag: attach the
+        // behaviour to whatever the hierarchy has selected.
+        if (std.ascii.eqlIgnoreCase(extensionOf(entry.name), "lua") and
+            cimgui.ember_ui_menu_item(cimgui.text("Attach to Selected Entity"), null, &selected, 0) != 0)
+        {
+            if (self.editor) |ed| {
+                if (ed.selection) |sel| ed.requestAttachScript(path, sel);
+            }
+        }
         cimgui.ember_ui_separator();
+        if (cimgui.ember_ui_menu_item(cimgui.text("New Script Here…"), null, &selected, 0) != 0) {
+            if (self.editor) |ed| ed.requestNewScript(self.pathSlice(), ed.selection);
+        }
+        var all_flag: c_int = if (self.show_all) 1 else 0;
+        if (cimgui.ember_ui_menu_item(cimgui.text("Show All Files"), null, &all_flag, 0) != 0) {
+            self.show_all = all_flag != 0;
+            self.want_refresh = true;
+        }
         if (cimgui.ember_ui_menu_item(cimgui.text("Refresh"), null, &selected, 0) != 0) {
             self.want_refresh = true;
         }
@@ -390,7 +495,29 @@ pub const AssetBrowser = struct {
     /// where you are. Only directories are listed; files belong in the other
     /// pane, where they get columns.
     fn drawFolderPane(self: *AssetBrowser, ctx: *ui.Context) void {
-        ui.text.caption(ctx, "Folders");
+        // Unity's left pane starts with Favorites: one click narrows the
+        // right pane to a KIND of asset. These are filters over the cached
+        // listing, so they cost no I/O and cannot disagree with the disk.
+        ui.text.caption(ctx, "Favorites");
+        ui.layout.space(ctx, 1);
+        const favorites = [_]struct { label: []const u8, kind: Kind }{
+            .{ .label = "All Scripts", .kind = .scripts },
+            .{ .label = "All Scenes", .kind = .scenes },
+            .{ .label = "All Images", .kind = .images },
+        };
+        var fav_id_buf: [48]u8 = undefined;
+        for (favorites) |fav| {
+            const r = ui.list.row(.{
+                .id = std.fmt.bufPrint(&fav_id_buf, "ab.fav.{s}", .{@tagName(fav.kind)}) catch "ab.fav",
+                .label = fav.label,
+                .icon = .search,
+                .selected = self.favorite == fav.kind,
+            }, .{ .ctx = ctx });
+            if (r.clicked or r.activated) self.setFavorite(fav.kind);
+        }
+
+        ui.layout.space(ctx, 1);
+        ui.text.caption(ctx, "Assets");
         ui.layout.space(ctx, 1);
 
         const up = ui.list.row(.{
@@ -398,16 +525,28 @@ pub const AssetBrowser = struct {
             .label = "..",
             .icon = .chevron_up,
         }, .{ .ctx = ctx });
-        if (up.clicked or up.activated) self.popPath();
+        if (up.clicked or up.activated) {
+            self.favorite = .none;
+            self.popPath();
+        }
 
+        var id_buf: [160]u8 = undefined;
         for (self.entries.items) |entry| {
             if (!entry.is_dir) continue;
+            const selected = std.mem.eql(u8, self.tree_selected[0..self.tree_selected_len], entry.name);
             const r = ui.list.row(.{
-                .id = entry.name,
+                .id = std.fmt.bufPrint(&id_buf, "ab.tree.{s}", .{entry.name}) catch "ab.tree.folder",
                 .label = entry.name,
-                .icon = .folder,
+                .icon = if (selected) .folder_open else .folder,
+                .selected = selected,
             }, .{ .ctx = ctx });
-            if (r.clicked or r.activated) self.pushPath(entry.name);
+            if (r.clicked or r.activated) {
+                const n = @min(entry.name.len, self.tree_selected.len);
+                @memcpy(self.tree_selected[0..n], entry.name[0..n]);
+                self.tree_selected_len = n;
+                self.favorite = .none;
+                self.pushPath(entry.name);
+            }
         }
     }
 
@@ -451,6 +590,25 @@ pub const AssetBrowser = struct {
         })) self.setSort(.type);
     }
 
+    /// The grid has no columns, so its sort control is a single label. It
+    /// talks to the SAME `sort_by`/`sort_asc` the list header does — one sort
+    /// state for two views, never two orders that disagree.
+    fn drawGridSort(self: *AssetBrowser, ctx: *ui.Context) void {
+        const gap = ctx.theme.metrics.gap();
+        const arrow: []const u8 = if (self.sort_asc) "▲" else "▼";
+        var buf: [48]u8 = undefined;
+        const label = std.fmt.bufPrint(&buf, "Sort: {s} {s}", .{ @tagName(self.sort_by), arrow }) catch "Sort";
+        if (ui.Button(.{
+            .ctx = ctx,
+            .id = "ab.grid.sort",
+            .text = label,
+            .variant = .ghost,
+            .tooltip = "Toggle name / type sorting",
+        })) self.setSort(if (self.sort_by == .name) .type else .name);
+        cimgui.ember_ui_same_line(0, gap * 2);
+        ui.text.caption(ctx, "click a file to open it");
+    }
+
     fn setSort(self: *AssetBrowser, by: @TypeOf(self.sort_by)) void {
         if (self.sort_by == by) {
             self.sort_asc = !self.sort_asc;
@@ -490,7 +648,11 @@ pub const AssetBrowser = struct {
                 .text = part,
                 .variant = .ghost,
                 .tooltip = current,
-            })) self.setPath(current);
+            })) {
+                self.favorite = .none;
+                self.tree_selected_len = 0;
+                self.setPath(current);
+            }
             first = false;
         }
     }
@@ -500,6 +662,18 @@ pub const AssetBrowser = struct {
         drawing = self;
 
         // Header: clickable path components, then the navigation controls.
+        // Create is FIRST: Unity's Project panel puts the "+" at the left of
+        // its toolbar, because making an asset is the primary action here.
+        if (self.editor) |ed| {
+            if (ui.button.icon(.{
+                .ctx = ctx,
+                .id = "ab.create",
+                .icon = .plus,
+                .variant = .primary,
+                .tooltip = "New behaviour script in this folder",
+            })) ed.requestNewScript(self.pathSlice(), ed.selection);
+            cimgui.ember_ui_same_line(0, t.metrics.gap());
+        }
         self.drawBreadcrumbs(ctx);
         cimgui.ember_ui_same_line(0, t.metrics.gap());
         if (ui.button.icon(.{ .ctx = ctx, .id = "ab.up", .icon = .chevron_up, .variant = .icon, .tooltip = "Parent directory" })) {
@@ -517,12 +691,9 @@ pub const AssetBrowser = struct {
         if (ui.button.icon(.{ .ctx = ctx, .id = "ab.grid", .icon = .grid, .variant = if (self.grid_view) .primary else .icon, .tooltip = "Thumbnail grid" })) {
             self.grid_view = true;
         }
-        ui.cimgui.ember_ui_same_line(0, t.metrics.gap());
-        var all = self.show_all;
-        if (ui.toggle.checkbox(.{ .ctx = ctx, .id = "ab.all", .label = "all files", .value = &all })) {
-            self.show_all = all;
-            self.want_refresh = true;
-        }
+        // The "all files" switch is a debugging aid, not a control that
+        // belongs next to the navigation: it lives in the context menu. The
+        // header is now one row of navigation and one row of search.
 
         // A filter belongs where the user is looking. It filters the cached
         // list, so typing here never walks the filesystem.
@@ -555,7 +726,7 @@ pub const AssetBrowser = struct {
         ui.cimgui.ember_ui_push_id_str(ui.cimgui.text("ab.files.pane"));
         const files_visible = ui.cimgui.ember_ui_begin_child("pane", 0, pane_h, child_flags, 0) != 0;
         if (files_visible) {
-            if (!self.grid_view) self.drawColumnHeader(ctx);
+            if (self.grid_view) self.drawGridSort(ctx) else self.drawColumnHeader(ctx);
             scrollBody(ctx);
             self.drawContextMenu(ctx);
         }
@@ -593,11 +764,7 @@ pub const AssetBrowser = struct {
         if (self.selected >= self.entries.items.len) return "";
         const name = self.entries.items[self.selected].name;
         if (self.entries.items[self.selected].is_dir) return "";
-        const ext = extensionOf(name);
-        inline for (.{ "png", "jpg", "jpeg", "bmp", "tga", "webp" }) |img| {
-            if (std.ascii.eqlIgnoreCase(ext, img)) return name;
-        }
-        return "";
+        return if (isImageFile(name)) name else "";
     }
 };
 
@@ -630,9 +797,33 @@ fn isAsset(name: []const u8) bool {
     return false;
 }
 
+/// One predicate for both the Favorites filter and Spawn Sprite, so a format
+/// the pipeline can decode is never offered in one place and hidden in another.
+fn isImageFile(name: []const u8) bool {
+    const ext = extensionOf(name);
+    inline for (.{ "png", "jpg", "jpeg", "bmp", "tga", "webp", "gif" }) |img| {
+        if (std.ascii.eqlIgnoreCase(ext, img)) return true;
+    }
+    return false;
+}
+
 fn extensionOf(name: []const u8) []const u8 {
     const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return "";
     return name[dot + 1 ..];
+}
+
+/// A case-insensitive byte order. `std.mem.order` puts every uppercase name
+/// before every lowercase one, which is why "Zelda.png" landed above "apple.png":
+/// a file browser has to sort the way a person reads a list.
+fn orderFold(a: []const u8, b: []const u8) std.math.Order {
+    const n = @min(a.len, b.len);
+    for (a[0..n], b[0..n]) |ac, bc| {
+        const x = std.ascii.toLower(ac);
+        const y = std.ascii.toLower(bc);
+        if (x < y) return .lt;
+        if (x > y) return .gt;
+    }
+    return std.math.order(a.len, b.len);
 }
 
 /// A colour coding by kind, so a list of filenames can be scanned by
@@ -685,5 +876,10 @@ test "asset browser: extension parsing" {
     try testing.expectEqualStrings("", extensionOf("Makefile"));
     try testing.expect(isAsset("hero.PNG"));
     try testing.expect(isAsset("music.ogg"));
-    try testing.expect(!isAsset("main.zig"));
+    try testing.expect(isAsset("main.zig")); // Zig sources are scripts too
+}
+
+test "asset browser: names sort the way people read them, not by ASCII case" {
+    try testing.expectEqual(std.math.Order.lt, orderFold("apple.png", "Zelda.png"));
+    try testing.expectEqual(std.math.Order.eq, orderFold("Scene.zson", "scene.zson"));
 }

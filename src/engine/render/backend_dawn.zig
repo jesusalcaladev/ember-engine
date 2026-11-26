@@ -34,6 +34,7 @@ const light_wgsl = @embedFile("shaders/light.wgsl");
 const sprite_wgsl = @embedFile("shaders/sprite.wgsl");
 const smaa_wgsl = @embedFile("shaders/smaa.wgsl");
 const post_wgsl = @embedFile("shaders/post.wgsl");
+const lit_wgsl = @embedFile("shaders/lit.wgsl");
 const particle_sim_wgsl = @embedFile("shaders/particle_sim.wgsl");
 const particle_draw_wgsl = @embedFile("shaders/particle_draw.wgsl");
 
@@ -241,6 +242,33 @@ const Offscreen = struct {
     bloom_a_view: ?wgpu.WGPUTextureView = null,
     bloom_b: ?wgpu.WGPUTexture = null,
     bloom_b_view: ?wgpu.WGPUTextureView = null,
+    /// The new lighting model's targets. `normal` is written by the sprite pass
+    /// as a third colour attachment: RG = derived tangent normal, B = sprite
+    /// occupancy (the alpha that feeds contact AO), A = normal strength.
+    normal: ?wgpu.WGPUTexture = null,
+    normal_view: ?wgpu.WGPUTextureView = null,
+    /// Lights accumulate HERE, not into the albedo. Keeping them apart is what
+    /// makes the bleed blur possible and what lets AO multiply only at resolve.
+    light: ?wgpu.WGPUTexture = null,
+    light_view: ?wgpu.WGPUTextureView = null,
+    /// Contact AO at half resolution: a blur of the occupancy channel.
+    ao: ?wgpu.WGPUTexture = null,
+    ao_view: ?wgpu.WGPUTextureView = null,
+    /// Light bleed, half resolution, ping-pong for the separable blur.
+    bleed_a: ?wgpu.WGPUTexture = null,
+    bleed_a_view: ?wgpu.WGPUTextureView = null,
+    bleed_b: ?wgpu.WGPUTexture = null,
+    bleed_b_view: ?wgpu.WGPUTextureView = null,
+    /// The resolved frame the post chain reads. A separate texture because a
+    /// resolve reads albedo while writing its result — one texture cannot be
+    /// both a sampled binding and a render attachment in the same pass.
+    lit: ?wgpu.WGPUTexture = null,
+    lit_view: ?wgpu.WGPUTextureView = null,
+    /// Bind groups for the three new passes, rebuilt with the target.
+    lit_ao_bind: ?wgpu.WGPUBindGroup = null,
+    lit_bleed_h_bind: ?wgpu.WGPUBindGroup = null,
+    lit_bleed_v_bind: ?wgpu.WGPUBindGroup = null,
+    lit_resolve_bind: ?wgpu.WGPUBindGroup = null,
     /// Bind groups that reference the views (recreated with the target).
     smaa_edge_bind: ?wgpu.WGPUBindGroup = null,
     smaa_weights_bind: ?wgpu.WGPUBindGroup = null,
@@ -260,6 +288,9 @@ const Offscreen = struct {
 
 pub const Backend = struct {
     allocator: std.mem.Allocator,
+    /// What the scene target clears to. The editor sets this to black at boot;
+    /// a game keeps the default (or sets its project's clear colour).
+    clear_color: [4]f32 = .{ 0.06, 0.07, 0.10, 1.0 },
     instance: wgpu.WGPUInstance,
         // M7: the light pass's own resources. One pipeline per blend mode, one
         // instance buffer, one uniform buffer, one shadow-map texture, one bind
@@ -305,11 +336,26 @@ pub const Backend = struct {
         /// enabled anything, and the number a profile is read against: four for
         /// bloom, one for fog or tonemap alone.
         post_passes: u32 = 0,
+        /// The new lighting model: one module, one bind group layout, three
+        /// pipelines (AO blur, bleed blur H/V share one shader, resolve). All
+        /// boot-time resources, like every other pipeline here.
+        lit_shader: wgpu.WGPUShaderModule = undefined,
+        lit_layout: wgpu.WGPUPipelineLayout = undefined,
+        lit_bgl: wgpu.WGPUBindGroupLayout = undefined,
+        lit_pipeline_ao: wgpu.WGPURenderPipeline = undefined,
+        lit_pipeline_blur_h: wgpu.WGPURenderPipeline = undefined,
+        lit_pipeline_blur_v: wgpu.WGPURenderPipeline = undefined,
+        lit_pipeline_resolve: wgpu.WGPURenderPipeline = undefined,
+        lit_uniform_buf: wgpu.WGPUBuffer = undefined,
+        lit_passes: u32 = 0,
         /// The offscreen target's LAYER view, which is what `item_cull_mask` is
         /// tested against. Null until a target exists, so the boot bind group
         /// carries a 1x1 placeholder instead — a bind group that names a view
         /// that does not exist yet is not a thing you can build.
         light_layer_view: ?wgpu.WGPUTextureView = null,
+        /// The normal attachment's view. Tracked beside the layer view because
+        /// the light bind group names both, and a resize replaces both at once.
+        light_normal_view: ?wgpu.WGPUTextureView = null,
         /// The layer texture view used in atlas bind groups for item_cull_mask.
         /// Updated when the offscreen target's layer view changes.
         layer_atlas_view: ?wgpu.WGPUTextureView = null,
@@ -366,6 +412,10 @@ pub const Backend = struct {
     /// frame. 65536 sprites = 2 MB, the ceiling of spec §4.
     sprite_instance_buf: wgpu.WGPUBuffer,
     sprite_instance_capacity: u32,
+    /// Boot-sized CPU scratch for the stable slot counting sort. Sorting by
+    /// atlas turns N alternating runs into at most 256 draws without a
+    /// comparison sort or a per-frame allocation.
+    sort_scratch: []render.SpriteInstance = &.{},
     sampler: wgpu.WGPUSampler,
     /// Fallback 1x1 white texture so a sprite with no atlas still draws.
     white_tex: wgpu.WGPUTexture,
@@ -429,7 +479,7 @@ pub const Backend = struct {
     // ── GPU timestamps ──────────────────────────────────────────────────────
     timestamps: bool = false,
     query_set: ?wgpu.WGPUQuerySet = null,
-    slots: [SLOTS]Slot = [_]Slot{.{}} ** SLOTS,
+    slots: [SLOTS]Slot = @as([SLOTS]Slot, @splat(.{})),
     /// GPU ns of the frame measured 2 frames ago (0 = nothing yet).
     gpu_ns_last: u64 = 0,
     gpu_pass_count: u32 = 0,
@@ -467,6 +517,8 @@ pub const Backend = struct {
     /// fog(8) + fog_color(16) + flags(16) + focus(8) + pad(8) + fade(16) =
     /// 112 bytes, then M14's tint(16) + tint_mode(16) = 144.
     const PostUniformBytes: u64 = 144; // 36 floats: PostParams incl. fade + tint
+    /// `lit.wgsl`'s Params: texel(8) + bleed(4) + ao(4) + ambient(16) = 32.
+    const LitUniformBytes: u64 = 32;
 
     const vtable = render.Renderer.VTable{
         .beginFrame = beginFrame,
@@ -479,6 +531,7 @@ pub const Backend = struct {
         .createOffscreenTarget = createOffscreenTarget,
         .destroyOffscreenTarget = destroyOffscreenTarget,
         .beginScene = beginScene,
+        .setClearColor = setClearColor,
         .endScene = endScene,
         .drawSprites = drawSprites,
         .gpuParticlesSimulate = gpuParticlesSimulate,
@@ -487,6 +540,7 @@ pub const Backend = struct {
         .createShadowMap = createShadowMap,
         .uploadShadowMap = uploadShadowMap,
         .setEnvironment = setEnvironment,
+        .resolveLighting = resolveLighting,
         .createTexture = createTexture,
         .destroyTexture = destroyTexture,
         .createAtlasManager = createAtlasManager,
@@ -512,6 +566,7 @@ pub const Backend = struct {
         .{ .label = "sprite.wgsl", .src = sprite_wgsl },
         .{ .label = "smaa.wgsl", .src = smaa_wgsl },
         .{ .label = "post.wgsl", .src = post_wgsl },
+        .{ .label = "lit.wgsl", .src = lit_wgsl },
         // M9: the GPU particle shaders. They are in the list because the list
         // is the gate: a WGSL file that does not compile is a mistake the
         // device catches, and the only place that catches it is here.
@@ -821,6 +876,8 @@ pub const Backend = struct {
             .size = @as(u64, options.max_sprites) * SpriteInstanceBytes,
         }) orelse return error.BufferCreationFailed;
         resources_created += 1;
+        const sort_scratch = allocator.alloc(render.SpriteInstance, options.max_sprites) catch
+            return error.OutOfMemory;
 
         // Filtering sampler (atlas textures are RGBA8, filterable).
         const sampler = wgpu.wgpuDeviceCreateSampler(device, &.{
@@ -1051,11 +1108,14 @@ pub const Backend = struct {
             // the quad's corners are turned in the vertex shader, which is the
             // only place that knows what a corner is.
             .{ .format = wgpu.VertexFormat_Float32, .offset = 32, .shaderLocation = 7 },
+            // The old pad byte, now the per-sprite normal strength. One byte is
+            // enough for 0..2 in 1/128 steps, and it keeps the stride at 36.
+            .{ .format = wgpu.VertexFormat_Uint8, .offset = 31, .shaderLocation = 8 },
         };
         const sprite_vlayout = wgpu.VertexBufferLayout{
             .stepMode = wgpu.VertexStepMode_Instance,
             .arrayStride = SpriteInstanceBytes,
-            .attributeCount = 8,
+            .attributeCount = 9,
             .attributes = &sprite_instance_attrs,
         };
 
@@ -1072,11 +1132,14 @@ pub const Backend = struct {
         const alpha_target = [_]wgpu.ColorTargetState{
             .{ .format = format, .blend = @ptrCast(&blend) },
             .{ .format = wgpu.TextureFormat_R8Unorm },
+            // The normal attachment REPLACES, like the layer: it is the topmost
+            // sprite's surface, not an accumulation of surfaces.
+            .{ .format = wgpu.TextureFormat_RGBA8Unorm },
         };
         const sprite_fragment_textured = wgpu.FragmentState{
             .module = sprite_shader,
             .entryPoint = wgpu.StringView.from("fs_main"),
-            .targetCount = 2,
+            .targetCount = 3,
             .targets = &alpha_target,
         };
         const sprite_pipeline_textured = wgpu.wgpuDeviceCreateRenderPipeline(device, &.{
@@ -1095,11 +1158,12 @@ pub const Backend = struct {
         const solid_target = [_]wgpu.ColorTargetState{
             .{ .format = format },
             .{ .format = wgpu.TextureFormat_R8Unorm },
+            .{ .format = wgpu.TextureFormat_RGBA8Unorm },
         };
         const sprite_fragment_solid = wgpu.FragmentState{
             .module = sprite_shader,
             .entryPoint = wgpu.StringView.from("fs_main_solid"),
-            .targetCount = 2,
+            .targetCount = 3,
             .targets = &solid_target,
         };
         const sprite_pipeline_solid = wgpu.wgpuDeviceCreateRenderPipeline(device, &.{
@@ -1146,6 +1210,16 @@ pub const Backend = struct {
                 .binding = 2,
                 .visibility = wgpu.ShaderStage_Fragment,
                 .buffer_type = 0, // BindingNotUsed: this entry is a texture
+                .texture_sampleType = wgpu.TextureSampleType_Float,
+                .texture_viewDimension = wgpu.TextureViewDimension_2D,
+            },
+            // The normal attachment written by the sprite pass. Integer pixel
+            // coordinates, so no sampler: the light's own clip position indexes
+            // it exactly like the layer target above.
+            .{
+                .binding = 3,
+                .visibility = wgpu.ShaderStage_Fragment,
+                .buffer_type = 0,
                 .texture_sampleType = wgpu.TextureSampleType_Float,
                 .texture_viewDimension = wgpu.TextureViewDimension_2D,
             },
@@ -1202,7 +1276,7 @@ pub const Backend = struct {
             .color = .{ .operation = wgpu.BlendOperation_Add, .srcFactor = wgpu.BlendFactor_One, .dstFactor = wgpu.BlendFactor_One },
             .alpha = .{ .operation = wgpu.BlendOperation_Add, .srcFactor = wgpu.BlendFactor_One, .dstFactor = wgpu.BlendFactor_One },
         };
-        var target = [_]wgpu.ColorTargetState{.{ .format = format, .blend = @ptrCast(&l_blend) }};
+        var target = [_]wgpu.ColorTargetState{.{ .format = wgpu.TextureFormat_RGBA16Float, .blend = @ptrCast(&l_blend) }};
         const l_frag = wgpu.FragmentState{
             .module = light_shader_mod,
             .entryPoint = wgpu.StringView.from("fs_main"),
@@ -1226,7 +1300,7 @@ pub const Backend = struct {
             .color = .{ .operation = wgpu.BlendOperation_ReverseSubtract, .srcFactor = wgpu.BlendFactor_One, .dstFactor = wgpu.BlendFactor_One },
             .alpha = .{ .operation = wgpu.BlendOperation_Add, .srcFactor = wgpu.BlendFactor_One, .dstFactor = wgpu.BlendFactor_One },
         };
-        target = [_]wgpu.ColorTargetState{.{ .format = format, .blend = @ptrCast(&l_blend) }};
+        target = [_]wgpu.ColorTargetState{.{ .format = wgpu.TextureFormat_RGBA16Float, .blend = @ptrCast(&l_blend) }};
         const l_frag_sub = wgpu.FragmentState{
             .module = light_shader_mod,
             .entryPoint = wgpu.StringView.from("fs_main"),
@@ -1252,7 +1326,7 @@ pub const Backend = struct {
             .color = .{ .operation = wgpu.BlendOperation_Add, .srcFactor = wgpu.BlendFactor_SrcAlpha, .dstFactor = wgpu.BlendFactor_OneMinusSrcAlpha },
             .alpha = .{ .operation = wgpu.BlendOperation_Add, .srcFactor = wgpu.BlendFactor_One, .dstFactor = wgpu.BlendFactor_OneMinusSrcAlpha },
         };
-        target = [_]wgpu.ColorTargetState{.{ .format = format, .blend = @ptrCast(&l_blend) }};
+        target = [_]wgpu.ColorTargetState{.{ .format = wgpu.TextureFormat_RGBA16Float, .blend = @ptrCast(&l_blend) }};
         const l_frag_mix = wgpu.FragmentState{
             .module = light_shader_mod,
             .entryPoint = wgpu.StringView.from("fs_main"),
@@ -1529,9 +1603,79 @@ pub const Backend = struct {
         const smaa_pipeline_copy = try createRenderPipeline(device, smaa_layout, smaa_shader, "smaa.copy", "fs_copy", &smaa_targets);
         resources_created += 1;
 
+        // ── The new lighting model ──────────────────────────────────────────
+        // One module, one layout, three pipelines. The two blurs differ only in
+        // their render-target format (R8 for AO, RGBA16F for light bleed), and
+        // the resolve writes the swapchain format so the post chain can read it
+        // without a conversion pass.
+        const lit_shader = try createShader(device, lit_wgsl, "lit.wgsl");
+        resources_created += 1;
+        const lit_bgl = try createBindGroupLayout(device, &[_]wgpu.BindGroupLayoutEntry{
+            .{
+                .binding = 0,
+                .visibility = wgpu.ShaderStage_Fragment,
+                .buffer_type = wgpu.BufferBindingType_Uniform,
+                .buffer_minBindingSize = LitUniformBytes,
+            },
+            .{
+                .binding = 1,
+                .visibility = wgpu.ShaderStage_Fragment,
+                .buffer_type = 0,
+                .texture_sampleType = wgpu.TextureSampleType_Float,
+                .texture_viewDimension = wgpu.TextureViewDimension_2D,
+            },
+            .{
+                .binding = 2,
+                .visibility = wgpu.ShaderStage_Fragment,
+                .buffer_type = 0,
+                .sampler_type = wgpu.SamplerBindingType_Filtering,
+            },
+            .{
+                .binding = 3,
+                .visibility = wgpu.ShaderStage_Fragment,
+                .buffer_type = 0,
+                .texture_sampleType = wgpu.TextureSampleType_Float,
+                .texture_viewDimension = wgpu.TextureViewDimension_2D,
+            },
+            .{
+                .binding = 4,
+                .visibility = wgpu.ShaderStage_Fragment,
+                .buffer_type = 0,
+                .texture_sampleType = wgpu.TextureSampleType_Float,
+                .texture_viewDimension = wgpu.TextureViewDimension_2D,
+            },
+            .{
+                .binding = 5,
+                .visibility = wgpu.ShaderStage_Fragment,
+                .buffer_type = 0,
+                .texture_sampleType = wgpu.TextureSampleType_Float,
+                .texture_viewDimension = wgpu.TextureViewDimension_2D,
+            },
+        }, "lit.bgl");
+        resources_created += 1;
+        const lit_layout = try createPipelineLayout(device, &[_]wgpu.WGPUBindGroupLayout{lit_bgl}, "lit.layout");
+        resources_created += 1;
+        const ao_target = [_]wgpu.ColorTargetState{.{ .format = wgpu.TextureFormat_R8Unorm }};
+        const bleed_target = [_]wgpu.ColorTargetState{.{ .format = wgpu.TextureFormat_RGBA16Float }};
+        const lit_target = [_]wgpu.ColorTargetState{.{ .format = format }};
+        const lit_pipeline_ao = try createRenderPipeline(device, lit_layout, lit_shader, "lit.ao", "fs_blur_h", &ao_target);
+        resources_created += 1;
+        const lit_pipeline_bleed_h = try createRenderPipeline(device, lit_layout, lit_shader, "lit.bleed.h", "fs_blur_h", &bleed_target);
+        resources_created += 1;
+        const lit_pipeline_bleed_v = try createRenderPipeline(device, lit_layout, lit_shader, "lit.bleed.v", "fs_blur_v", &bleed_target);
+        resources_created += 1;
+        const lit_pipeline_resolve = try createRenderPipeline(device, lit_layout, lit_shader, "lit.resolve", "fs_resolve", &lit_target);
+        resources_created += 1;
+        const lit_uniform_buf = wgpu.wgpuDeviceCreateBuffer(device, &.{
+            .label = wgpu.StringView.from("lit.params"),
+            .usage = wgpu.BufferUsage_Uniform | wgpu.BufferUsage_CopyDst,
+            .size = LitUniformBytes,
+        }) orelse return error.BufferCreationFailed;
+        resources_created += 1;
+
         // ── Assemble ────────────────────────────────────────────────────────
         const self = try allocator.create(Backend);
-        var slots = [_]Slot{.{}} ** SLOTS;
+        var slots = @as([SLOTS]Slot, @splat(.{}));
         var query_set_made: ?wgpu.WGPUQuerySet = null;
         if (timestamps) blk: {
             const query_set = wgpu.wgpuDeviceCreateQuerySet(device, &.{
@@ -1630,6 +1774,7 @@ pub const Backend = struct {
             .sprite_uniform_buf = sprite_uniform_buf,
             .sprite_instance_buf = sprite_instance_buf,
             .sprite_instance_capacity = options.max_sprites,
+            .sort_scratch = sort_scratch,
             .sampler = sampler,
             .white_tex = white_tex,
             .white_view = white_view,
@@ -1647,6 +1792,14 @@ pub const Backend = struct {
             .post_pipeline_composite = post_pipelines[3],
             .post_pipeline_copy = post_pipelines[4],
             .post_uniform_buf = post_uniform_buf,
+            .lit_shader = lit_shader,
+            .lit_layout = lit_layout,
+            .lit_bgl = lit_bgl,
+            .lit_pipeline_ao = lit_pipeline_ao,
+            .lit_pipeline_blur_h = lit_pipeline_bleed_h,
+            .lit_pipeline_blur_v = lit_pipeline_bleed_v,
+            .lit_pipeline_resolve = lit_pipeline_resolve,
+            .lit_uniform_buf = lit_uniform_buf,
             .smaa_layout = smaa_layout,
             .smaa_pipeline_edge = smaa_pipeline_edge,
             .smaa_pipeline_weights = smaa_pipeline_weights,
@@ -2057,6 +2210,10 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
         releaseBind(&o.post_blur_h_bind);
         releaseBind(&o.post_blur_v_bind);
         releaseBind(&o.post_composite_bind);
+        releaseBind(&o.lit_ao_bind);
+        releaseBind(&o.lit_bleed_h_bind);
+        releaseBind(&o.lit_bleed_v_bind);
+        releaseBind(&o.lit_resolve_bind);
         if (o.smaa_post_edge_bind) |b| wgpu.wgpuBindGroupRelease(b);
         if (o.smaa_post_blend_bind) |b| wgpu.wgpuBindGroupRelease(b);
         releaseView(&o.color_view);
@@ -2075,6 +2232,18 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
         releaseTexture(&o.bloom_a);
         releaseView(&o.bloom_b_view);
         releaseTexture(&o.bloom_b);
+        releaseView(&o.normal_view);
+        releaseTexture(&o.normal);
+        releaseView(&o.light_view);
+        releaseTexture(&o.light);
+        releaseView(&o.ao_view);
+        releaseTexture(&o.ao);
+        releaseView(&o.bleed_a_view);
+        releaseTexture(&o.bleed_a);
+        releaseView(&o.bleed_b_view);
+        releaseTexture(&o.bleed_b);
+        releaseView(&o.lit_view);
+        releaseTexture(&o.lit);
         self.allocator.destroy(o);
     }
 
@@ -2130,7 +2299,7 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
         };
         o.layer_view = wgpu.wgpuTextureCreateView(o.layer.?, null).?;
         // The layer texture view is used in atlas bind groups for item_cull_mask.
-        // Set it here so rebuildAtlasBindGroups can use it.
+        // The layer target belongs to the light pass; keep the view for it.
         self.layer_atlas_view = o.layer_view;
 
         // Depth/stencil: the editor's gizmos and M7's 2D shadows need it, and
@@ -2216,6 +2385,127 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
             }
         }
 
+        // ── The new lighting model's targets ────────────────────────────────
+        // All created HERE, with the target, so a resize costs one rebuild and
+        // a frame never creates a GPU object (spec §3.6).
+        o.normal = wgpu.wgpuDeviceCreateTexture(self.device, &.{
+            .label = wgpu.StringView.from("offscreen.normal"),
+            .usage = wgpu.TextureUsage_RenderAttachment | wgpu.TextureUsage_TextureBinding,
+            .dimension = wgpu.TextureDimension_2D,
+            .size = .{ .width = w, .height = h },
+            .format = wgpu.TextureFormat_RGBA8Unorm,
+        }) orelse {
+            self.destroyOffscreen(o);
+            return no_target;
+        };
+        o.normal_view = wgpu.wgpuTextureCreateView(o.normal.?, null).?;
+        // RGBA16F, not the swapchain format: additive lights can exceed 1 and
+        // clipping them here would make the bleed blur scatter a clipped field.
+        o.light = wgpu.wgpuDeviceCreateTexture(self.device, &.{
+            .label = wgpu.StringView.from("offscreen.light"),
+            .usage = wgpu.TextureUsage_RenderAttachment | wgpu.TextureUsage_TextureBinding,
+            .dimension = wgpu.TextureDimension_2D,
+            .size = .{ .width = w, .height = h },
+            .format = wgpu.TextureFormat_RGBA16Float,
+        }) orelse {
+            self.destroyOffscreen(o);
+            return no_target;
+        };
+        o.light_view = wgpu.wgpuTextureCreateView(o.light.?, null).?;
+        o.ao = wgpu.wgpuDeviceCreateTexture(self.device, &.{
+            .label = wgpu.StringView.from("offscreen.ao"),
+            .usage = wgpu.TextureUsage_RenderAttachment | wgpu.TextureUsage_TextureBinding,
+            .dimension = wgpu.TextureDimension_2D,
+            .size = .{ .width = bw, .height = bh },
+            .format = wgpu.TextureFormat_R8Unorm,
+        }) orelse {
+            self.destroyOffscreen(o);
+            return no_target;
+        };
+        o.ao_view = wgpu.wgpuTextureCreateView(o.ao.?, null).?;
+        inline for (.{ "a", "b" }) |which| {
+            const tex = wgpu.wgpuDeviceCreateTexture(self.device, &.{
+                .label = if (comptime std.mem.eql(u8, which, "a"))
+                    wgpu.StringView.from("offscreen.bleed.a")
+                else
+                    wgpu.StringView.from("offscreen.bleed.b"),
+                .usage = wgpu.TextureUsage_RenderAttachment | wgpu.TextureUsage_TextureBinding,
+                .dimension = wgpu.TextureDimension_2D,
+                .size = .{ .width = bw, .height = bh },
+                .format = wgpu.TextureFormat_RGBA16Float,
+            }) orelse {
+                self.destroyOffscreen(o);
+                return no_target;
+            };
+            const view = wgpu.wgpuTextureCreateView(tex, null).?;
+            if (comptime std.mem.eql(u8, which, "a")) {
+                o.bleed_a = tex;
+                o.bleed_a_view = view;
+            } else {
+                o.bleed_b = tex;
+                o.bleed_b_view = view;
+            }
+        }
+        o.lit = wgpu.wgpuDeviceCreateTexture(self.device, &.{
+            .label = wgpu.StringView.from("offscreen.lit"),
+            .usage = wgpu.TextureUsage_RenderAttachment | wgpu.TextureUsage_TextureBinding,
+            .dimension = wgpu.TextureDimension_2D,
+            .size = .{ .width = w, .height = h },
+            .format = self.format,
+        }) orelse {
+            self.destroyOffscreen(o);
+            return no_target;
+        };
+        o.lit_view = wgpu.wgpuTextureCreateView(o.lit.?, null).?;
+
+        // Four bind groups, all naming the same six-slot layout. The rule is
+        // the same as post's: never bind the view a pass is about to write.
+        // Unused slots point at the 1x1 white texture instead.
+        o.lit_ao_bind = createBindGroup(self.device, self.lit_bgl, &[_]wgpu.BindGroupEntry{
+            .{ .binding = 0, .buffer = self.lit_uniform_buf, .offset = 0, .size = LitUniformBytes },
+            .{ .binding = 1, .textureView = o.normal_view },
+            .{ .binding = 2, .sampler = @ptrCast(self.sampler) },
+            .{ .binding = 3, .textureView = o.light_view },
+            .{ .binding = 4, .textureView = self.white_view },
+            .{ .binding = 5, .textureView = self.white_view },
+        }, "lit.ao.bg") catch {
+            self.destroyOffscreen(o);
+            return no_target;
+        };
+        o.lit_bleed_h_bind = createBindGroup(self.device, self.lit_bgl, &[_]wgpu.BindGroupEntry{
+            .{ .binding = 0, .buffer = self.lit_uniform_buf, .offset = 0, .size = LitUniformBytes },
+            .{ .binding = 1, .textureView = o.light_view },
+            .{ .binding = 2, .sampler = @ptrCast(self.sampler) },
+            .{ .binding = 3, .textureView = o.light_view },
+            .{ .binding = 4, .textureView = self.white_view },
+            .{ .binding = 5, .textureView = o.ao_view },
+        }, "lit.bleed.h.bg") catch {
+            self.destroyOffscreen(o);
+            return no_target;
+        };
+        o.lit_bleed_v_bind = createBindGroup(self.device, self.lit_bgl, &[_]wgpu.BindGroupEntry{
+            .{ .binding = 0, .buffer = self.lit_uniform_buf, .offset = 0, .size = LitUniformBytes },
+            .{ .binding = 1, .textureView = o.bleed_a_view },
+            .{ .binding = 2, .sampler = @ptrCast(self.sampler) },
+            .{ .binding = 3, .textureView = o.light_view },
+            .{ .binding = 4, .textureView = self.white_view },
+            .{ .binding = 5, .textureView = o.ao_view },
+        }, "lit.bleed.v.bg") catch {
+            self.destroyOffscreen(o);
+            return no_target;
+        };
+        o.lit_resolve_bind = createBindGroup(self.device, self.lit_bgl, &[_]wgpu.BindGroupEntry{
+            .{ .binding = 0, .buffer = self.lit_uniform_buf, .offset = 0, .size = LitUniformBytes },
+            .{ .binding = 1, .textureView = o.color_view },
+            .{ .binding = 2, .sampler = @ptrCast(self.sampler) },
+            .{ .binding = 3, .textureView = o.light_view },
+            .{ .binding = 4, .textureView = o.bleed_b_view },
+            .{ .binding = 5, .textureView = o.ao_view },
+        }, "lit.resolve.bg") catch {
+            self.destroyOffscreen(o);
+            return no_target;
+        };
+
         // The four post bind groups. Every one binds the SAME layout, and each
         // names a `bloom_tex` even where the shader does not read it -- a layout
         // that made that slot conditional would need four layouts and four
@@ -2226,7 +2516,7 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
         // every backend, it is undefined behaviour and a frame of garbage.
         o.post_bright_bind = createBindGroup(self.device, self.post_bgl, &[_]wgpu.BindGroupEntry{
             .{ .binding = 0, .buffer = self.post_uniform_buf, .offset = 0, .size = PostUniformBytes },
-            .{ .binding = 1, .textureView = o.color_view },
+            .{ .binding = 1, .textureView = o.lit_view },
             .{ .binding = 2, .sampler = @ptrCast(self.sampler) },
             .{ .binding = 3, .textureView = o.bloom_a_view },
         }, "post.bright.bg") catch {
@@ -2253,7 +2543,7 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
         };
         o.post_composite_bind = createBindGroup(self.device, self.post_bgl, &[_]wgpu.BindGroupEntry{
             .{ .binding = 0, .buffer = self.post_uniform_buf, .offset = 0, .size = PostUniformBytes },
-            .{ .binding = 1, .textureView = o.color_view },
+            .{ .binding = 1, .textureView = o.lit_view },
             .{ .binding = 2, .sampler = @ptrCast(self.sampler) },
             .{ .binding = 3, .textureView = o.bloom_a_view },
         }, "post.composite.bg") catch {
@@ -2265,7 +2555,7 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
         // three; only the views differ. Created once with the target, never
         // inside a frame (spec §3.6).
         o.smaa_edge_bind = createBindGroup(self.device, self.smaa_bgl, &[_]wgpu.BindGroupEntry{
-            .{ .binding = 0, .textureView = o.color_view },
+            .{ .binding = 0, .textureView = o.lit_view },
             .{ .binding = 1, .sampler = @ptrCast(self.sampler) },
             .{ .binding = 2, .buffer = self.smaa_uniform_buf, .offset = 0, .size = SmaaUniformBytes },
             .{ .binding = 3, .textureView = o.weights_view },
@@ -2287,7 +2577,7 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
             return no_target;
         };
         o.smaa_blend_bind = createBindGroup(self.device, self.smaa_bgl, &[_]wgpu.BindGroupEntry{
-            .{ .binding = 0, .textureView = o.color_view },
+            .{ .binding = 0, .textureView = o.lit_view },
             .{ .binding = 1, .sampler = @ptrCast(self.sampler) },
             .{ .binding = 2, .buffer = self.smaa_blend_uniform_buf, .offset = 0, .size = SmaaUniformBytes },
             .{ .binding = 3, .textureView = o.weights_view },
@@ -2311,6 +2601,11 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
         self.offscreen = null;
     }
 
+    fn setClearColor(ptr: *anyopaque, rgba: [4]f32) void {
+        const self: *Backend = @ptrCast(@alignCast(ptr));
+        self.clear_color = rgba;
+    }
+
     fn beginScene(ptr: *anyopaque, target: render.OffscreenTarget, camera: render.Camera) void {
         const self: *Backend = @ptrCast(@alignCast(ptr));
         const o: *Offscreen = @ptrCast(@alignCast(target.handle orelse return));
@@ -2322,13 +2617,17 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
         // Done HERE rather than in `createOffscreenTarget` because the light
         // bind group is built before any target exists, and rebuilding it on a
         // target swap is the only moment the view it names can change.
-        if (self.light_layer_view == null or !sameView(self.light_layer_view, o.layer_view)) {
+        if (self.light_layer_view == null or !sameView(self.light_layer_view, o.layer_view) or
+            self.light_normal_view == null or !sameView(self.light_normal_view, o.normal_view))
+        {
             self.light_layer_view = o.layer_view;
+            self.light_normal_view = o.normal_view;
             self.rebuildLightBindGroup() catch {};
         }
 
-        // Also rebuild atlas bind groups if the layer view changed, so sprites
-        // use the correct layer texture for item_cull_mask.
+        // Keep the layer view for the light pass, and refresh atlas bind
+        // groups when the target changes. The sprite shader no longer samples
+        // that view, so this is a bookkeeping refresh, not a dependency.
         if (self.layer_atlas_view == null or !sameView(self.layer_atlas_view, o.layer_view)) {
             self.layer_atlas_view = o.layer_view;
             self.rebuildAtlasBindGroups() catch {};
@@ -2436,8 +2735,11 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
         // of the screen, which is what zeros read as.
         p[20] = self.focus_x;
         p[21] = self.focus_y;
-        p[22] = 0;
-        p[23] = 0;
+        // grade: vec2f @ 88 — vignette and chromatic aberration. Both are
+        // branch-disabled in the shader at zero, so an ungraded scene pays no
+        // extra samples at all.
+        p[22] = env.vignette;
+        p[23] = env.chromatic;
         // fade: vec4f @ 96 — M9's scene-transition curtain. The amount is in the
         // alpha, and a zero amount must NOT be the reason a post pass runs:
         // `postActive` tests the same field for the same reason.
@@ -2453,7 +2755,9 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
         // tint_mode: vec4f @ 128 — x is the mix (0 off, 1 multiply, 2 add,
         // 3 alpha); yzw spare, present so the struct stays 16-aligned.
         p[32] = @floatFromInt(env.tint_mode);
-        p[33] = 0;
+        // y = film grain, z/w spare. Grain runs AFTER tonemap and tint so the
+        // noise is not itself tone-mapped into a coloured pattern.
+        p[33] = env.grain;
         p[34] = 0;
         p[35] = 0;
         wgpu.wgpuQueueWriteBuffer(self.queue, self.post_uniform_buf, 0, &p, PostUniformBytes);
@@ -2469,7 +2773,8 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
     fn postActive(self: *const Backend) bool {
         const e = self.environment;
         return e.tonemap or e.bloom_intensity > 0 or e.fog[1] > e.fog[0] or
-            e.fade_color[3] > 0 or (e.tint_mode != 0 and e.tint_color[3] > 0);
+            e.fade_color[3] > 0 or (e.tint_mode != 0 and e.tint_color[3] > 0) or
+            e.vignette > 0 or e.grain > 0 or e.chromatic > 0;
     }
 
     /// Writes the light pass's `Globals`. 128 bytes, fixed, every `beginScene`.
@@ -2523,10 +2828,13 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
         // is the frame, not `color`. Getting that backwards is not a crash —
         // it is bloom and fog that render perfectly and are then thrown away
         // by a resolve that copied the pre-post image to the screen.
+        // The post chain reads the RESOLVED frame, not raw albedo. Getting this
+        // backwards is not a crash — bloom and fog render perfectly and are then
+        // thrown away by a blit of the pre-light image.
         const source_view = if (self.postActive())
-            (self.runPost(encoder, o) orelse o.color_view.?)
+            (self.runPost(encoder, o) orelse o.lit_view.?)
         else
-            o.color_view.?;
+            o.lit_view.?;
 
         if (enable_smaa and self.smaa_enabled) {
             self.runSmaa(encoder, o, surface_view, &texture, source_view);
@@ -2604,8 +2912,8 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
         // `smaa_edge_bind` and `smaa_blend_bind` name `o.color_view` at slot 0,
         // so a run against the post output needs its own groups -- see
         // `smaaBindFor`, which picks between them by view identity.
-        const edge_bind = self.smaaBindFor(o, o.smaa_edge_bind.?, o.color_view.?, src_view);
-        const blend_bind = self.smaaBindFor(o, o.smaa_blend_bind.?, o.color_view.?, src_view);
+        const edge_bind = self.smaaBindFor(o, o.smaa_edge_bind.?, o.lit_view.?, src_view);
+        const blend_bind = self.smaaBindFor(o, o.smaa_blend_bind.?, o.lit_view.?, src_view);
         const threshold: f32 = switch (self.smaa_quality) {
             .Low => 0.05,
             .Medium => 0.10,
@@ -2856,7 +3164,7 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
         // The blit reads whichever view the post pass produced. Binding the raw
         // scene unconditionally is the bug that makes bloom and fog render
         // correctly into a texture nobody ever looks at.
-        const blend_bind = self.smaaBindFor(o, o.smaa_blend_bind.?, o.color_view.?, src_view);
+        const blend_bind = self.smaaBindFor(o, o.smaa_blend_bind.?, o.lit_view.?, src_view);
         self.smaaPass(encoder, self.smaa_pipeline_copy, blend_bind, dst_view, 0);
     }
 
@@ -2901,12 +3209,12 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
 
         var timestamp_writes = self.timestampWrites();
         const color_attachment = wgpu.RenderPassColorAttachment{
-            .view = o.color_view.?,
-            // Load, not Clear: the sprites are already in the target and the
-            // light pass adds to them. Clearing here would erase the scene.
-            .loadOp = wgpu.LoadOp_Load,
+            // Lights accumulate into their OWN buffer now. Clearing it is right:
+            // the albedo is untouched and the ambient is added at resolve time.
+            .view = o.light_view.?,
+            .loadOp = wgpu.LoadOp_Clear,
             .storeOp = wgpu.StoreOp_Store,
-            .clearValue = .{ .r = 0.0, .g = 0.0, .b = 0.0, .a = 1.0 },
+            .clearValue = .{ .r = 0.0, .g = 0.0, .b = 0.0, .a = 0.0 },
         };
         var pass_desc = wgpu.RenderPassDescriptor{
             .colorAttachmentCount = 1,
@@ -3015,30 +3323,35 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
         return @intFromPtr(a.?) == @intFromPtr(b.?);
     }
 
-    /// Rebuilds the light pass's bind group from the CURRENT shadow and GI views.
+    /// Rebuilds the light pass's bind group from the CURRENT shadow, layer and
+    /// normal views.
     ///
-    /// One function, because both views can change and getting the pairing wrong
-    /// in either direction is the same bug: a bind group naming a released view
-    /// (a use-after-free) or one naming the 1x1 GI placeholder forever (GI that
+    /// One function, because all three views can change and getting the pairing
+    /// wrong is the same bug: a bind group naming a released view (a
+    /// use-after-free) or one naming a placeholder forever (a feature that
     /// silently never arrives).
     fn rebuildLightBindGroup(self: *Backend) !void {
         const shadow = self.light_shadow_view orelse return error.NoShadowMap;
         const layer = self.light_layer_view orelse return error.NoLayerTarget;
+        // The boot bind group is built before any offscreen target exists, so a
+        // 1x1 flat normal stands in until beginScene rebuilds it.
+        const normal = if (self.scene_target) |o| (o.normal_view orelse self.white_view) else self.white_view;
         wgpu.wgpuBindGroupRelease(self.light_bind_group);
         self.light_bind_group = try createBindGroup(self.device, self.light_bgl, &[_]wgpu.BindGroupEntry{
             .{ .binding = 0, .buffer = self.light_uniform_buf, .offset = 0, .size = LightUniformBytes },
             .{ .binding = 1, .textureView = shadow },
             .{ .binding = 2, .textureView = layer },
+            .{ .binding = 3, .textureView = normal },
         }, "light.bind");
     }
 
-    /// Rebuilds all atlas bind groups with the current layer texture view.
+    /// Rebuilds all atlas bind groups after a texture change.
     ///
-    /// Called when the offscreen target's layer view changes (e.g. on resize).
-    /// The atlas bind groups need the layer texture view at binding 3 for
-    /// item_cull_mask in the sprite shader.
+    /// The sprite layout has three bindings (globals, atlas, sampler) — the
+    /// layer view used to be a fourth one for `item_cull_mask`, but the sprite
+    /// shader no longer declares it, and neither this rebuild nor the upload
+    /// path should require a layer target just to bind an atlas.
     fn rebuildAtlasBindGroups(self: *Backend) !void {
-        const layer = self.layer_atlas_view orelse return error.NoLayerTarget;
         // The list is a slot array (`?AtlasTexture`): a destroyed slot is null,
         // and the old bind group of a LIVE one is released before it is replaced,
         // which is what keeps a resize from leaking one bind group per atlas.
@@ -3049,7 +3362,6 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
                     .{ .binding = 0, .buffer = self.sprite_uniform_buf, .offset = 0, .size = SpriteUniformBytes },
                     .{ .binding = 1, .textureView = atlas.view },
                     .{ .binding = 2, .sampler = @ptrCast(self.sampler) },
-                    .{ .binding = 3, .textureView = layer },
                 }, "atlas.bg");
             }
         }
@@ -3076,6 +3388,59 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
         wgpu.wgpuQueueWriteTexture(self.queue, &dst, data.ptr, data.len, &layout, &size);
     }
 
+    /// Writes `lit.wgsl`'s 32-byte Params. The texel size is the SOURCE's: the
+    /// bleed passes read a full-res light buffer first and a half-res one
+    /// second, so one uniform cannot serve both — it is rewritten between the
+    /// two passes, which is a queue write, not a GPU object creation.
+    fn writeLitParams(self: *Backend, w: u32, h: u32) void {
+        const env = self.environment;
+        const p: [8]f32 = .{
+            1.0 / @as(f32, @floatFromInt(@max(1, w))),
+            1.0 / @as(f32, @floatFromInt(@max(1, h))),
+            env.bleed,
+            env.ao_strength,
+            env.ambient[0],
+            env.ambient[1],
+            env.ambient[2],
+            env.ambient[3],
+        };
+        wgpu.wgpuQueueWriteBuffer(self.queue, self.lit_uniform_buf, 0, &p, LitUniformBytes);
+        self.stats_data.upload_bytes += LitUniformBytes;
+    }
+
+    /// AO blur → light bleed blur → resolve, in that order and in ONE encoder.
+    /// A zero dial skips its pass inside here rather than at the call site, so
+    /// every backend agrees on what "off" costs.
+    fn resolveLighting(ptr: *anyopaque) void {
+        const self: *Backend = @ptrCast(@alignCast(ptr));
+        const o = self.scene_target orelse return;
+        const env = self.environment;
+        const encoder = wgpu.wgpuDeviceCreateCommandEncoder(self.device, null) orelse return;
+        defer wgpu.wgpuCommandEncoderRelease(encoder);
+
+        var passes: u32 = 0;
+        if (env.ao_strength > 0) {
+            self.writeLitParams(o.width, o.height);
+            self.smaaPass(encoder, self.lit_pipeline_ao, o.lit_ao_bind.?, o.ao_view.?, 0);
+            passes += 1;
+        }
+        if (env.bleed > 0) {
+            self.writeLitParams(o.width, o.height);
+            self.smaaPass(encoder, self.lit_pipeline_blur_h, o.lit_bleed_h_bind.?, o.bleed_a_view.?, 0);
+            self.writeLitParams(@max(1, o.width / 2), @max(1, o.height / 2));
+            self.smaaPass(encoder, self.lit_pipeline_blur_v, o.lit_bleed_v_bind.?, o.bleed_b_view.?, 0);
+            passes += 2;
+        }
+        self.writeLitParams(o.width, o.height);
+        self.smaaPass(encoder, self.lit_pipeline_resolve, o.lit_resolve_bind.?, o.lit_view.?, 0);
+        passes += 1;
+        self.lit_passes = passes;
+
+        const cmd = wgpu.wgpuCommandEncoderFinish(encoder, null) orelse return;
+        defer wgpu.wgpuCommandBufferRelease(cmd);
+        wgpu.wgpuQueueSubmit(self.queue, 1, @ptrCast(&cmd));
+    }
+
     fn setEnvironment(ptr: *anyopaque, env: render.SceneEnvironment) void {
         const self: *Backend = @ptrCast(@alignCast(ptr));
         self.environment = env;
@@ -3100,8 +3465,38 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
             });
             return;
         }
+        // Stable counting sort BY LAYER FIRST, then by atlas slot inside each
+        // layer. A global slot sort would have made overlapping sprites repaint
+        // in atlas order: a floor in slot 0 could cover a player in slot 3 even
+        // when the player's layer is higher. Layer order is the contract (the
+        // renderer's painter's order and the editor's pick rule both use it),
+        // and slot order is only a batching optimisation WITHIN a layer.
+        // Source is the caller's const slice; destination is boot-owned scratch.
+        var group_start: usize = 0;
+        while (group_start < count) {
+            const layer = instances[group_start].layer;
+            var group_end = group_start + 1;
+            while (group_end < count and instances[group_end].layer == layer) : (group_end += 1) {}
+
+            var slot_counts: [256]u32 = @splat(0);
+            for (instances[group_start..group_end]) |inst| slot_counts[inst.slot] += 1;
+            var offset: u32 = @intCast(group_start);
+            for (&slot_counts) |*c| {
+                const v = c.*;
+                c.* = offset;
+                offset += v;
+            }
+            for (instances[group_start..group_end]) |inst| {
+                const at = slot_counts[inst.slot];
+                slot_counts[inst.slot] += 1;
+                self.sort_scratch[at] = inst;
+            }
+            group_start = group_end;
+        }
+        const ordered = self.sort_scratch[0..count];
+
         const bytes = @as(usize, count) * SpriteInstanceBytes;
-        wgpu.wgpuQueueWriteBuffer(self.queue, self.sprite_instance_buf, 0, instances.ptr, bytes);
+        wgpu.wgpuQueueWriteBuffer(self.queue, self.sprite_instance_buf, 0, ordered.ptr, bytes);
         self.stats_data.upload_bytes += bytes;
 
         const encoder = wgpu.wgpuDeviceCreateCommandEncoder(self.device, null) orelse return;
@@ -3112,7 +3507,12 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
             .view = o.color_view.?,
             .loadOp = wgpu.LoadOp_Clear,
             .storeOp = wgpu.StoreOp_Store,
-            .clearValue = .{ .r = 0.06, .g = 0.07, .b = 0.10, .a = 1.0 },
+            .clearValue = .{
+                .r = self.clear_color[0],
+                .g = self.clear_color[1],
+                .b = self.clear_color[2],
+                .a = self.clear_color[3],
+            },
         };
         // The layer target, cleared to the WILDCARD. Every pixel with no sprite
         // on it therefore reads as "lit by every light", which is what a layer
@@ -3125,9 +3525,18 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
             .storeOp = wgpu.StoreOp_Store,
             .clearValue = .{ .r = 1.0, .g = 0.0, .b = 0.0, .a = 1.0 },
         };
-        const attachments = [_]wgpu.RenderPassColorAttachment{ color_attachment, layer_attachment };
+        // Normal attachment: cleared to a flat normal with zero strength. The
+        // sprite pass replaces it wherever a sprite covers a pixel, so the
+        // clear value is also the answer for the empty background.
+        const normal_attachment = wgpu.RenderPassColorAttachment{
+            .view = o.normal_view.?,
+            .loadOp = wgpu.LoadOp_Clear,
+            .storeOp = wgpu.StoreOp_Store,
+            .clearValue = .{ .r = 0.5, .g = 0.5, .b = 0.0, .a = 0.0 },
+        };
+        const attachments = [_]wgpu.RenderPassColorAttachment{ color_attachment, layer_attachment, normal_attachment };
         var pass_desc = wgpu.RenderPassDescriptor{
-            .colorAttachmentCount = 2,
+            .colorAttachmentCount = 3,
             .colorAttachments = @ptrCast(&attachments),
         };
         if (timestamp_writes) |*tw| pass_desc.timestampWrites = tw;
@@ -3142,7 +3551,7 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
         var current: ?u8 = null;
         var run_start: u32 = 0;
         while (i < count) : (i += 1) {
-            const slot = instances[i].slot;
+            const slot = ordered[i].slot;
             if (current == null) {
                 current = slot;
                 run_start = i;
@@ -3309,7 +3718,6 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
             .{ .binding = 0, .buffer = self.sprite_uniform_buf, .offset = 0, .size = SpriteUniformBytes },
             .{ .binding = 1, .textureView = view },
             .{ .binding = 2, .sampler = @ptrCast(self.sampler) },
-            .{ .binding = 3, .textureView = self.layer_atlas_view orelse return null },
         }, "atlas.bg") catch {
             wgpu.wgpuTextureViewRelease(view);
             wgpu.wgpuTextureRelease(texture);
@@ -3513,6 +3921,7 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
                 wgpu.wgpuTextureRelease(a.texture);
             }
         }
+        self.allocator.free(self.sort_scratch);
         self.atlases.deinit(self.atlas_allocator);
         // The packers own their page pixels, and the managers own the paths
         // they interned: both are released with the backend, not with the
@@ -3568,6 +3977,15 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
         wgpu.wgpuShaderModuleRelease(self.smaa_shader);
         wgpu.wgpuBufferRelease(self.smaa_uniform_buf);
         wgpu.wgpuBufferRelease(self.smaa_blend_uniform_buf);
+        // M7-new: the resolve chain.
+        wgpu.wgpuRenderPipelineRelease(self.lit_pipeline_ao);
+        wgpu.wgpuRenderPipelineRelease(self.lit_pipeline_blur_h);
+        wgpu.wgpuRenderPipelineRelease(self.lit_pipeline_blur_v);
+        wgpu.wgpuRenderPipelineRelease(self.lit_pipeline_resolve);
+        wgpu.wgpuPipelineLayoutRelease(self.lit_layout);
+        wgpu.wgpuBindGroupLayoutRelease(self.lit_bgl);
+        wgpu.wgpuBufferRelease(self.lit_uniform_buf);
+        wgpu.wgpuShaderModuleRelease(self.lit_shader);
         wgpu.wgpuSurfaceRelease(self.surface);
         wgpu.wgpuQueueRelease(self.queue);
         wgpu.wgpuDeviceRelease(self.device);
