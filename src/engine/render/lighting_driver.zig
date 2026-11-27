@@ -115,6 +115,26 @@ pub const Driver = struct {
     /// `0` means "not configured", and the driver's own default applies.
     shadow_resolution: u32 = 0,
 
+    /// The "looks like global illumination" dials. Kept on the driver and not
+    /// in `Lighting` because they are scene-wide LOOK settings, while `Lighting`
+    /// is the CPU simulation (gather, mask, sweep). A config apply writes all
+    /// four at once — see `applyLightingConfig` — because a bounce without an
+    /// ambient floor is a scene with black shadows.
+    bounce_intensity: f32 = 0,
+    bounce_tint: [3]f32 = .{ 1, 1, 1 },
+    bleed: f32 = 0,
+    ao_strength: f32 = 0,
+    normal_strength: f32 = 1,
+
+    /// Whether the quality tier follows the measured sweep cost. On by default:
+    /// a top-down world with a moving camera should not fall below 60 fps just
+    /// because an author left the shadow map at 1024, and nobody can watch a
+    /// profiler while playing. The tier still has a manual override through
+    /// `setQuality`, which clears this flag.
+    auto_quality: bool = true,
+    slow_frames: u32 = 0,
+    fast_frames: u32 = 0,
+
     /// The scene this driver last saw.
     ///
     /// Borrowed, and only between an `update` and the next one — the same
@@ -258,6 +278,13 @@ pub const Driver = struct {
     /// The editor's quality dropdown's whole job, so it lives here rather than
     /// being four things a caller has to do in the right order.
     pub fn setQuality(self: *Driver, tier: light_mod.Quality) bool {
+        // A manual choice outranks the automatic policy; otherwise the auto
+        // policy would undo the user's dropdown on the next slow frame.
+        self.auto_quality = false;
+        return self.applyTier(tier);
+    }
+
+    fn applyTier(self: *Driver, tier: light_mod.Quality) bool {
         const ok = self.lighting.setQuality(tier) catch return false;
         // The shadow map's width follows the tier, so the texture has to be
         // rebuilt. `createShadowMap` is the thing that knows, and it caches on
@@ -320,21 +347,44 @@ pub const Driver = struct {
         if (l.mask_changed) l.rasterize();
         l.buildShadowMaps();
 
-        // GI was removed in commit 08fa448 ("Remove GI (Global Illumination)
-        // from 2D lighting system"): the SDF, the radiance pyramid and the
-        // environment's `sky` term went with it, but this block — which was
-        // where the pyramid was rebuilt on the frames the distance field moved —
-        // stayed behind and kept calling `Lighting.updateSdf`, an API that no
-        // longer exists. It is deleted here rather than stubbed: `updateSdf` was
-        // removed for a reason (the field it rebuilt was the field the pyramid
-        // sampled, and neither exists now), so a stub returning `false` would be
-        // a lie that compiles and costs a branch every frame.
-        //
-        // The whole of the removed GI half is therefore: the distance field, the
-        // radiance pyramid, `GiUpload`, `SceneEnvironment.sky`, and the two
-        // backends' upload hooks. If a future milestone wants GI back, it starts
-        // from a driver that has one model instead of two.
+        // Fake bounce. One flat, unshadowed, tinted ambient per key light, built
+        // from the lights `collect` just gathered. It is CPU work only: the GPU
+        // sees an ordinary ambient instance and pays nothing extra for the
+        // "bounced" light, which is the whole point of faking it.
+        if (self.bounce_intensity > 0 and l.lights.items.len != 0) {
+            l.addBounceLights(self.bounce_intensity, self.bounce_tint);
+        }
+
+        // Automatic quality reads the SWEEP we just built, not the frame time:
+        // a slow frame caused by a script must not make the shadows look worse.
+        // Hysteresis matters — without it a light crossing the 4 ms boundary
+        // would flip the tier every other frame and rebuild the shadow texture
+        // while the player is watching.
+        self.updateAutoQuality();
         _ = now_ns;
+    }
+
+    fn updateAutoQuality(self: *Driver) void {
+        if (!self.auto_quality) return;
+        const ns = self.lighting.stats.sweep_ns;
+        if (ns > 4_000_000) {
+            self.fast_frames = 0;
+            self.slow_frames += 1;
+            if (self.slow_frames >= 30) {
+                _ = self.applyTier(light_mod.qualityFromCost(ns));
+                self.slow_frames = 0;
+            }
+        } else if (ns < 1_500_000) {
+            self.slow_frames = 0;
+            self.fast_frames += 1;
+            if (self.fast_frames >= 120) {
+                _ = self.applyTier(light_mod.qualityFromCost(ns));
+                self.fast_frames = 0;
+            }
+        } else {
+            self.slow_frames = 0;
+            self.fast_frames = 0;
+        }
     }
 
     /// Sets the shadow map's longest side, in cells, for a view of this size.
@@ -381,6 +431,13 @@ pub const Driver = struct {
     /// caught it only appears when a caller finally exists.
     pub fn applyLightingConfig(self: *Driver, c: project_config.Lighting) !void {
         self.setShadowResolution(@intCast(@max(c.shadow_resolution, 256)), self.lighting.rect);
+        // The look dials are just numbers: no allocation, so they can be applied
+        // together even this late. Bounce is deliberately clamped to 2 — a larger
+        // value stops reading as fill light and starts reading as a second sun.
+        self.bounce_intensity = @max(0, @min(c.bounce_intensity, 2));
+        self.bleed = @max(0, @min(c.bleed, 1));
+        self.ao_strength = @max(0, @min(c.ao_strength, 1));
+        self.normal_strength = @max(0, @min(c.normal_strength, 2));
     }
 
     /// The `LightFrame` for `Renderer2D.submitLights`.
@@ -392,6 +449,27 @@ pub const Driver = struct {
             .angles = l.angles,
             .env = .{
                 .ambient = env.ambient,
+                // The scene owns ambient; the driver owns the automatic-lighting
+                // look dials so a project config or an editor slider can change
+                // them without rebuilding an Environment component.
+                .bounce_intensity = self.bounce_intensity,
+                .bounce_tint = self.bounce_tint,
+                .bleed = self.bleed,
+                .ao_strength = self.ao_strength,
+                .normal_strength = self.normal_strength,
+                // Fog, bloom, tonemap, fade, tint and grade still come from the
+                // scene Environment and must survive this copy.
+                .fog = env.fog,
+                .fog_color = env.fog_color,
+                .tonemap = env.tonemap,
+                .bloom_intensity = env.bloom_intensity,
+                .bloom_threshold = env.bloom_threshold,
+                .fade_color = env.fade_color,
+                .tint_color = env.tint_color,
+                .tint_mode = env.tint_mode,
+                .vignette = env.vignette,
+                .grain = env.grain,
+                .chromatic = env.chromatic,
             },
         };
     }
@@ -421,8 +499,21 @@ pub const Driver = struct {
     }
 
     fn toScene(env: *const ecs.components.Environment) render_mod.SceneEnvironment {
+        // Every dial on the component must reach the renderer. The draft only
+        // copied `ambient`, so `fog`, `bloom_*`, `tonemap` and the grade were
+        // editable in the inspector and documented in the reference — and
+        // inert in a shipped frame. This is the same class of bug as the
+        // `lighting` config section that was parsed but never applied.
         return .{
             .ambient = env.ambient(),
+            .fog = env.fog,
+            .fog_color = env.fog_color,
+            .bloom_intensity = env.bloom_intensity,
+            .bloom_threshold = env.bloom_threshold,
+            .tonemap = env.tonemap,
+            .vignette = env.vignette,
+            .grain = env.grain,
+            .chromatic = env.chromatic,
         };
     }
 };
@@ -519,10 +610,46 @@ test "render light driver: a scene with four lights reaches the backend, lit" {
     // And the lights are not all the same shape: one ambient, one directional,
     // two point-ish. An ambient that reached this point as a spot light would
     // still be four instances, so the count alone cannot catch that.
-    var kinds = [_]bool{false} ** 4;
+    var kinds = @as([4]bool, @splat(false));
     for (d.lighting.lights.items) |inst| kinds[@intFromEnum(inst.kind())] = true;
     try testing.expect(kinds[0] and kinds[1] and kinds[2] and kinds[3]);
 
+    backend.endScene(false, render_mod.SMAAQuality.Medium);
+}
+
+test "render light driver: fake bounce and the new resolve reach the backend" {
+    // The failure this guards is the same one the four-light test guards, one
+    // layer up: `addBounceLights` and `resolveLighting` can both be correct in
+    // isolation and still never be called by a real frame. Counts at the far end
+    // of the null backend are the only honest proof of assembly.
+    var d = try Driver.init(testing.allocator, .high);
+    defer d.deinit();
+    d.auto_quality = false;
+    d.bounce_intensity = 0.25;
+    d.bleed = 0.35;
+    d.ao_strength = 0.6;
+    var world = ecs.World.init(testing.allocator);
+    defer world.deinit();
+    try litWorld(&world, &d.lighting);
+
+    var r2d = two_d.Renderer2D.init(testing.allocator);
+    defer r2d.deinit();
+    var nb = render_mod.backend_null.Backend{};
+    const backend = nb.renderer();
+    const target = backend.createOffscreenTarget(128, 128);
+    defer backend.destroyOffscreenTarget(target);
+    backend.beginScene(target, render_mod.makeCamera(128.0, 128.0));
+
+    const drawn = d.render(&world, &r2d, backend, Driver.environmentOf(&world, .{}), 1000);
+    // litWorld has one spot and one directional key: two flat, unshadowed
+    // bounces appended after the original four lights.
+    try testing.expectEqual(@as(usize, 6), drawn);
+    try testing.expectEqual(@as(u32, 2), d.lighting.stats.bounce_lights);
+    // AO (1) + bleed (2) + resolve (1): the scene paid for four passes, and a
+    // backend that never invoked them would report zero.
+    try testing.expectEqual(@as(u32, 4), nb.light_resolves);
+    try testing.expectApproxEqAbs(@as(f32, 0.35), nb.environment.bleed, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 0.6), nb.environment.ao_strength, 0.001);
     backend.endScene(false, render_mod.SMAAQuality.Medium);
 }
 
@@ -869,6 +996,34 @@ test "render light driver: the atlas upload hook is what makes coverage reachabl
     // actually promises.
     d.update(&world, 0);
     try testing.expectEqual(@as(u32, 1), d.lighting.stats.coverage_used);
+}
+
+test "render light driver: every Environment dial reaches the scene" {
+    // `toScene` used to copy only `ambient`. Fog, bloom, tonemap and the grade
+    // were editable, serialized, documented and inert — the same failure mode
+    // as the `lighting` config section that was parsed but never applied.
+    var world = ecs.World.init(testing.allocator);
+    defer world.deinit();
+    var src = components.Environment{
+        .fog = .{ 10, 90 },
+        .fog_color = .{ 0.2, 0.3, 0.4, 0.7 },
+        .bloom_intensity = 0.4,
+        .bloom_threshold = 0.8,
+        .tonemap = true,
+        .vignette = 0.3,
+        .grain = 0.02,
+        .chromatic = 0.15,
+    };
+    const env = Driver.environmentOf(&world, src);
+    try testing.expectEqual(src.fog, env.fog);
+    try testing.expectEqual(src.fog_color, env.fog_color);
+    try testing.expectEqual(src.bloom_intensity, env.bloom_intensity);
+    try testing.expectEqual(src.bloom_threshold, env.bloom_threshold);
+    try testing.expectEqual(src.tonemap, env.tonemap);
+    try testing.expectEqual(src.vignette, env.vignette);
+    try testing.expectEqual(src.grain, env.grain);
+    try testing.expectEqual(src.chromatic, env.chromatic);
+    _ = &src;
 }
 
 test "render light driver: a coverage hook with no world is a no-op, not a crash" {

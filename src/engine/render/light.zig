@@ -24,6 +24,7 @@
 
 const std = @import("std");
 const ecs = @import("ecs");
+const Entity = ecs.Entity;
 /// Re-exported so a backend's tests can name the component types without
 /// importing the ECS themselves.
 pub const components = ecs.components;
@@ -73,6 +74,19 @@ pub const Quality = enum(u8) {
     }
 
 };
+
+/// Picks a quality tier from a measured sweep cost.
+///
+/// The thresholds are wall-clock budgets, not work counts: 1.5 ms leaves room
+/// in a 16.7 ms frame for everything else a game does, and 4 ms is where the
+/// doubled sweep stops being worth its cost. `.off` is never returned — an
+/// automatic setting scales the shadows, it does not switch the lighting system
+/// off behind the scene author's back.
+pub fn qualityFromCost(sweep_ns: u64) Quality {
+    if (sweep_ns < 1_500_000) return .high;
+    if (sweep_ns < 4_000_000) return .medium;
+    return .low;
+}
 
 /// The world-space rectangle the occluder mask covers.
 ///
@@ -207,6 +221,40 @@ pub const LightInstance = extern struct {
         out.flags = (out.flags & ~(@as(u32, 0xf) << 8)) |
             (@as(u32, 1) << 7) |
             (@as(u32, @intCast(ch & 0xf)) << 8);
+        return out;
+    }
+
+    /// Bits 12-19 of `flags`: the sun's height as an 8-bit normalized dial.
+    ///
+    /// Eight bits do not deserve a float attribute of their own — the shader
+    /// already reads this word for the kind, and these bits were doing nothing.
+    /// The shift and mask are named rather than spelled out at each use so the
+    /// field has one definition to check against the rest of the layout.
+    const height_shift: u5 = 12;
+    const height_mask: u32 = @as(u32, 0xff) << height_shift;
+
+    comptime {
+        // The channel field ends at bit 11. A shift that drifted down would
+        // quietly change a light's shadow channel every time its height was
+        // set, which reads as a shadow appearing on the wrong light.
+        if ((height_mask & 0xfff) != 0) @compileError("height bits overlap the lower flags");
+    }
+
+    /// The height dial, 0..1, decoded from the eight bits reserved for it.
+    pub fn height(self: LightInstance) f32 {
+        return @as(f32, @floatFromInt((self.flags & height_mask) >> height_shift)) / 255.0;
+    }
+
+    /// The same instance carrying a new height, clamped and quantized to a byte.
+    ///
+    /// A setter for ONE dial, not a rebuild of the word: kind, blend, filter,
+    /// shadow and channel are other subsystems' data, and changing a height
+    /// must not change any of them. Rounding matches `clampByte`, so a caller
+    /// writing several 0..1 fields through both helpers quantizes them alike.
+    pub fn withHeight(self: LightInstance, h: f32) LightInstance {
+        const q: u32 = @intFromFloat(clamp01(h) * 255.0 + 0.5);
+        var out = self;
+        out.flags = (out.flags & ~height_mask) | (q << height_shift);
         return out;
     }
 };
@@ -706,6 +754,11 @@ pub const Stats = struct {
     /// because a scene quietly losing its key light's shadow is invisible until
     /// someone happens to move the sun.
     shadow_denied: u32 = 0,
+    /// Fake bounce lights synthesized THIS FRAME from spot and directional
+    /// sources. Counted apart from `lights` so a wash of cheap ambient can be
+    /// told from a scene that simply had few real lights: both make `lights`
+    /// small, but only one means the bounce pass did any work.
+    bounce_lights: u32 = 0,
     occluders: u32 = 0,
     /// Occluders written into the mask THIS FRAME.
     ///
@@ -772,6 +825,7 @@ pub const Stats = struct {
         self.lights = 0;
         self.shadow_lights = 0;
         self.shadow_denied = 0;
+        self.bounce_lights = 0;
         self.occluders = 0;
         self.occluders_rasterized = 0;
         self.raster_skipped = 0;
@@ -822,15 +876,15 @@ pub const Lighting = struct {
     angles: u16 = 128,
     /// Per channel: the light the map was built for, and where it was when the
     /// map was built — the second is what makes a static scene free.
-    channel_pos: [4]Vec2 = [_]Vec2{.{ .x = 0, .y = 0 }} ** 4,
-    channel_radius: [4]f32 = [_]f32{0} ** 4,
-    channel_pos_prev: [4]Vec2 = [_]Vec2{.{ .x = 0, .y = 0 }} ** 4,
+    channel_pos: [4]Vec2 = @as([4]Vec2, @splat(.{ .x = 0, .y = 0 })),
+    channel_radius: [4]f32 = @as([4]f32, @splat(0)),
+    channel_pos_prev: [4]Vec2 = @as([4]Vec2, @splat(.{ .x = 0, .y = 0 })),
     /// Whether each channel's map has been built at all. "Unbuilt" and "built
     /// for the position it was last at" are different facts, and the second
     /// cannot be inferred from the first: a light sitting at the origin looks
     /// identical to one that was never swept, and treating that as "already
     /// done" leaves the whole 1D map uninitialised.
-    channel_built: [4]bool = [_]bool{false} ** 4,
+    channel_built: [4]bool = @as([4]bool, @splat(false)),
     /// Which light each channel belongs to, as the entity handle's bits.
     ///
     /// This is what makes the amortization WORK, and getting it wrong is
@@ -843,7 +897,7 @@ pub const Lighting = struct {
     /// shadowed lights, which is the cost the design was supposed to avoid.
     ///
     /// So the flag is now cleared per channel, when the light BEHIND it changes.
-    channel_owner: [4]u64 = [_]u64{0} ** 4,
+    channel_owner: [4]u64 = @as([4]u64, @splat(0)),
 
     /// The gather buffers. `std.ArrayList` of trivially-copyable structs, grown
     /// by the caller before a frame and not during one (spec §3.1).
@@ -979,7 +1033,7 @@ pub const Lighting = struct {
         // itself is unchanged — but the channels are, so `channel_built` below is
         // the invalidation that matters here. `hash_valid` stays true.
         // Every channel's map was swept for the old angle count.
-        self.channel_built = [_]bool{false} ** 4;
+        self.channel_built = @as([4]bool, @splat(false));
         return true;
     }
 
@@ -1036,7 +1090,7 @@ pub const Lighting = struct {
         self.occluder_hash = 0;
         self.hash_valid = false;
         self.sweep_stale = true;
-        self.channel_built = [_]bool{false} ** 4;
+        self.channel_built = @as([4]bool, @splat(false));
     }
 
     fn roundPow2(v: u32) u32 {
@@ -1292,6 +1346,89 @@ pub const Lighting = struct {
         self.stats.shadow_denied = @as(u32, @intCast(self.scratch.items.len)) - granted;
         self.stats.lights = @intCast(self.lights.items.len);
         self.stats.collect_ns = self.tick() - t0;
+    }
+
+    /// Adds one flat, unshadowed ambient per spot or directional source.
+    ///
+    /// A bounce is a fake: there is no second light in the world, only a dim
+    /// wash from the direction the key light came from, which is enough to stop
+    /// the unlit side of a scene reading as a hole. Only spots and directionals
+    /// have a direction to bounce FROM; a point radiates in every direction
+    /// already, so reflecting it would just add a second lamp.
+    ///
+    /// A bounce is a light as far as the gather buffers are concerned, so every
+    /// per-light array gets a matching entry: `channel_of = -1` (an ambient has
+    /// no channel), `reach_of` = the bounce's own radius, and `owner_of` = the
+    /// source's entity. Those lists are indexed by light index in `collect`,
+    /// `buildChannelMasks` and `lightOf`; leaving one short makes the next
+    /// frame read past its end, and giving the bounce somebody else's owner
+    /// would make `lightOf` point at the wrong light for that entity.
+    ///
+    /// Frame work that never allocates: `reserve` is a precondition, so the
+    /// pass stops at the buffer's capacity instead of growing it mid-frame, and
+    /// the source count is snapshotted because the list is appended to while it
+    /// is read. Bounces go AFTER all sources, so no source can spawn a second
+    /// bounce of itself on a later pass over the list.
+    pub fn addBounceLights(self: *Lighting, intensity: f32, tint: [3]f32) void {
+        // `reserve` grows all four lists to the same light count, but taking the
+        // minimum is honest about what a caller may have reserved: using
+        // `lights`'s capacity alone would overflow a shorter parallel list.
+        const cap = @min(@min(self.lights.capacity, self.channel_of.capacity),
+            @min(self.reach_of.capacity, self.owner_of.capacity));
+        // Likewise the source count: reading an owner from a parallel list
+        // shorter than `lights` would walk off its end, and appending cannot
+        // repair a list that was short to begin with.
+        const n = @min(@min(self.lights.items.len, self.channel_of.items.len),
+            @min(self.reach_of.items.len, self.owner_of.items.len));
+        // The longest side of the view rectangle: a bounce has to wash the part
+        // of the screen the source does not reach, which is anywhere on screen.
+        const radius = @max(self.rect.max.x - self.rect.min.x, self.rect.max.y - self.rect.min.y);
+        const kind_bits: u32 = 0x7;
+        const shadow_bit: u32 = 1 << 7;
+        const channel_bits: u32 = 0xf << 8;
+
+        var added: u32 = 0;
+        var i: usize = 0;
+        while (i < n) : (i += 1) {
+            if (self.lights.items.len >= cap) break; // no slot left; do not allocate
+            const src = self.lights.items[i];
+            const kind = src.kind();
+            if (kind != .spot and kind != .directional) continue;
+            const energy = src.energy * intensity;
+            // An invisible bounce still costs a draw, so it is not queued at
+            // all. This is also what lets a caller turn the effect off with an
+            // intensity of zero and get no lights for it.
+            if (energy <= 0) continue;
+
+            var b = src;
+            // The wash comes from behind the source: its angle turned half a
+            // circle.
+            b.angle += math.pi;
+            b.energy = energy;
+            b.color[0] *= tint[0];
+            b.color[1] *= tint[1];
+            b.color[2] *= tint[2];
+            // Ambient, with neither a shadow nor a channel: giving a fake light
+            // a channel would take one away from a real source. Every other
+            // flags bit, notably blend and filter, stays as the source had it.
+            b.flags = (b.flags & ~(kind_bits | shadow_bit | channel_bits)) |
+                @as(u32, @intFromEnum(components.LightKind.ambient));
+            // A bounce never sweeps, but a scene that reads heights back should
+            // see a plausible dial rather than the source sun's.
+            b = b.withHeight(0.25);
+            b.radius = radius;
+            b.shadow_ratio = 1;
+            b.half = .{ radius * 0.5, radius * 0.5 };
+            // `item_cull_mask`, and the rest of the instance, stay from `src`.
+
+            const owner = self.owner_of.items[i];
+            self.lights.appendAssumeCapacity(b);
+            self.channel_of.appendAssumeCapacity(-1);
+            self.reach_of.appendAssumeCapacity(b.radius);
+            self.owner_of.appendAssumeCapacity(owner);
+            added += 1;
+        }
+        self.stats.bounce_lights += added;
     }
 
     // ── the occluder mask ─────────────────────────────────────────────────────
@@ -2193,7 +2330,7 @@ fn gather(comptime C: type, l: *Lighting, world: *World, view: ?MaskRect) void {
         l.lights.appendAssumeCapacity(instanceFor(d, pos, -1));
         l.channel_of.appendAssumeCapacity(if (d.shape.can_shadow and d.base.cast_shadows) -2 else -1);
         l.reach_of.appendAssumeCapacity(if (d.shape.shadow_reach > 0) d.shape.shadow_reach else d.shape.radius);
-        l.owner_of.appendAssumeCapacity(@bitCast(e.entity()));
+        l.owner_of.appendAssumeCapacity(Entity.toBits(e.entity()));
     }
 }
 
@@ -2276,7 +2413,7 @@ const testing = std.testing;
 /// The polygon stores eight vertices inline, and a test usually wants to name
 /// only the four it means.
 fn points(v: []const f32) [components.max_occluder_points * 2]f32 {
-    var out = [_]f32{0} ** (components.max_occluder_points * 2);
+    var out = @as([(components.max_occluder_points * 2)]f32, @splat(0));
     @memcpy(out[0..v.len], v);
     return out;
 }
@@ -2668,7 +2805,7 @@ test "render light: collect finds all four component kinds and keeps their kinds
     l.collect(&world, l.rect);
 
     try testing.expectEqual(@as(u32, 4), l.stats.lights);
-    var seen = [_]bool{false} ** 4;
+    var seen = @as([4]bool, @splat(false));
     for (l.lights.items) |inst| {
         const k: usize = @intFromEnum(inst.kind());
         try testing.expect(k < 4);
@@ -3596,4 +3733,172 @@ test "render light: an idle scene still reports a full mask, not an empty one" {
     // The mask is still there.
     try testing.expectEqual(filled, l.stats.mask_fill);
     try testing.expect(l.stats.mask_fill > 0);
+}
+
+// ── the free flag bits, fake bounces and automatic quality ───────────────────
+
+test "render light: height round-trips in the free flag bits" {
+    // Height is a 0..1 dial in eight bits of `flags`, not a fifth float: the
+    // shader already reads that word for the kind, and these bits were idle.
+    // The assertion is that setting it leaves the OTHER dials bit-for-bit alone
+    // — a mask reaching into the channel field would show up as a shadow
+    // moving to a different light, which nobody would think to blame on a sun.
+    const base: components.LightBase = .{
+        .blend = .subtract,
+        .shadow_filter = .pcf5,
+        .cast_shadows = true,
+    };
+    const src = instanceFor(spotDesc(base, 32, 0.4, 1.0, 0.2), .{ .x = 8, .y = 8 }, 7);
+    const hmask: u32 = 0xff << 12;
+
+    const b = src.withHeight(0.25);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), b.height(), 1.0 / 255.0);
+    try testing.expectEqual(src.flags & ~hmask, b.flags & ~hmask);
+    try testing.expectEqual(src.kind(), b.kind());
+    try testing.expectEqual(src.blend(), b.blend());
+    try testing.expectEqual(src.filter(), b.filter());
+    try testing.expectEqual(src.shadowChannel(), b.shadowChannel());
+    try testing.expectEqual(src.castsShadows(), b.castsShadows());
+
+    // The ends clamp rather than wrapping into the channel field.
+    try testing.expectEqual(@as(f32, 0), src.withHeight(-1).height());
+    try testing.expectEqual(@as(f32, 1), src.withHeight(2).height());
+}
+
+test "render light: a directional and a point yield one ambient bounce" {
+    var l = try Lighting.init(testing.allocator, .high);
+    defer l.deinit();
+    try l.resize(64, 64);
+    try l.reserve(8, 8);
+    l.rect = .{ .min = .{ .x = 0, .y = 0 }, .max = .{ .x = 64, .y = 64 } };
+
+    const sun_base: components.LightBase = .{
+        .energy = 2,
+        .color = .{ 1, 0.5, 0.25, 1 },
+        .item_cull_mask = 0b0100,
+        .cast_shadows = true,
+    };
+    const sun = descFor(components.DirectionalLight2D, .{
+        .base = sun_base,
+        .angle = 0.4,
+        .height = 0.5,
+    }, 64);
+    const lamp = pointDesc(.{ .energy = 3 }, 32);
+    const sun_inst = instanceFor(sun, .{ .x = 0, .y = 0 }, 2);
+    const lamp_inst = instanceFor(lamp, .{ .x = 8, .y = 8 }, -1);
+    // All four gather buffers are index-aligned; filling only `lights` would
+    // describe a state `collect` never produces.
+    l.lights.appendAssumeCapacity(sun_inst);
+    l.channel_of.appendAssumeCapacity(2);
+    l.reach_of.appendAssumeCapacity(64);
+    l.owner_of.appendAssumeCapacity(11);
+    l.lights.appendAssumeCapacity(lamp_inst);
+    l.channel_of.appendAssumeCapacity(-1);
+    l.reach_of.appendAssumeCapacity(32);
+    l.owner_of.appendAssumeCapacity(22);
+
+    const tint = [3]f32{ 0.2, 0.4, 0.6 };
+    l.addBounceLights(0.5, tint);
+
+    // Exactly one bounce, from the directional. A point already radiates in
+    // every direction, so "bouncing" it would only add a second lamp.
+    try testing.expectEqual(@as(u32, 1), l.stats.bounce_lights);
+    try testing.expectEqual(@as(usize, 3), l.lights.items.len);
+    const b = l.lights.items[2];
+
+    try testing.expectEqual(components.LightKind.ambient, b.kind());
+    try testing.expect(!b.castsShadows());
+    try testing.expectEqual(@as(i8, -1), b.shadowChannel());
+    try testing.expectApproxEqAbs(sun_inst.angle + math.pi, b.angle, 1e-6);
+    try testing.expectApproxEqAbs(sun_inst.energy * 0.5, b.energy, 1e-6);
+    for (0..3) |c| {
+        try testing.expectApproxEqAbs(sun_inst.color[c] * tint[c], b.color[c], 1e-6);
+    }
+    // Opacity is not a channel of the tint: the bounce keeps the source's.
+    try testing.expectApproxEqAbs(sun_inst.color[3], b.color[3], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 64), b.radius, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 1), b.shadow_ratio, 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 32), b.half[0], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 32), b.half[1], 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), b.height(), 1.0 / 255.0);
+    try testing.expectEqual(sun_inst.item_cull_mask, b.item_cull_mask);
+    // The dials the bounce does not touch still ride along from the source.
+    try testing.expectEqual(sun_inst.blend(), b.blend());
+    try testing.expectEqual(sun_inst.filter(), b.filter());
+
+    // Every per-light array grew with the light. `collect` indexes them by
+    // light index, and `lightOf` walks `owner_of` to find an entity, so a slot
+    // missing from any one of them is a crash or a wrong light on the next frame.
+    try testing.expectEqual(@as(usize, 3), l.channel_of.items.len);
+    try testing.expectEqual(@as(usize, 3), l.reach_of.items.len);
+    try testing.expectEqual(@as(usize, 3), l.owner_of.items.len);
+    try testing.expectEqual(@as(i8, -1), l.channel_of.items[2]);
+    try testing.expectApproxEqAbs(b.radius, l.reach_of.items[2], 1e-6);
+    try testing.expectEqual(@as(u64, 11), l.owner_of.items[2]);
+    // The bounce carries its SOURCE's owner, so the first match for that entity
+    // is still the source — the light that actually holds the shadow channel.
+    try testing.expectEqual(@as(usize, 0), l.lightOf(11).?);
+
+    // Sampling an index at or after the appended bounce must not walk off the
+    // end of any parallel array. The sampler reads `lights.items[li]`; every
+    // helper that walks the other lists sees the same, longer, index space.
+    const sampled = l.sampleLight(l.lights.items.len - 1, 32, 32);
+    try testing.expect(sampled[0] > 0);
+    const sum = l.sampleAll(32, 32);
+    try testing.expect(sum[0] > 0);
+    try testing.expectEqual(@as(usize, 3), l.lights.items.len);
+
+    // Zero intensity adds nothing, and the per-frame counter starts at zero
+    // again — otherwise every frame's bounces would accumulate in the panel.
+    l.stats.beginFrame();
+    try testing.expectEqual(@as(u32, 0), l.stats.bounce_lights);
+    l.addBounceLights(0, tint);
+    try testing.expectEqual(@as(usize, 3), l.lights.items.len);
+    try testing.expectEqual(@as(usize, 3), l.channel_of.items.len);
+    try testing.expectEqual(@as(usize, 3), l.reach_of.items.len);
+    try testing.expectEqual(@as(usize, 3), l.owner_of.items.len);
+    try testing.expectEqual(@as(u32, 0), l.stats.bounce_lights);
+}
+
+test "render light: the bounce pass stops at the reserved capacity" {
+    // `reserve` is a precondition, not a hint: appending past `capacity` would
+    // allocate inside a frame. Fill every reserved slot with directionals — the
+    // sources that DO bounce — so the pass has work it must decline rather than
+    // grow the buffer to fit.
+    var l = try Lighting.init(testing.allocator, .high);
+    defer l.deinit();
+    try l.resize(64, 64);
+    try l.reserve(4, 0);
+    l.rect = .{ .min = .{ .x = 0, .y = 0 }, .max = .{ .x = 64, .y = 64 } };
+    const sun = descFor(components.DirectionalLight2D, .{}, 64);
+    const inst = instanceFor(sun, .{ .x = 0, .y = 0 }, -1);
+    const cap = @min(@min(l.lights.capacity, l.channel_of.capacity),
+        @min(l.reach_of.capacity, l.owner_of.capacity));
+    var i: usize = 0;
+    while (i < cap) : (i += 1) {
+        l.lights.appendAssumeCapacity(inst);
+        l.channel_of.appendAssumeCapacity(-1);
+        l.reach_of.appendAssumeCapacity(inst.radius);
+        l.owner_of.appendAssumeCapacity(@as(u64, @intCast(i + 1)));
+    }
+
+    l.addBounceLights(0.5, .{ 1, 1, 1 });
+    try testing.expectEqual(cap, l.lights.items.len);
+    try testing.expectEqual(cap, l.channel_of.items.len);
+    try testing.expectEqual(cap, l.reach_of.items.len);
+    try testing.expectEqual(cap, l.owner_of.items.len);
+    try testing.expectEqual(@as(u32, 0), l.stats.bounce_lights);
+}
+
+test "render light: sweep cost maps to a tier, and never to off" {
+    try testing.expectEqual(Quality.high, qualityFromCost(0));
+    try testing.expectEqual(Quality.high, qualityFromCost(1_499_999));
+    try testing.expectEqual(Quality.medium, qualityFromCost(1_500_000));
+    try testing.expectEqual(Quality.medium, qualityFromCost(3_999_999));
+    try testing.expectEqual(Quality.low, qualityFromCost(4_000_000));
+    try testing.expectEqual(Quality.low, qualityFromCost(std.math.maxInt(u64)));
+    // An automatic setting scales the shadows; it does not turn the whole
+    // lighting system off behind the scene author's back.
+    try testing.expect(qualityFromCost(0) != Quality.off);
+    try testing.expect(qualityFromCost(std.math.maxInt(u64)) != Quality.off);
 }

@@ -454,8 +454,13 @@ pub const Renderer2D = struct {
             _ = r.createShadowMap(f.angles);
             r.uploadShadowMap(f.shadow[0..shadow_len]);
         }
-        if (f.lights.len == 0) return 0;
-        r.drawLights(f.lights, f.lights.len);
+        if (f.lights.len != 0) r.drawLights(f.lights, f.lights.len);
+        // Lights are accumulated into their own buffer now, so nothing reaches
+        // the post chain until this resolve multiplies it by the albedo and AO.
+        // It runs even with zero lights: ambient and contact AO still have to
+        // reach the screen, and a scene with no lights is not a scene with no
+        // ground under its characters.
+        r.resolveLighting();
         return f.lights.len;
     }
 
@@ -478,8 +483,19 @@ fn instanceFor(t: Transform, sprite: *const Sprite) render.SpriteInstance {
     // a body could turn in the physics and stay square on the screen.
     const size_x = sprite.size.x * t.scale.x;
     const size_y = sprite.size.y * t.scale.y;
+    // The shader always draws a quad CENTRED on `inst.pos`, so a non-centred
+    // pivot has to be paid here, on the CPU. Take the offset from the Transform
+    // to the pivot in the sprite's own frame and turn it by the SAME convention
+    // sprite.wgsl uses for the corners (x*c - y*s, x*s + y*c): an offset left in
+    // sprite space would slide off the quad as the entity rotates. At the
+    // default (0.5, 0.5) the offset is exactly zero, so existing scenes do not
+    // move at all. Physics and occluders keep the Transform as the origin.
+    const ox = (0.5 - sprite.pivot.x) * size_x;
+    const oy = (0.5 - sprite.pivot.y) * size_y;
+    const c = @cos(t.rotation);
+    const s = @sin(t.rotation);
     return .{
-        .pos = .{ t.position.x, t.position.y },
+        .pos = .{ t.position.x + ox * c - oy * s, t.position.y + ox * s + oy * c },
         .half = .{ @abs(size_x) * 0.5, @abs(size_y) * 0.5 },
         .rot = t.rotation,
         .shape = @intFromEnum(sprite.shape),
@@ -505,6 +521,10 @@ fn instanceFor(t: Transform, sprite: *const Sprite) render.SpriteInstance {
         // wildcard the light pass treats as "every light", and the clamp puts
         // every out-of-range layer there, which is the safe direction.
         .layer = @intCast(@min(sprite.layer, 255)),
+        // The sprite's normal strength rides in what used to be the pad byte.
+        // 128 == 1.0, and the shader clamps at 2.0, so the whole dial fits in
+        // one byte without growing the 36-byte vertex stride.
+        .normal_strength = @intFromFloat(@min(@max(sprite.normal_strength, 0.0), 2.0) * 128.0),
     };
 }
 
@@ -880,6 +900,45 @@ test "the rotation reaches the instance, and the corners turn with it" {
     };
     try testing.expectApproxEqAbs(@as(f32, 1), turned[0], 0.0001);
     try testing.expectApproxEqAbs(@as(f32, 2), turned[1], 0.0001);
+}
+
+test "pivot: a top-left pivot moves the drawn quad, not the Transform" {
+    // The shader centres the quad on `inst.pos`. With the pivot at (0,0) the
+    // TOP-LEFT corner has to sit on the Transform, so the centre moves by half
+    // the extents. The Transform itself never moves: physics and occluders stay
+    // on the object's origin while only the picture shifts.
+    const t = Transform{ .position = .{ .x = 10, .y = 20 } };
+    const s = Sprite{ .size = .{ .x = 4, .y = 2 }, .pivot = .{ .x = 0, .y = 0 } };
+    const inst = instanceFor(t, &s);
+    try testing.expectApproxEqAbs(@as(f32, 12), inst.pos[0], 0.0001); // 10 + 4/2
+    try testing.expectApproxEqAbs(@as(f32, 21), inst.pos[1], 0.0001); // 20 + 2/2
+    // The quad is the same size; only its centre moved.
+    try testing.expectApproxEqAbs(@as(f32, 2), inst.half[0], 0.0001);
+    try testing.expectApproxEqAbs(@as(f32, 1), inst.half[1], 0.0001);
+}
+
+test "pivot: the offset turns with the quad's rotation" {
+    // The pivot is a point in the sprite's own frame, so it must be rotated by
+    // the same (x*c - y*s, x*s + y*c) the shader applies to the corners. A
+    // quarter turn maps (ox, oy) to (-oy, ox); an unrotated offset would slip
+    // off the quad as the entity turned.
+    const quarter: f32 = std.math.pi / 2.0;
+    const t = Transform{ .position = .{ .x = 10, .y = 20 }, .rotation = quarter };
+    const s = Sprite{ .size = .{ .x = 4, .y = 2 }, .pivot = .{ .x = 0, .y = 0 } };
+    const inst = instanceFor(t, &s);
+    // ox = +2, oy = +1 -> turned = (-1, +2).
+    try testing.expectApproxEqAbs(@as(f32, 9), inst.pos[0], 0.0001);
+    try testing.expectApproxEqAbs(@as(f32, 22), inst.pos[1], 0.0001);
+}
+
+test "pivot: the default (0.5, 0.5) adds no offset at any rotation" {
+    // Every scene authored before the pivot existed has this value. Adding
+    // zero must be EXACT, not merely small: a bit of drift here would move
+    // every sprite in the game on the frame the field was introduced.
+    const t = Transform{ .position = .{ .x = 10, .y = 20 }, .rotation = 0.7 };
+    const inst = instanceFor(t, &Sprite{ .size = .{ .x = 4, .y = 2 } });
+    try testing.expectEqual(@as(f32, 10), inst.pos[0]);
+    try testing.expectEqual(@as(f32, 20), inst.pos[1]);
 }
 
 test "beginFrame clears the per-frame instance list" {

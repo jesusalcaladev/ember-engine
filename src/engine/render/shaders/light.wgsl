@@ -20,11 +20,14 @@
 //! sharing one vertex layout and one fragment program, and the mode is part of
 //! the instance's flags — which is also how the CPU reference selects it.
 //!
-//! # This mirrors `light.zig`'s `coverage`
+//! # This mirrors `light.zig`'s `coverage` and `sampleLight`
 //!
 //! Line for line, function for function. The CPU half is the reference because
 //! it can be tested headless, which is the only reason to trust a shader nobody
 //! can read. If the two ever disagree, the CPU is right and the shader has a bug.
+//! The diffuse term at the end of `fs_main` is `sampleLight` in particular: the
+//! normal decoding, the elevation packed into the flags and the half-Lambert
+//! wrap are written out in both languages on purpose.
 
 struct LightIn {
     /// Byte 0: world centre.
@@ -101,6 +104,12 @@ struct Globals {
 /// One byte per pixel, written for free by a pass that already runs, and read
 /// once by a fragment that already runs. The cost is a second attachment.
 @group(0) @binding(2) var layer_tex: texture_2d<f32>;
+
+/// The sprite pass's third target: tangent normal in rg, sprite alpha in b,
+/// and the 0..2 strength in a. `textureLoad`, not a sampler, at the SAME integer
+/// pixel coordinate as `layer_tex`: filtering would blend two sprites' normals
+/// at their shared edge, which is exactly where the normal matters most.
+@group(0) @binding(3) var normal_tex: texture_2d<f32>;
 
 /// The layer a pixel with NO sprite carries.
 ///
@@ -292,7 +301,44 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     // light's opacity, which is why fading a light needs no extra attribute and
     // no extra blend mode — and why `mix` can lerp by the amount that arrives
     // rather than by the colour.
-    let a = falloff * vis * in.si_energy * color.a;
+    var a = falloff * vis * in.si_energy * color.a;
+
+    // DIFFUSE. The sprite pass wrote a tangent-space normal into a third
+    // attachment. Strength zero means "flat sprite", the common case, and
+    // skips the whole term: normal maps stay opt-in without a second shader.
+    let n4 = textureLoad(normal_tex, vec2u(in.clip.xy), 0);
+    let s = n4.a;
+    if (s > 0.0) {
+        var factor: f32 = 1.0;
+        if (kind != KIND_AMBIENT) {
+            // Already scaled by strength at write time, so there is nothing to
+            // undo here; z is implicit from the unit-length tangent xy.
+            let nxy = n4.rg * 2.0 - 1.0;
+            let nz = sqrt(max(0.0, 1.0 - dot(nxy, nxy)));
+
+            // A point/spot faces the pixel from where it sits; a directional
+            // light has no position, so its angle IS its direction.
+            var ldir: vec2f;
+            if (kind == KIND_POINT || kind == KIND_SPOT) {
+                ldir = normalize(in.light_pos - in.world);
+            } else {
+                ldir = vec2f(cos(in.si_angle), sin(in.si_angle));
+            }
+            // Elevation is a byte in bits 12..19 of the packed flags — the same
+            // byte `light.zig` reads. Zero is the legacy flat default.
+            var lz = f32((in.si_flags >> 12u) & 255u) / 255.0;
+            if (lz <= 0.0) {
+                lz = 0.5;
+            }
+            let L = normalize(vec3f(ldir, max(lz, 0.05)));
+
+            // Half-Lambert: the wrap carries light halfway round the back of a
+            // sprite, so a 2D face does not snap to black across one column.
+            let d = dot(vec3f(nxy, nz), L);
+            factor = pow(clamp((d + 0.5) / 1.5, 0.0, 1.0), 1.5);
+        }
+        a *= factor;
+    }
     return vec4f(color.rgb * a, a);
 }
 

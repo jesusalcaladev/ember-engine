@@ -182,7 +182,7 @@ pub const AtlasManager = struct {
         const path_copy = try allocator.dupe(u8, path);
         errdefer allocator.free(path_copy);
         var atlas_entry = AtlasEntry{
-            .path = [_]u8{0} ** 256,
+            .path = @as([256]u8, @splat(0)),
             .entry = spot.entry,
             .page = spot.page,
             .uv = uv,
@@ -736,9 +736,9 @@ test "a reload marks ONLY the image's own page dirty" {
     defer atlas_mgr.deinit(allocator);
 
     var gpu = FakeGpu{};
-    var a = [_]u8{0} ** (16 * 16 * 4);
-    var b = [_]u8{0} ** (16 * 16 * 4);
-    var c = [_]u8{0} ** (16 * 16 * 4);
+    var a = @as([(16 * 16 * 4)]u8, @splat(0));
+    var b = @as([(16 * 16 * 4)]u8, @splat(0));
+    var c = @as([(16 * 16 * 4)]u8, @splat(0));
     _ = try atlas_mgr.addImage(allocator, "a.png", .{ .width = 16, .height = 16, .channels = 4, .pixels = &a });
     _ = try atlas_mgr.addImage(allocator, "b.png", .{ .width = 16, .height = 16, .channels = 4, .pixels = &b });
     _ = try atlas_mgr.addImage(allocator, "c.png", .{ .width = 16, .height = 16, .channels = 4, .pixels = &c });

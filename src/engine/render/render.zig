@@ -32,10 +32,6 @@ pub const fade = @import("fade.zig");
 pub const tint = @import("tint.zig");
 pub const light = @import("light.zig");
 pub const lighting_driver = @import("lighting_driver.zig");
-/// M15 PARKED: TileMap chunked rendering is unfinished; re-enable with the rest
-/// of the M15 wiring. Keeping the file in the tree, out of the build.
-// pub const tilemap = @import("tilemap.zig");
-
 pub const backend_null = @import("backend_null.zig");
 pub const backend_dawn = @import("backend_dawn.zig");
 /// The atlas bridge (M3): the CPU-side packer a backend fills and then uploads
@@ -109,7 +105,12 @@ pub const SpriteInstance = extern struct {
     /// component's u16 because a single byte is what fits, and a scene with 256
     /// distinct layers is not a scene anyone has.
     layer: u8 = 0,
-    _pad: [1]u8 = .{0},
+    /// Per-sprite normal-map strength, 0..255 where 128 == 1.0. The byte that
+    /// used to be padding, so the 36-byte stride (and every asserted offset)
+    /// stays put. Zero is the legacy flat sprite: the light pass skips the
+    /// normal entirely for it, which is what makes normal maps opt-in without
+    /// a second shader or a second draw call.
+    normal_strength: u8 = 0,
     /// The sprite's rotation about its centre, in radians.
     ///
     /// Four bytes, and they are the difference between a 2D engine that can
@@ -142,6 +143,7 @@ comptime {
     if (@offsetOf(SpriteInstance, "slot") != 28) @compileError("SpriteInstance.slot must stay at byte 28");
     if (@offsetOf(SpriteInstance, "shape") != 29) @compileError("SpriteInstance.shape must stay at byte 29");
     if (@offsetOf(SpriteInstance, "layer") != 30) @compileError("SpriteInstance.layer must stay at byte 30");
+    if (@offsetOf(SpriteInstance, "normal_strength") != 31) @compileError("SpriteInstance.normal_strength must stay at byte 31");
     if (@offsetOf(SpriteInstance, "rot") != 32) @compileError("SpriteInstance.rot must stay at byte 32");
 }
 
@@ -247,6 +249,25 @@ pub const SceneEnvironment = struct {
     /// Ambient colour, already multiplied by energy. Alpha is the ambient's
     /// opacity, like every other light.
     ambient: [4]f32 = .{ 0, 0, 0, 1 },
+    /// How much of the key light is fed back as a flat, opposite-direction
+    /// ambient. This is the "fake bounce" that gives shadowed sides a coloured
+    /// lift without a radiance field: one extra ambient instance per key light,
+    /// generated on the CPU, so the GPU cost is zero.
+    bounce_intensity: f32 = 0,
+    /// Tint applied to that bounce, in linear RGB. Authored per scene; the
+    /// default is neutral so enabling bounce never changes the hue by accident.
+    bounce_tint: [3]f32 = .{ 1, 1, 1 },
+    /// How much of a half-res blur of the light buffer is added back. This is
+    /// the screen-space light bleed that softens cones and simulates scatter;
+    /// zero skips both blur passes entirely.
+    bleed: f32 = 0,
+    /// How much contact occlusion darkens the ground under occupied sprites.
+    /// Zero skips the AO blur pass; the occupancy itself is already written by
+    /// the sprite pass as the blue channel of the normal attachment.
+    ao_strength: f32 = 0,
+    /// Default normal strength for sprites that have not set their own. The
+    /// per-sprite value is in the instance byte and wins over this.
+    normal_strength: f32 = 1,
     /// Fog's near and far distance from the centre of the screen, 0 disabling.
     ///
     /// RADIAL, and that is a limitation rather than a choice: Godot's fog reads
@@ -296,6 +317,12 @@ pub const SceneEnvironment = struct {
     /// A `u8` and not the enum because these PODs cross module boundaries as
     /// plain data; the enum's wire codes are pinned in `tint.zig`.
     tint_mode: u8 = 0,
+
+    /// The cinematic grade, from the Environment component. All three are 0
+    /// by default, and the post pass branches them out entirely when they are.
+    vignette: f32 = 0,
+    grain: f32 = 0,
+    chromatic: f32 = 0,
 };
 
 pub const Renderer = struct {
@@ -331,6 +358,10 @@ pub const Renderer = struct {
         destroyOffscreenTarget: *const fn (ptr: *anyopaque, target: OffscreenTarget) void,
         /// Begins the scene pass: binds the offscreen target, clears, sets camera.
         beginScene: *const fn (ptr: *anyopaque, target: OffscreenTarget, camera: Camera) void,
+        /// The colour the scene target clears to. The editor wants a clean black
+        /// viewport (Godot-style); an exported game wants its project's clear
+        /// colour. One backend knob, set at boot — never inside the frame.
+        setClearColor: *const fn (ptr: *anyopaque, rgba: [4]f32) void,
         /// Ends the scene pass and (optionally) runs SMAA resolve into the
         /// offscreen target's color attachment.
         endScene: *const fn (ptr: *anyopaque, enable_smaa: bool, smaa_quality: SMAAQuality) void,
@@ -360,8 +391,8 @@ pub const Renderer = struct {
         createShadowMap: *const fn (ptr: *anyopaque, angles: u32) ?*anyopaque,
         /// M7: upload the 1D shadow maps as four rows of `angles` bytes.
         uploadShadowMap: *const fn (ptr: *anyopaque, data: []const u8) void,
-        /// M7: publish the scene's Environment — the ambient colour, the sky
-        /// radiance the GI cascades measure against, and the bounce albedo.
+        /// M7: publish the scene's Environment — the ambient colour and the
+        /// look dials (bounce, bleed, AO, normal strength).
         ///
         /// A separate call rather than an argument to `beginScene` because the
         /// Environment belongs to the SCENE and the camera belongs to the VIEW,
@@ -370,6 +401,16 @@ pub const Renderer = struct {
         /// Threading it through `beginScene` would make every caller pass a
         /// value it usually does not have.
         setEnvironment: *const fn (ptr: *anyopaque, env: SceneEnvironment) void,
+        /// Resolves the new lighting model: blur the occupancy for contact AO
+        /// and the light buffer for bleed, then combine albedo, light, ambient
+        /// and AO into the target the post chain reads.
+        ///
+        /// One call rather than three because the three passes share bind
+        /// groups and an order: a caller that could invoke them separately
+        /// would eventually invoke them in the wrong one. Zero strengths skip
+        /// their passes inside the backend rather than in the caller, so the
+        /// skip stays correct for every backend.
+        resolveLighting: *const fn (ptr: *anyopaque) void,
         /// Creates a texture from RGBA8 pixels (atlas upload). Returns an opaque
         /// handle the backend understands in drawSprites (via the vertex's texture index).
         createTexture: *const fn (ptr: *anyopaque, width: u32, height: u32, pixels: []const u8) ?*anyopaque,
@@ -458,6 +499,9 @@ pub const Renderer = struct {
     pub fn beginScene(self: Renderer, target: OffscreenTarget, camera: Camera) void {
         self.vtable.beginScene(self.ptr, target, camera);
     }
+    pub fn setClearColor(self: Renderer, rgba: [4]f32) void {
+        self.vtable.setClearColor(self.ptr, rgba);
+    }
     pub fn endScene(self: Renderer, enable_smaa: bool, smaa_quality: SMAAQuality) void {
         self.vtable.endScene(self.ptr, enable_smaa, smaa_quality);
     }
@@ -503,6 +547,10 @@ pub const Renderer = struct {
     /// M7: publishes the scene's environment.
     pub fn setEnvironment(self: Renderer, env: SceneEnvironment) void {
         self.vtable.setEnvironment(self.ptr, env);
+    }
+    /// Resolves albedo × (ambient + light + bleed) × AO into the post source.
+    pub fn resolveLighting(self: Renderer) void {
+        self.vtable.resolveLighting(self.ptr);
     }
     pub fn createTexture(self: Renderer, width: u32, height: u32, pixels: []const u8) ?*anyopaque {
         return self.vtable.createTexture(self.ptr, width, height, pixels);

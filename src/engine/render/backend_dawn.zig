@@ -1396,11 +1396,16 @@ pub const Backend = struct {
         const light_bind_group = wgpu.wgpuDeviceCreateBindGroup(device, &.{
             .label = wgpu.StringView.from("light.bind"),
             .layout = light_bgl,
-            .entryCount = 3,
+            .entryCount = 4,
             .entries = &[_]wgpu.BindGroupEntry{
                 .{ .binding = 0, .buffer = light_uniform_buf, .offset = 0, .size = LightUniformBytes },
                 .{ .binding = 1, .textureView = light_shadow_view },
                 .{ .binding = 2, .textureView = light_layer_placeholder_view },
+                // `light.bgl` now has a fourth binding (the sprite normal
+                // attachment). At boot there is no scene target yet, so the
+                // 1x1 white texture stands in — the same fallback beginScene
+                // uses when a target has no normal view.
+                .{ .binding = 3, .textureView = white_view },
             },
         }) orelse return error.BindGroupCreationFailed;
         resources_created += 1;

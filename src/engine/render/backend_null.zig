@@ -32,8 +32,17 @@ pub const Backend = struct {
     /// Kept so a headless test can assert the scene asked for bounce rather than
     /// only that it drew some lights.
     environment: render.SceneEnvironment = .{},
+    /// The clear colour a caller asked for. Null models the knob so headless
+    /// tests can assert that the editor asked for a black viewport without a
+    /// GPU being involved.
+    clear_color: [4]f32 = .{ 0.06, 0.07, 0.10, 1.0 },
     /// M7: post passes the last `endScene` modelled. See `endScene`.
     post_passes: u32 = 0,
+    /// How many light resolves the last frame ran. The null backend models the
+    /// passes rather than drawing them, exactly as it does for post: a headless
+    /// end-to-end test can then tell "the new lighting model was assembled" from
+    /// "the lights were gathered and nothing ever consumed them".
+    light_resolves: u32 = 0,
     /// M5: one pass when an editor overlay drew, 0 otherwise.
     overlay_passes: u32 = 0,
     stats_data: render.FrameStats = .{},
@@ -49,6 +58,7 @@ pub const Backend = struct {
         .createOffscreenTarget = createOffscreenTarget,
         .destroyOffscreenTarget = destroyOffscreenTarget,
         .beginScene = beginScene,
+        .setClearColor = setClearColor,
         .endScene = endScene,
         .drawSprites = drawSprites,
         .gpuParticlesSimulate = gpuParticlesSimulate,
@@ -57,6 +67,7 @@ pub const Backend = struct {
         .createShadowMap = createShadowMap,
         .uploadShadowMap = uploadShadowMap,
         .setEnvironment = setEnvironment,
+        .resolveLighting = resolveLighting,
         .createTexture = createTexture,
         .destroyTexture = destroyTexture,
         .createAtlasManager = createAtlasManager,
@@ -83,6 +94,7 @@ pub const Backend = struct {
         self.stats_data.gpu_passes = 0;
         self.stats_data.overlay_passes = 0;
         self.stats_data.resources_created_frame = 0;
+        self.light_resolves = 0;
     }
 
     fn acquireSurface(ptr: *anyopaque) void {
@@ -131,6 +143,11 @@ pub const Backend = struct {
     fn destroyOffscreenTarget(ptr: *anyopaque, target: render.OffscreenTarget) void {
         _ = ptr;
         _ = target;
+    }
+
+    fn setClearColor(ptr: *anyopaque, rgba: [4]f32) void {
+        const self: *Backend = @ptrCast(@alignCast(ptr));
+        self.clear_color = rgba;
     }
 
     fn beginScene(ptr: *anyopaque, target: render.OffscreenTarget, camera: render.Camera) void {
@@ -187,6 +204,19 @@ fn endScene(ptr: *anyopaque, enable_smaa: bool, smaa_quality: render.SMAAQuality
 fn setEnvironment(ptr: *anyopaque, env: render.SceneEnvironment) void {
     const self: *Backend = @ptrCast(@alignCast(ptr));
     self.environment = env;
+}
+
+/// Models the AO blur, the bleed blur and the resolve. A zero strength really
+/// does skip a pass here, so a scene with all dials at zero pays for one full
+/// pass — the same rule the Dawn backend follows.
+fn resolveLighting(ptr: *anyopaque) void {
+    const self: *Backend = @ptrCast(@alignCast(ptr));
+    var passes: u32 = 1; // the resolve itself always runs
+    if (self.environment.ao_strength > 0) passes += 1;
+    if (self.environment.bleed > 0) passes += 2;
+    self.light_resolves = passes;
+    self.stats_data.render_passes += passes;
+    self.stats_data.draw_calls += passes;
 }
 
 /// M5: there is no swapchain here, so the overlay is counted and dropped.
@@ -415,7 +445,7 @@ test "render light backend null: the light pass is counted and the shadow map up
     // is `angles * 4` bytes. An upload that is not a multiple of the width is
     // silently dropped rather than corrupting a row boundary.
     const angles: u32 = 64;
-    const shadow = [_]u8{0} ** (@as(usize, angles) * 4);
+    const shadow = @as([(@as(usize, angles) * 4)]u8, @splat(0));
     r.uploadShadowMap(&shadow);
     try std.testing.expectEqual(@as(u64, 256), b.shadow_upload_bytes);
 
@@ -506,4 +536,16 @@ test "render light backend null: the shadow map is built once, not once per fram
     _ = r.createShadowMap(0);
     _ = r.createShadowMap(4096);
     try std.testing.expectEqual(@as(u64, 2), b.shadow_map_creations);
+}
+
+test "null backend: the editor's black clear colour is observable" {
+    // The headless suite has no GPU, but it can still prove that the knob
+    // exists and that a caller can ask for pure black without touching the
+    // game's default.
+    var b = Backend{};
+    var r = b.renderer();
+    try std.testing.expectEqual(@as(f32, 0.06), b.clear_color[0]);
+    r.setClearColor(.{ 0, 0, 0, 1 });
+    try std.testing.expectEqual(@as(f32, 0), b.clear_color[0]);
+    try std.testing.expectEqual(@as(f32, 1), b.clear_color[3]);
 }

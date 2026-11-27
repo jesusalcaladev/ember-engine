@@ -44,9 +44,11 @@ struct PostParams {
     /// x = tonemap on, y = bloom intensity, z = bloom threshold, w = bloom
     /// enabled at all.
     flags: vec4f,
-    /// The world-space point the camera is looking at, xy, and its z/w spare.
+    /// The world-space point the camera is looking at, xy.
     focus: vec2f,
-    focus_pad: vec2f,
+    /// Cinematic grade: x = vignette strength, y = chromatic aberration.
+    /// Both are branched out when zero — an ungraded frame pays no extra taps.
+    grade: vec2f,
     /// M9: the scene-transition curtain — rgb and, in alpha, how much of the
     /// screen it covers. Applied LAST, after tonemap, because it is a curtain
     /// hung over the finished image and not part of the image.
@@ -54,9 +56,9 @@ struct PostParams {
     /// M14: CanvasModulate — rgb and, in alpha, the strength. Applied after
     /// tonemap and BEFORE the fade, so a transition curtain is never tinted.
     tint: vec4f,
-    /// x = the mix (0 off, 1 multiply, 2 add, 3 alpha), yzw spare. A vec4 rather
-    /// than an f32 so it lands on a 16-byte boundary, which a uniform struct
-    /// requires after the `tint` vec4.
+    /// x = the mix (0 off, 1 multiply, 2 add, 3 alpha), y = film grain, zw spare.
+    /// A vec4 rather than separate scalars so it lands on a 16-byte boundary,
+    /// which a uniform struct requires after the `tint` vec4.
     tint_mode: vec4f,
 };
 
@@ -157,10 +159,29 @@ fn tonemap(c: vec3f) -> vec3f {
     return clamp((c * (a * c + b)) / (c * (cc * c + d) + e), vec3f(0.0), vec3f(1.0));
 }
 
+/// Deterministic, spatial hash for the film grain. No time uniform: a grain
+/// that crawls frame to frame reads like a broken compression artifact, while
+/// a fixed pattern reads like film. Zero cost when the branch is off.
+fn grainAt(uv: vec2f) -> f32 {
+    let p = uv * vec2f(1920.0, 1080.0);
+    let h = dot(p, vec2f(12.9898, 78.233));
+    return fract(sin(h) * 43758.5453) - 0.5;
+}
+
 /// Pass 4: bloom in, fog and tonemap out. The last thing that touches a pixel.
 @fragment
 fn fs_composite(in: VSOut) -> @location(0) vec4f {
     var c = textureSample(src_tex, src_smp, in.uv).rgb;
+
+    // Chromatic aberration: pull red and blue apart ALONG the radial direction,
+    // so the centre of the image stays sharp and the edges get the lens look.
+    // Two extra samples, only paid for when the dial is non-zero.
+    if (params.grade.y > 0.0) {
+        let dir = (in.uv - 0.5) * params.grade.y * 0.02;
+        let r = textureSample(src_tex, src_smp, in.uv + dir).r;
+        let b = textureSample(src_tex, src_smp, in.uv - dir).b;
+        c = vec3f(r, c.g, b);
+    }
 
     if (params.flags.w > 0.0) {
         c = c + textureSample(bloom_tex, src_smp, in.uv).rgb * params.flags.y;
@@ -202,6 +223,21 @@ fn fs_composite(in: VSOut) -> @location(0) vec4f {
             // alpha: a flat veil over the image.
             c = mix(c, params.tint.rgb, amt);
         }
+    }
+
+    // Vignette after tonemap: darkening before the curve would be rolled off by
+    // it, so the corners would never reach the intended darkness. Smoothstep
+    // keeps the centre untouched and avoids a visible ring.
+    if (params.grade.x > 0.0) {
+        let d = length((in.uv - 0.5) * 2.0);
+        let v = smoothstep(0.35, 1.25, d) * clamp(params.grade.x, 0.0, 1.0);
+        c = c * (1.0 - v);
+    }
+
+    // Film grain, after tint and vignette so neither the tint nor the darkened
+    // corners get a second colour cast from the noise.
+    if (params.tint_mode.y > 0.0) {
+        c = c + grainAt(in.uv) * params.tint_mode.y;
     }
 
     // The fade, last. A transition is a CURTAIN over the finished frame, so

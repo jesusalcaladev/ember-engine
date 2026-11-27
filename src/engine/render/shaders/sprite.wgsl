@@ -43,6 +43,10 @@ struct Instance {
     /// rotation was carried by the ECS, read by the physics and written by the
     /// editor's gizmo — and thrown away on the way to the screen.
     @location(7) rot: f32,
+    /// Per-sprite normal strength, packed into the byte that used to be padding.
+    /// 0..255 with 128 == 1.0. Zero means a flat sprite: the light pass skips
+    /// the normal for it, which keeps normal maps opt-in and otherwise free.
+    @location(8) normal_strength: u32,
 };
 
 struct VSOut {
@@ -55,6 +59,11 @@ struct VSOut {
     // property of the sprite, not of the pixel.
     @location(3) @interpolate(flat) shape: u32, // which mask to apply
     @location(4) @interpolate(flat) layer: u32, // which light layer this is
+    // The atlas rect travels flat so the fragment stage can clamp its normal
+    // taps to THIS sprite's slot. An interpolated rect would give every pixel a
+    // slightly different bound, which is exactly how a packed neighbour bleeds in.
+    @location(5) @interpolate(flat) uv_rect: vec4f,
+    @location(6) @interpolate(flat) normal_strength: f32,
 };
 
 /// Triangle-strip corners from the vertex index: (0,0) (1,0) (0,1) (1,1).
@@ -82,6 +91,10 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VSOut {
     out.local = corner;
     out.shape = inst.shape;
     out.layer = inst.layer;
+    out.uv_rect = inst.uv;
+    // The byte is unorm8 and 128 is the identity. Divide here so the fragment
+    // stage only has to clamp the result to its 0..2 range.
+    out.normal_strength = f32(inst.normal_strength) / 128.0;
     return out;
 }
 
@@ -108,7 +121,18 @@ fn vs_main(@builtin(vertex_index) vi: u32, inst: Instance) -> VSOut {
 struct FragOut {
     @location(0) color: vec4f,
     @location(1) layer: f32,
+    /// Tangent-space normal packed as (x, y, alpha, strength). The light pass
+    /// reads it with `textureLoad` at the pixel's own coordinate, so every
+    /// fragment entry point of this pass must write all three attachments.
+    @location(2) normal: vec4f,
 };
+
+/// One alpha tap, clamped into this sprite's atlas rect. Without the clamp a
+/// bilinear tap at the edge of a packed slot mixes in the neighbour's alpha,
+/// and the gradient would point at the neighbour rather than at this sprite.
+fn rect_alpha(uv: vec2f, rect: vec4f) -> f32 {
+    return textureSample(atlas_tex, atlas_smp, clamp(uv, rect.xy, rect.zw)).a;
+}
 
 @fragment
 fn fs_main(in: VSOut) -> FragOut {
@@ -144,18 +168,41 @@ fn fs_main(in: VSOut) -> FragOut {
     }
 
     var out: FragOut;
-    out.color = in.color * textureSample(atlas_tex, atlas_smp, uv);
+    let texel = textureSample(atlas_tex, atlas_smp, uv);
+    out.color = in.color * texel;
     // The layer, normalized: the target is R8Unorm, so the light pass multiplies
     // by 255 to get the number back. Unorm rather than an integer format
     // because R8Unorm is renderable everywhere an R8Uint is, and one conversion
     // in one place is cheaper than a format that some drivers refuse.
     out.layer = f32(in.layer) / 255.0;
+
+    // NORMAL FROM ALPHA. The sprite's own coverage is the height field, so its
+    // gradient is the direction the surface leans. Four taps one texel apart,
+    // each clamped into this sprite's rect: a tap that crossed into a packed
+    // neighbour would bake a shape that is not ours into our normal.
+    // `inverse` is the one-texel-in-UV scale Globals carries.
+    let t = globals.inverse.xy;
+    let a_l = rect_alpha(in.uv - vec2f(t.x, 0.0), in.uv_rect);
+    let a_r = rect_alpha(in.uv + vec2f(t.x, 0.0), in.uv_rect);
+    let a_u = rect_alpha(in.uv - vec2f(0.0, t.y), in.uv_rect);
+    let a_d = rect_alpha(in.uv + vec2f(0.0, t.y), in.uv_rect);
+    let g = vec2f(a_r - a_l, a_d - a_u);
+    let gl = length(g);
+    var dir = vec2f(0.0);
+    if (gl > 1e-5) {
+        dir = g / gl;
+    }
+    // Strength is allowed past 1.0: a value of 2 exaggerates the tilt without
+    // changing the sprite's colour, which is the whole point of a normal dial.
+    let strength = clamp(in.normal_strength, 0.0, 2.0);
+    let enc = clamp(vec2f(0.5) + dir * 0.5 * strength, vec2f(0.0), vec2f(1.0));
+    out.normal = vec4f(enc.x, enc.y, texel.a, strength);
     return out;
 }
 
 /// Untextured variant (a material without atlas): solid tint per instance.
 @fragment
-/// The untextured variant, and it returns the SAME two outputs as `fs_main`.
+/// The untextured variant, and it returns the SAME three outputs as `fs_main`.
 ///
 /// It used to return a bare `@location(0) vec4f`, which is wrong in a way only a
 /// real GPU notices: the sprite pass has TWO colour attachments, and a fragment
@@ -169,5 +216,8 @@ fn fs_main(in: VSOut) -> FragOut {
 /// to `item_cull_mask`, which reads as "lights do not reach solid geometry"
 /// rather than as the bug it is.
 fn fs_main_solid(in: VSOut) -> FragOut {
-    return FragOut(in.color, f32(in.layer));
+    // A solid sprite has no alpha edge to take a gradient from, so its normal is
+    // exactly (0, 0, 1) in tangent space and its strength is zero. The zero also
+    // tells the light pass to skip normal work for this pixel entirely.
+    return FragOut(in.color, f32(in.layer), vec4f(0.5, 0.5, 1.0, 0.0));
 }

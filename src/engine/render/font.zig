@@ -39,7 +39,7 @@ const font_asset = @import("assets").font_asset;
 const font_info_size = 256;
 
 const FontInfo = struct {
-    storage: [font_info_size]u8 align(8) = [_]u8{0} ** font_info_size,
+    storage: [font_info_size]u8 align(8) = @as([font_info_size]u8, @splat(0)),
 };
 
 // ── The stb_truetype surface we call ─────────────────────────────────────────

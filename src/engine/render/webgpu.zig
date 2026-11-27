@@ -82,6 +82,10 @@ pub const TextureFormat_BGRA8Unorm: c_uint = 0x0000001B;
 pub const TextureFormat_BGRA8UnormSrgb: c_uint = 0x0000001C;
 pub const TextureFormat_RGBA8Unorm: c_uint = 0x00000016;
 pub const TextureFormat_RGBA8UnormSrgb: c_uint = 0x00000017;
+/// The lighting pass accumulates into a half-float target. The value comes
+/// from this checkout's generated `webgpu.h` (0x28), not from the older
+/// upstream numbering — the two differ from BGRA8 onward.
+pub const TextureFormat_RGBA16Float: c_uint = 0x00000028;
 pub const TextureFormat_R8Unorm: c_uint = 0x00000001;
 pub const TextureFormat_Depth24PlusStencil8: c_uint = 0x0000002F;
 pub const TextureFormat_Depth32Float: c_uint = 0x00000030;

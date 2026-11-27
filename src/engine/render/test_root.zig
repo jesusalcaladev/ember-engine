@@ -62,6 +62,14 @@ pub const lighting_driver = @import("lighting_driver.zig");
 pub const backend_null = @import("backend_null.zig");
 pub const atlas_bridge = @import("atlas_bridge.zig");
 pub const asset_reload = @import("asset_reload.zig");
+/// M15: the tilemap renderer. Named here so its test is collected: being a
+/// public declaration of `render.zig` was not enough, because the renderer's
+/// own tests were never collected from a module-rooted suite.
+pub const tilemap = @import("tilemap.zig");
+/// The renderer interface itself. Nearly every subsystem below imports it,
+/// but naming it here makes the collection point explicit rather than a side
+/// effect of whichever file happens to import it first.
+pub const render = @import("render.zig");
 
 test {
     _ = batcher;
@@ -78,6 +86,8 @@ test {
     _ = backend_null;
     _ = atlas_bridge;
     _ = asset_reload;
+    _ = tilemap;
+    _ = render;
 
     // `refAllDecls` on the root as well, deliberately. The explicit references
     // above are what pull each file's own top-level tests in; this is cheap
@@ -188,5 +198,9 @@ test "the renderer's tests are in this binary, not just its code" {
             @compileError("font.zig is reachable as a module, so its tests are compiled and never run");
         if (!isRootModule(ui_draw.FontSource))
             @compileError("ui_draw.zig is reachable as a module, so its tests are compiled and never run");
+        if (!isRootModule(tilemap.TileMapRenderer))
+            @compileError("tilemap.zig is reachable as a module, so its tests are compiled and never run");
+        if (!isRootModule(render.Renderer))
+            @compileError("render.zig is reachable as a module, so its tests are compiled and never run");
     }
 }
