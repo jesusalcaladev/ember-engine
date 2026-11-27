@@ -221,7 +221,7 @@ test "float respects lo and hi" {
 
 test "int is inclusive on both ends and biased-free" {
     var r = Rng.init(11);
-    var counts = [_]u32{0} ** 7; // 0..6
+    var counts = @as([7]u32, @splat(0)); // 0..6
     var saw_lo = false;
     var saw_hi = false;
     const n = 70_000;

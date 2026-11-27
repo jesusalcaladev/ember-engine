@@ -11,6 +11,7 @@
 //! Linux only in M0. On other targets every accessor returns zeros and the
 //! frame loop is unchanged.
 
+const fmt_compat = @import("fmt_compat");
 const std = @import("std");
 const builtin = @import("builtin");
 const core_time = @import("time.zig");
@@ -35,7 +36,7 @@ pub const Sampler = struct {
     period_ms: u32 = 250,
 
     writes: std.atomic.Value(u64) = .init(0),
-    samples: [CAP]Sample = [_]Sample{.{}} ** CAP,
+    samples: [CAP]Sample = @as([CAP]Sample, @splat(.{})),
 
     peak_rss: std.atomic.Value(u64) = .init(0),
     main_tid: i32 = 0,
@@ -204,7 +205,7 @@ fn readProcStatTicks(path: [*:0]const u8) u64 {
 fn readTidTicks(tid: i32) u64 {
     var buf: [2048]u8 = undefined;
     var path: [64]u8 = undefined;
-    const p = std.fmt.bufPrintZ(&path, "/proc/self/task/{d}/stat", .{tid}) catch return 0;
+    const p = fmt_compat.bufPrintZ(&path, "/proc/self/task/{d}/stat", .{tid}) catch return 0;
     const len = readFileInto(p, &buf) orelse return 0;
     return parseStatTicks(buf[0..len]);
 }

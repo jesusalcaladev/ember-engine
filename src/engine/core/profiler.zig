@@ -60,9 +60,9 @@ pub const Zone = struct {
     hits_frame: u32 = 0,
 
     // per-call inclusive histogram (µs) -> percentile per zone without sort
-    hist: [HIST_BUCKETS]u32 = [_]u32{0} ** HIST_BUCKETS,
+    hist: [HIST_BUCKETS]u32 = @as([HIST_BUCKETS]u32, @splat(0)),
     // per-frame inclusive µs, circular
-    timeline: [HISTORY_FRAMES]u16 = [_]u16{0} ** HISTORY_FRAMES,
+    timeline: [HISTORY_FRAMES]u16 = @as([HISTORY_FRAMES]u16, @splat(0)),
 
     fn resetStats(self: *Zone) void {
         self.ns_total = 0;
@@ -70,8 +70,8 @@ pub const Zone = struct {
         self.ns_max = 0;
         self.self_ns_total = 0;
         self.self_ns_max = 0;
-        self.hist = [_]u32{0} ** HIST_BUCKETS;
-        self.timeline = [_]u16{0} ** HISTORY_FRAMES;
+        self.hist = @as([HIST_BUCKETS]u32, @splat(0));
+        self.timeline = @as([HISTORY_FRAMES]u16, @splat(0));
     }
 };
 
@@ -176,7 +176,7 @@ pub const Counters = struct {
 pub const Profiler = struct {
     zones: [MAX_ZONES]Zone = undefined,
     zone_count: usize = 0,
-    hash_slots: [HASH_CAP]u16 = [_]u16{EMPTY} ** HASH_CAP,
+    hash_slots: [HASH_CAP]u16 = @as([HASH_CAP]u16, @splat(EMPTY)),
 
     timers: [MAX_DEPTH]ZoneTimer = undefined,
     stack: [MAX_DEPTH]StackEntry = undefined,

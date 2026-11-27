@@ -216,7 +216,7 @@ pub const Trace = struct {
 };
 
 test "trace records frames and wraps like a ring" {
-    var buf: [8192]u8 = [_]u8{0} ** 8192;
+    var buf: [8192]u8 = @as([8192]u8, @splat(0));
     var arena = std.heap.FixedBufferAllocator.init(&buf);
     const alloc = arena.allocator();
 
@@ -244,7 +244,7 @@ test "trace records frames and wraps like a ring" {
 }
 
 test "perfetto export contains frames, zones and counters" {
-    var buf: [8192]u8 = [_]u8{0} ** 8192;
+    var buf: [8192]u8 = @as([8192]u8, @splat(0));
     var arena = std.heap.FixedBufferAllocator.init(&buf);
     const alloc = arena.allocator();
 

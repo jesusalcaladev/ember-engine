@@ -18,6 +18,10 @@ pub const math = @import("math.zig");
 pub const random = @import("random.zig");
 pub const noise = @import("noise.zig");
 pub const global_noise = @import("global_noise.zig");
+/// General-purpose, zero-allocation typed event bus. `ecs/signals.zig` stays
+/// the actor-scoped channel and `audio/bus.zig` the voice router; this one is
+/// for "something happened" messages a game or tool publishes once a frame.
+pub const event_bus = @import("event_bus.zig");
 
 /// Reads a whole (small) file into `buf`. Fixed-buffer, no allocation: the
 /// CI gate uses it to read a report.json.

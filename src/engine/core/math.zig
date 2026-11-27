@@ -3,6 +3,7 @@
 //! Column-major (compatible with WGSL mat4x4<f32>). Grows per milestone;
 //! nothing here allocates memory.
 
+const type_info = @import("type_info");
 const std = @import("std");
 
 pub const Vec2 = struct {
@@ -91,6 +92,49 @@ pub const Vec2 = struct {
     /// Component-wise maximum.
     pub fn maxComponents(a: Vec2, b: Vec2) Vec2 {
         return .{ .x = @max(a.x, b.x), .y = @max(a.y, b.y) };
+    }
+
+    /// Moves toward `target` by at most `max_delta` along the straight line.
+    /// A distance cap, not a per-component cap (which would move diagonally
+    /// faster than the limit).
+    pub fn moveToward(a: Vec2, target: Vec2, max_delta: f32) Vec2 {
+        const diff = target.sub(a);
+        const d = diff.len();
+        if (d == 0 or d <= max_delta) return target;
+        return a.add(diff.scale(max_delta / d));
+    }
+
+    /// Frame-rate independent exponential approach, component by component.
+    pub fn damp(a: Vec2, b: Vec2, rate: f32, dt: f32) Vec2 {
+        return .{ .x = dampScalar(a.x, b.x, rate, dt), .y = dampScalar(a.y, b.y, rate, dt) };
+    }
+
+    /// The part of `a` along `b` (a vector, not a scalar). Zero `b` maps to
+    /// zero: there is no direction to project onto.
+    pub fn project(a: Vec2, b: Vec2) Vec2 {
+        const d2 = b.dot(b);
+        if (d2 == 0) return Vec2.zero;
+        return b.scale(a.dot(b) / d2);
+    }
+
+    /// The part of `a` perpendicular to `b`: `a - project(a, b)`.
+    pub fn reject(a: Vec2, b: Vec2) Vec2 {
+        return a.sub(a.project(b));
+    }
+
+    /// Snaps both components to the nearest multiple of `step`.
+    pub fn snap(v: Vec2, step_size: f32) Vec2 {
+        return .{ .x = snapScalar(v.x, step_size), .y = snapScalar(v.y, step_size) };
+    }
+
+    /// Closest point to `p` on the segment `a`→`b`. Ends are included, so a
+    /// point beyond the segment lands on its nearer endpoint.
+    pub fn closestPointOnSegment(p: Vec2, a: Vec2, b: Vec2) Vec2 {
+        const ab = b.sub(a);
+        const d2 = ab.dot(ab);
+        if (d2 == 0) return a;
+        const t = clamp(p.sub(a).dot(ab) / d2, 0, 1);
+        return a.add(ab.scale(t));
     }
 };
 
@@ -216,6 +260,11 @@ pub fn damp(a: f32, b: f32, rate: f32, dt: f32) f32 {
     return lerpF(a, b, 1.0 - pow(2.0, -rate * dt));
 }
 
+/// Scalar aliases for the Vec2 methods with the same name. Zig resolves a
+/// method before a file-scope function, so `damp` inside `Vec2.damp` would be
+/// ambiguous; the alias makes the intended overload explicit.
+const dampScalar = damp;
+
 /// Wraps `v` into `[lo, hi)` (like modulo but with a live floor). `hi == lo`
 /// returns `lo` to stay finite.
 pub fn wrap(v: f32, lo: f32, hi: f32) f32 {
@@ -245,6 +294,89 @@ pub fn radToDeg(rad: f32) f32 {
 /// gameplay uses it to paper over float noise without a magic epsilon).
 pub fn isClose(a: f32, b: f32, tolerance: f32) bool {
     return @abs(a - b) <= tolerance;
+}
+
+// ── Angles, curves and snapping ─────────────────────────────────────────────
+//
+// These are the helpers a 2D game reaches for after `lerp` and `clamp`: a
+// shortest turn, a rotation that does not spin the long way round, and the
+// curves a tween/camera cannot express with a straight line.
+
+pub fn tan(v: f32) f32 {
+    return std.math.tan(v);
+}
+
+/// Inverse sine. Out-of-range input is CLAMPED, not allowed to produce NaN:
+/// a dot product drifted to 1.0000001 by float error is normal in gameplay.
+pub fn asin(v: f32) f32 {
+    return std.math.asin(clamp(v, -1, 1));
+}
+pub fn acos(v: f32) f32 {
+    return std.math.acos(clamp(v, -1, 1));
+}
+pub fn atan(v: f32) f32 {
+    return std.math.atan(v);
+}
+
+/// The signed shortest turn from `from` to `to`, in `[-π, π)`. A rotation of
+/// 359° to 1° is +2°, not -358° — the single most common angle bug.
+pub fn angleDelta(from: f32, to: f32) f32 {
+    return wrap(to - from, -pi, pi);
+}
+
+/// Interpolates two angles along the shortest arc and returns a normalised
+/// angle in `[-π, π)`.
+pub fn lerpAngle(from: f32, to: f32, t: f32) f32 {
+    return wrap(from + angleDelta(from, to) * t, -pi, pi);
+}
+
+/// Moves an angle toward another by at most `max_delta` radians, the angular
+/// form of `moveToward`.
+pub fn approachAngle(from: f32, to: f32, max_delta: f32) f32 {
+    return wrap(from + moveToward(0, angleDelta(from, to), max_delta), -pi, pi);
+}
+
+/// Rounds `v` to the nearest multiple of `step`. A zero or negative step is
+/// a no-op: a grid that has no cell size cannot snap.
+pub fn snap(v: f32, step_size: f32) f32 {
+    if (step_size <= 0) return v;
+    return @round(v / step_size) * step_size;
+}
+
+const snapScalar = snap;
+
+/// The inverse of `smoothstep`: given the eased value, returns the `t` that
+/// produced it. The analytic inverse of `3t² - 2t³` is
+/// `0.5 - sin(asin(1 - 2x) / 3)`.
+pub fn inverseSmoothstep(edge0: f32, edge1: f32, v: f32) f32 {
+    const t = clamp(inverseLerp(edge0, edge1, v), 0, 1);
+    return 0.5 - @sin(std.math.asin(1.0 - 2.0 * t) / 3.0);
+}
+
+/// `remap` clamped to the output range: for a progress bar or a colour ramp,
+/// an out-of-range input must not produce an out-of-range channel.
+pub fn remapClamped(v: f32, in_lo: f32, in_hi: f32, out_lo: f32, out_hi: f32) f32 {
+    const t = clamp(inverseLerp(in_lo, in_hi, v), 0, 1);
+    return lerpF(out_lo, out_hi, t);
+}
+
+/// Cubic Bézier in one dimension (the scalar used by every 2D curve). `p1`
+/// and `p2` are control points; `t` is in [0, 1].
+pub fn bezier3(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) f32 {
+    const u = clamp(t, 0, 1);
+    const s = 1.0 - u;
+    return s * s * s * p0 + 3.0 * s * s * u * p1 + 3.0 * s * u * u * p2 + u * u * u * p3;
+}
+
+/// Centripetal-looking Catmull-Rom through `p1` and `p2`, with `p0`/`p3`
+/// supplying the tangents. The workhorse for camera paths and trails.
+pub fn catmullRom(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) f32 {
+    const u = clamp(t, 0, 1);
+    const sq = u * u;
+    const cube = sq * u;
+    return 0.5 * ((2.0 * p1) + (-p0 + p2) * u +
+        (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * sq +
+        (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * cube);
 }
 
 // ── Easing ───────────────────────────────────────────────────────────────────
@@ -303,7 +435,7 @@ pub const Easing = enum(u8) {
     /// reported failure and not a silent "linear" that looks like the tween
     /// simply ignored the option.
     pub fn fromName(name: []const u8) ?Easing {
-        inline for (@typeInfo(Easing).@"enum".fields) |f| {
+        inline for (type_info.enumFields(Easing)) |f| {
             if (std.mem.eql(u8, name, f.name)) return @enumFromInt(f.value);
         }
         return null;
@@ -430,8 +562,8 @@ pub fn easeByName(name: []const u8, t: f32) ?f32 {
 /// Every easing name, in the order `Easing` declares them. The list a script
 /// reads to discover what exists.
 pub const easing_names = blk: {
-    var names: [@typeInfo(Easing).@"enum".fields.len][]const u8 = undefined;
-    for (@typeInfo(Easing).@"enum".fields, 0..) |f, i| {
+    var names: [type_info.enumFields(Easing).len][]const u8 = undefined;
+    for (type_info.enumFields(Easing), 0..) |f, i| {
         names[i] = f.name;
     }
     break :blk names;
@@ -783,10 +915,71 @@ test "Rect2 fromCenter places the box around a point" {
     try std.testing.expectEqual(Vec2{ .x = 100, .y = 100 }, r.center());
 }
 
+test "the angles take the short way round and stay normalised" {
+    try std.testing.expectApproxEqAbs(@as(f32, 0), angleDelta(0, 0), 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), angleDelta(0.1, 0.6), 0.0001);
+    // 359° -> 1° is +2°, not -358°.
+    const a = degToRad(359);
+    const b = degToRad(1);
+    try std.testing.expectApproxEqAbs(degToRad(2), angleDelta(a, b), 0.0001);
+    try std.testing.expectApproxEqAbs(degToRad(-2), angleDelta(b, a), 0.0001);
+    try std.testing.expectApproxEqAbs(degToRad(0.5), lerpAngle(0, degToRad(1), 0.5), 0.0001);
+    // With a large cap the function reaches the TARGET (1°), not the +2° delta.
+    try std.testing.expectApproxEqAbs(b, approachAngle(a, b, 10), 0.0001);
+    try std.testing.expect(lerpAngle(-pi + 0.1, pi - 0.1, 0.5) >= -pi);
+    try std.testing.expect(lerpAngle(-pi + 0.1, pi - 0.1, 0.5) < pi);
+}
+
+test "snap and the clamped remap are total on bad input" {
+    try std.testing.expectApproxEqAbs(@as(f32, 10), snap(12, 5), 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, -10), snap(-12, 5), 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 12), snap(12, 0), 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), remapClamped(99, 0, 10, 0, 1), 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), remapClamped(-99, 0, 10, 0, 1), 0.0001);
+}
+
+test "the curves end where their control points say and the inverse undoes smoothstep" {
+    try std.testing.expectApproxEqAbs(@as(f32, 0), bezier3(0, 9, -9, 1, 0), 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), bezier3(0, 9, -9, 1, 1), 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), catmullRom(0, 0, 10, 10, 0), 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 10), catmullRom(0, 0, 10, 10, 1), 0.0001);
+    var i: usize = 0;
+    while (i <= 100) : (i += 1) {
+        const t = @as(f32, @floatFromInt(i)) / 100;
+        try std.testing.expectApproxEqAbs(t, inverseSmoothstep(0, 1, smoothstep(0, 1, t)), 0.001);
+    }
+    // Domain-clamped inverse trig never produces NaN.
+    try std.testing.expect(std.math.isFinite(asin(1.5)));
+    try std.testing.expect(std.math.isFinite(acos(-1.5)));
+}
+
+test "Vec2.move_toward caps distance, not components" {
+    const a = Vec2{ .x = 0, .y = 0 };
+    const b = Vec2{ .x = 10, .y = 0 };
+    const capped = a.moveToward(b, 4);
+    try std.testing.expectApproxEqAbs(@as(f32, 4), capped.x, 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0), capped.y, 0.0001);
+    try std.testing.expectEqual(b, a.moveToward(b, 100));
+    const moved = a.moveToward(Vec2{ .x = 10, .y = 10 }, 10);
+    try std.testing.expectApproxEqAbs(@as(f32, 10), moved.len(), 0.0001);
+}
+
+test "Vec2 project, reject, snap and segment query" {
+    const v = Vec2{ .x = 3, .y = 4 };
+    try std.testing.expectEqual(Vec2{ .x = 3, .y = 0 }, v.project(Vec2{ .x = 1, .y = 0 }));
+    try std.testing.expectEqual(Vec2{ .x = 0, .y = 4 }, v.reject(Vec2{ .x = 1, .y = 0 }));
+    try std.testing.expectEqual(Vec2.zero, v.project(Vec2.zero));
+    try std.testing.expectEqual(Vec2{ .x = 10, .y = -5 }, (Vec2{ .x = 12, .y = -7 }).snap(5));
+    const a = Vec2{ .x = 0, .y = 0 };
+    const b = Vec2{ .x = 10, .y = 0 };
+    try std.testing.expectEqual(Vec2{ .x = 7, .y = 0 }, (Vec2{ .x = 7, .y = 9 }).closestPointOnSegment(a, b));
+    try std.testing.expectEqual(a, (Vec2{ .x = -5, .y = 9 }).closestPointOnSegment(a, b));
+}
+
 // ── Easing tests ─────────────────────────────────────────────────────────────
 
 test "every easing starts at 0 and ends at 1" {
-    inline for (@typeInfo(Easing).@"enum".fields) |f| {
+    inline for (type_info.enumFields(Easing)) |f| {
         const kind: Easing = @enumFromInt(f.value);
         const at0 = ease(kind, 0);
         const at1 = ease(kind, 1);
@@ -840,3 +1033,4 @@ test "an easing resolves by the name a script writes" {
     try std.testing.expect(easeByName("out_bak", 0.5) == null);
     try std.testing.expectApproxEqAbs(ease(.out_back, 0.25), easeByName("out_back", 0.25).?, 0.0001);
 }
+

@@ -301,6 +301,88 @@ pub fn ridged(seed: u64, x: f32, y: f32, octaves: u8, basis: Basis) f32 {
     return std.math.clamp(sum / norm, 0.0, 1.0);
 }
 
+// ── The rest of the procedural toolkit ──────────────────────────────────────
+//
+// All of these compose the same pure bases. Nothing here allocates, keeps
+// state or uses a hidden global seed, so a level generated twice is identical.
+
+/// 1D value noise in `[-1, 1]`. Useful for a value that varies along one axis
+/// (a patrol path, a scrolling water level) without paying for a 2D field.
+pub fn value1D(seed: u64, x: f32) f32 {
+    const xi = @floor(x);
+    const t = x - xi;
+    const ix: i32 = @intFromFloat(xi);
+    const a = hash2(seed, ix, 0);
+    const b = hash2(seed, ix + 1, 0);
+    return lerp(a, b, fade(t)) * 2.0 - 1.0;
+}
+
+/// Worley/cellular noise: distance to the nearest of one jittered feature
+/// point per lattice cell, normalised to `[0, 1]` by the largest possible
+/// distance in the 3×3 neighbourhood. `1 - cellular` is the classic cracked
+/// stone / cell pattern; the raw distance is the basis for a Voronoi lookup.
+pub fn cellular(seed: u64, x: f32, y: f32) f32 {
+    const xi = @floor(x);
+    const yi = @floor(y);
+    const cx: i32 = @intFromFloat(xi);
+    const cy: i32 = @intFromFloat(yi);
+    var best: f32 = std.math.inf(f32);
+    var dy: i32 = -1;
+    while (dy <= 1) : (dy += 1) {
+        var dx: i32 = -1;
+        while (dx <= 1) : (dx += 1) {
+            const gx = cx + dx;
+            const gy = cy + dy;
+            // Two independent hashes put the point inside its own cell.
+            const px = @as(f32, @floatFromInt(gx)) + hash2(seed ^ 0x9E3779B97F4A7C15, gx, gy);
+            const py = @as(f32, @floatFromInt(gy)) + hash2(seed ^ 0xC2B2AE3D27D4EB4F, gx, gy);
+            const ox = px - x;
+            const oy = py - y;
+            const d2 = ox * ox + oy * oy;
+            best = @min(best, d2);
+        }
+    }
+    return std.math.clamp(@sqrt(best) * (1.0 / std.math.sqrt2), 0.0, 1.0);
+}
+
+/// Turbulence: the sum of ABSOLUTE octaves, remapped to `[-1, 1]` so it obeys
+/// the same range contract as every other `noise.*` function. The folds make
+/// a cloudier, more billowy field than plain fbm.
+pub fn turbulence(seed: u64, x: f32, y: f32, octaves: u8, basis: Basis) f32 {
+    const n_octaves: usize = @min(octaves, max_octaves);
+    var sum: f32 = 0.0;
+    var amplitude: f32 = 1.0;
+    var norm: f32 = 0.0;
+    var fx = x;
+    var fy = y;
+    for (0..n_octaves) |_| {
+        sum += amplitude * @abs(basis.eval(seed, fx, fy));
+        norm += amplitude;
+        amplitude *= 0.5;
+        const next_x = fx * 2.0 * 0.8 - fy * 2.0 * 0.6;
+        const next_y = fx * 2.0 * 0.6 + fy * 2.0 * 0.8;
+        fx = next_x;
+        fy = next_y;
+    }
+    if (norm == 0.0) return 0.0;
+    return std.math.clamp(sum / norm * 2.0 - 1.0, -1.0, 1.0);
+}
+
+/// Domain warp: offsets the sample position by another noise field before
+/// evaluating the base. This is what turns a straight fbm ridge into a
+/// meandering river or a wrinkled cloud edge.
+pub fn domainWarp(seed: u64, x: f32, y: f32, strength: f32, basis: Basis) f32 {
+    const qx = fbm(seed, x, y, 2, basis);
+    const qy = fbm(seed ^ 0x5851F42D4C957F2D, x + 5.2, y + 1.3, 2, basis);
+    return basis.eval(seed, x + qx * strength, y + qy * strength);
+}
+
+/// Maps a noise sample from `[-1, 1]` to `[0, 1]` for use as a blend factor,
+/// height or colour channel. Clamped, so an out-of-range caller cannot leak.
+pub fn range01(v: f32) f32 {
+    return std.math.clamp(v * 0.5 + 0.5, 0.0, 1.0);
+}
+
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
@@ -466,4 +548,37 @@ test "negative coordinates work (the classic floor-division bug)" {
             try testing.expect(n >= -1.0 and n <= 1.0);
         }
     }
+}
+
+test "the extended noise toolkit stays in range and is deterministic" {
+    for ([_]f32{ -50, -1.25, 0, 3.7, 512.5 }) |x| {
+        const v1 = value1D(7, x);
+        try testing.expect(std.math.isFinite(v1));
+        try testing.expect(v1 >= -1.0 and v1 <= 1.0);
+        try testing.expectEqual(v1, value1D(7, x));
+
+        const cell = cellular(7, x, x * 0.5);
+        try testing.expect(cell >= 0.0 and cell <= 1.0);
+        try testing.expectEqual(cell, cellular(7, x, x * 0.5));
+
+        const turb = turbulence(7, x, x * 0.5, 4, .simplex);
+        try testing.expect(turb >= -1.0 and turb <= 1.0);
+
+        const warp = domainWarp(7, x, x * 0.5, 2, .perlin);
+        try testing.expect(warp >= -1.0 and warp <= 1.0);
+
+        const unit = range01(v1);
+        try testing.expect(unit >= 0.0 and unit <= 1.0);
+    }
+    // The fields are not constants: a 3x3 Worley neighbourhood actually has
+    // variation, otherwise every cell would report the same distance.
+    var lo: f32 = std.math.inf(f32);
+    var hi: f32 = -std.math.inf(f32);
+    var i: usize = 0;
+    while (i < 64) : (i += 1) {
+        const c = cellular(3, @as(f32, @floatFromInt(i)) * 0.37, 4.2);
+        lo = @min(lo, c);
+        hi = @max(hi, c);
+    }
+    try testing.expect(hi - lo > 0.1);
 }

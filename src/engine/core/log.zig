@@ -37,13 +37,37 @@ pub const Level = enum(u8) {
 /// Minimum level that gets emitted (the rest is dropped early).
 pub var min_level: Level = .info;
 
-// The sink is stderr by design in M0: Zig function pointers cannot be
-// generic and allocation-free formatting needs comptime fmt. The editor will
-// redirect the runtime's stderr to its console panel (no extra cost).
+// One optional sink, installed at boot by the editor. A plain function
+// pointer is enough: formatting is still comptime, the line is written into a
+// stack buffer with no allocation, and stderr keeps receiving every line —
+// redirecting the console must never make a headless failure disappear.
+pub const SinkFn = *const fn (level: Level, line: []const u8) void;
+/// Installed once at boot, before any worker starts. A sink MUST be safe to
+/// call from the emitting thread: today every `log.*` is on the main thread;
+/// if a device thread ever logs, its sink must synchronise its own storage.
+pub var sink: ?SinkFn = null;
 
 fn log(level: Level, comptime fmt: []const u8, args: anytype) void {
     if (@intFromEnum(level) > @intFromEnum(min_level)) return;
-    std.debug.print("[{s}] " ++ fmt ++ "\n", .{level.label()} ++ args);
+    var buf: [1024]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, "[{s}] " ++ fmt, .{level.label()} ++ args) catch blk: {
+        // A line longer than the stack buffer still goes to BOTH outputs.
+        // Truncating the sink copy is honest (it ends with an ellipsis), while
+        // stderr keeps the full line for a log file or a terminal scrollback.
+        var prefix_buf: [64]u8 = undefined;
+        const prefix = std.fmt.bufPrint(&prefix_buf, "[{s}] ", .{level.label()}) catch "";
+        const room = buf.len - prefix.len - 3;
+        @memcpy(buf[0..prefix.len], prefix);
+        // Use the ACTUAL bytes written: if only the full line overflowed and
+        // the remainder fits in `room`, stamping the ellipsis at `room` would
+        // leave uninitialised stack garbage between the text and the "...".
+        const written = std.fmt.bufPrint(buf[prefix.len .. prefix.len + room], fmt, args) catch &[_]u8{};
+        const end = prefix.len + written.len;
+        @memcpy(buf[end..][0..3], "...");
+        break :blk buf[0 .. end + 3];
+    };
+    if (sink) |f| f(level, line);
+    std.debug.print("{s}\n", .{line});
 }
 
 pub fn err(comptime fmt: []const u8, args: anytype) void {
@@ -106,4 +130,28 @@ test "level filter" {
     const out = buf[0..n];
     try std.testing.expect(std.mem.indexOf(u8, out, "not visible") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, "visible 2") != null);
+}
+
+test "the editor sink receives the same formatted line as stderr" {
+    // A sink that silently swallowed lines would make the Console panel look
+    // connected while showing nothing. Assert the exact text and level.
+    const seen = struct {
+        var level: Level = .debug;
+        var text: [128]u8 = undefined;
+        var len: usize = 0;
+
+        fn capture(l: Level, line: []const u8) void {
+            level = l;
+            len = @min(line.len, text.len);
+            @memcpy(text[0..len], line[0..len]);
+        }
+    };
+
+    const previous = sink;
+    defer sink = previous;
+    sink = seen.capture;
+
+    warn("sink check {d}", .{47});
+    try std.testing.expectEqual(Level.warn, seen.level);
+    try std.testing.expectEqualStrings("[WARN] sink check 47", seen.text[0..seen.len]);
 }
