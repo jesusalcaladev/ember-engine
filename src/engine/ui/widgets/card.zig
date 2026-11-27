@@ -170,6 +170,12 @@ pub const Collapse = struct {
     open: *bool,
     icon: ?icons.Icon = null,
     trailing: ?[]const u8 = null,
+    /// Optional buttons on the right of the header (Unity's help/gear icons).
+    /// The collapse hit is narrowed by `actions_width`, so a click on an
+    /// action can never also toggle the section — the classic overlap bug.
+    actions: ?*const fn (ctx: *Context, arg: ?*anyopaque) void = null,
+    actions_arg: ?*anyopaque = null,
+    actions_width: f32 = 44,
     disabled: bool = false,
     height: f32 = 0,
 };
@@ -180,14 +186,30 @@ pub fn collapse(c: Collapse) bool {
     const h = if (c.height > 0) c.height else m.row_h();
 
     var toggled = false;
-    const hit = widget.submit(cimgui.text(c.id), draw.contentAvail().x, h, c.disabled);
+    const origin = draw.cursorPos();
+    const avail = draw.contentAvail().x;
+    const hit_w = if (c.actions != null) @max(avail - c.actions_width, 1) else avail;
+    const hit = widget.submit(cimgui.text(c.id), hit_w, h, c.disabled);
+    // The item is submitted, so the cursor already sits BELOW the header. Save
+    // that right now: the action buttons have to move the cursor to the right
+    // edge to draw themselves, and restoring `origin` afterwards (which is what
+    // this used to do) put the first field of every component ON TOP of its
+    // own header. That was the overlap in the Inspector.
+    const after = draw.cursorPos();
     const list = draw.itemList();
     const r = hit.rect;
 
-    if (hit.state != .idle) {
-        list.rect(draw.inset(r, 2), theme.fill(t, hit.state), m.radius_sm());
-    }
-    var x = r.min.x + 4;
+    // Unity's component header is a full-width stripe, not a floating label.
+    // The stripe is what makes a long component list scannable: the sections
+    // read as blocks, not as one wall of fields.
+    list.rect(
+        r,
+        if (hit.state != .idle) theme.fill(t, hit.state) else t.colors.surface_hi,
+        m.radius_sm(),
+    );
+    list.rectOutline(r, t.colors.border, m.radius_sm(), 1);
+
+    var x = r.min.x + 6;
     const cy = r.min.y + h * 0.5;
     icons.render(
         list,
@@ -197,12 +219,19 @@ pub fn collapse(c: Collapse) bool {
         16,
         0,
     );
-    x += 20;
+    x += 22;
     if (c.icon) |ic| {
         icons.render(list, ic, .{ .x = x + 8, .y = cy }, t.colors.text_dim, 16, 0);
         x += 20;
     }
-    list.text(.{ .x = x, .y = r.min.y + (h - 16) * 0.5 }, theme.textColor(t, hit.state), c.label);
+    // The label is measured against the space the actions leave, so a long
+    // component name is clipped instead of running under the buttons.
+    const label_room = @max((if (c.actions != null) hit_w else r.max.x - r.min.x) - (x - r.min.x) - 8, 16);
+    list.text(
+        .{ .x = x, .y = r.min.y + (h - 16) * 0.5 },
+        theme.textColor(t, hit.state),
+        fitText(c.label, label_room),
+    );
     if (c.trailing) |tr| {
         const size = draw.textSize(tr);
         list.text(
@@ -211,16 +240,35 @@ pub fn collapse(c: Collapse) bool {
             tr,
         );
     }
+    if (c.actions) |draw_actions| {
+        draw.setCursorPos(.{ .x = origin.x + hit_w, .y = origin.y });
+        draw_actions(c.ctx, c.actions_arg);
+        draw.setCursorPos(after);
+    }
     if (hit.hovered and hit.clicked) {
         c.open.* = !c.open.*;
         toggled = true;
     }
     if (toggled or (hit.clicked)) return true;
     if (c.open.*) {
-        cimgui.ember_ui_indent(m.space(2));
-        cimgui.ember_ui_dummy(1, 0);
+        const indent = m.space(2);
+        cimgui.ember_ui_indent(indent);
+        // `after` already includes the item spacing; adding a dummy here would
+        // add a second gap and make the header look detached from its fields.
+        draw.setCursorPos(.{ .x = origin.x + indent, .y = after.y });
     }
     return toggled;
+}
+
+/// The longest prefix of `text` that fits `w`, so a label in a fixed column is
+/// cut by its own column instead of printed over the field beside it.
+fn fitText(text: []const u8, w: f32) []const u8 {
+    if (draw.textSize(text).x <= w) return text;
+    var end = text.len;
+    while (end > 0) : (end -= 1) {
+        if (draw.textSize(text[0..end]).x <= w) return text[0..end];
+    }
+    return text[0..0];
 }
 
 /// The counterpart of `collapse`: closes what it opened. Separate on purpose,

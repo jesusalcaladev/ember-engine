@@ -27,6 +27,7 @@
 const std = @import("std");
 const engine = @import("engine");
 const ui = @import("ui");
+const editor = @import("editor");
 
 const ecs = engine.ecs;
 const session = @import("session");
@@ -40,6 +41,11 @@ const viewport_mod = @import("viewport.zig");
 const prefab_mod = @import("prefab.zig");
 const curve_panel = @import("curve_panel.zig");
 const audio_panel = @import("audio_panel.zig");
+const new_project = @import("new_project.zig");
+// The engine's `editor` module publishes this leaf. A relative import crosses
+// the module boundary and does not compile. The bridge CLI imports the SAME
+// module, so "Open in External Editor" and `ember-bridge open` cannot drift.
+const external = editor.external;
 
 pub const Entity = ecs.Entity;
 pub const Model = session.model.Model;
@@ -69,6 +75,43 @@ pub const drag_kinds = struct {
 pub fn encodeEntity(e: Entity, buf: *[8]u8) void {
     std.mem.writeInt(u32, buf[0..4], e.index, .little);
     std.mem.writeInt(u32, buf[4..8], e.generation, .little);
+}
+
+/// The template a new behaviour script is created from. It is the smallest
+/// chunk that is a valid Ember behaviour: the engine calls `start`, `update`
+/// and `on_signal` if the prototype defines them, and returns the table. An
+/// empty function body is the honest starting point — filling it in is the
+/// user's job, and a generated game loop they did not ask for is noise.
+pub const script_template =
+    \\local M = {}
+    \\
+    \\function M:start()
+    \\end
+    \\
+    \\function M:update(dt)
+    \\end
+    \\
+    \\function M:on_signal(name, payload)
+    \\end
+    \\
+    \\return M
+    \\
+;
+
+/// Turns a typed script name into a file name: spaces and dashes become
+/// underscores, every other non-alnum character is dropped. Returns an empty
+/// slice when nothing legal remains, and the caller refuses that instead of
+/// writing a file called `.lua`.
+fn sanitizeScriptName(dst: []u8, src: []const u8) []const u8 {
+    var n: usize = 0;
+    for (src) |ch| {
+        const c = if (ch == ' ' or ch == '-') '_' else ch;
+        if (!std.ascii.isAlphanumeric(c) and c != '_') continue;
+        if (n == dst.len) break;
+        dst[n] = c;
+        n += 1;
+    }
+    return dst[0..n];
 }
 
 /// The inverse of `encodeEntity`. Rejects short payloads rather than guessing.
@@ -353,6 +396,45 @@ pub const Editor = struct {
     /// moves on. The locked handle is generation-checked like every other.
     inspector_locked: bool = false,
     inspector_locked_entity: ?Entity = null,
+    /// The component whose `⋮` menu was clicked this frame. The popup itself is
+    /// drawn by the inspector inside the component header, so this is only the
+    /// "which one" answer for Remove / Reset.
+    insp_menu_component: ?u16 = null,
+    /// Queue "reset this component to its defaults" (drained in `preFrame`).
+    pending_reset_component: ?u16 = null,
+
+    // ── Scripts ─────────────────────────────────────────────────────────────
+    //
+    // A `Script` component stores the 1-based index of a behaviour in the
+    // project's `scripts { behavior "..." }` list. The editor owns the flow that
+    // puts that index there: drag a `.lua` onto an entity, pick one in Add
+    // Component, or create a new one from the same dialog. The config is
+    // borrowed from `main` (or created on the first script if the project has
+    // none yet) because the LIST ITSELF is what the index means.
+    project_config: ?*engine.project.config.Config = null,
+    /// The Add Component dialog's search. Fixed buffer: it is edited inside
+    /// the frame.
+    component_picker_query: [64]u8 = @as([64]u8, @splat(0)),
+    /// New-behaviour dialog: open, the name being typed, and the directory the
+    /// file will be written to ("scripts" by default; the Project browser can
+    /// create one in the folder it is showing).
+    new_script_open: bool = false,
+    new_script_name: [64]u8 = @as([64]u8, @splat(0)),
+    new_script_dir: [160]u8 = undefined,
+    new_script_dir_len: usize = 0,
+    pending_new_script: bool = false,
+    /// The entity the new script is created for, captured when the dialog
+    /// opens so a selection change behind the modal cannot misplace it.
+    new_script_entity: ?Entity = null,
+    /// A script path waiting to be attached (picker / drag-and-drop). The copy
+    /// is made at click time; the file I/O and the component write happen in
+    /// `preFrame`.
+    pending_script_path: [160]u8 = undefined,
+    pending_script_path_len: usize = 0,
+    pending_script_entity: ?Entity = null,
+    /// Set by a selection made OUTSIDE the hierarchy (viewport, creation,
+    /// Quick Open) so the tree scrolls the new object into view exactly once.
+    reveal_selection: bool = false,
     /// Unity puts a scene toolbar over the viewport. It is chrome, not scene
     /// data, so hiding it changes no file and no simulation state.
     show_scene_toolbar: bool = true,
@@ -370,6 +452,11 @@ pub const Editor = struct {
     pane_slots: [max_panes]?*code_pane.Pane = @splat(null),
     pane_count: usize = 0,
     active_pane: usize = 0,
+    /// Last disk stamp seen for each SLOT (not each path — closing a tab
+    /// shifts the slots). Null means "unprimed": preFrame takes the first
+    /// stamp without treating it as a change, so opening a document never
+    /// reloads itself on the next frame.
+    stamps: [max_panes]?i128 = @splat(null),
 
     // ── Split editor ──────────────────────────────────────────────────────
     /// Two documents side by side, the way every code editor works. The two
@@ -470,10 +557,18 @@ pub const Editor = struct {
     pending_prefab_picker: bool = false,
     pending_load_layout: bool = false,
     pending_close_pane: ?usize = null,
+    /// An owned path waiting for an external editor launch. The click only
+    /// copies the path; argv building and process spawn happen in preFrame,
+    /// on the safe side of the frame's allocation guard.
+    pending_external_open: ?[]const u8 = null,
     pending_history_target: ?usize = null,
     /// Save-As modal: a fixed path buffer, no filesystem dialog library.
     save_as_open: bool = false,
     save_as_path: [256]u8 = @splat(0),
+    /// Unity-style New Project dialog: fixed buffers plus a queued Request.
+    /// The Result is consumed by `main` after preFrame.
+    new_project: new_project.NewProject = .{},
+    new_project_created: ?new_project.Result = null,
     pending_rename: bool = false,
     actions: [16]Action = undefined,
     actions_len: usize = 0,
@@ -487,7 +582,7 @@ pub const Editor = struct {
     /// Hierarchy search text. Live: filtering is a read of this buffer.
     filter_buf: [64]u8 = @as([64]u8, @splat(0)),
 
-/// The component picker modal state.
+    /// The component picker modal state.
     component_picker_open: bool = false,
     component_picker_entity: ?Entity = null,
 
@@ -547,14 +642,24 @@ pub const Editor = struct {
     pub fn moveTab(self: *Editor, from: usize, to: usize) void {
         if (from == to or from >= self.pane_count or to >= self.pane_count) return;
         const moving = self.pane_slots[from].?;
+        // Stamps follow the DOCUMENT, not the slot: a reorder must carry its
+        // mtime baseline with the tab it belongs to.
+        const moving_stamp = self.stamps[from];
         if (from < to) {
             var i = from;
-            while (i < to) : (i += 1) self.pane_slots[i] = self.pane_slots[i + 1];
+            while (i < to) : (i += 1) {
+                self.pane_slots[i] = self.pane_slots[i + 1];
+                self.stamps[i] = self.stamps[i + 1];
+            }
         } else {
             var i = from;
-            while (i > to) : (i -= 1) self.pane_slots[i] = self.pane_slots[i - 1];
+            while (i > to) : (i -= 1) {
+                self.pane_slots[i] = self.pane_slots[i - 1];
+                self.stamps[i] = self.stamps[i - 1];
+            }
         }
         self.pane_slots[to] = moving;
+        self.stamps[to] = moving_stamp;
         // Remap every index that named a document, not a slot.
         if (self.active_pane == from) self.active_pane = to else if (from < self.active_pane and self.active_pane <= to) self.active_pane -= 1 else if (to <= self.active_pane and self.active_pane < from) self.active_pane += 1;
         if (self.split_left == from) self.split_left = to else if (from < self.split_left and self.split_left <= to) self.split_left -= 1 else if (to <= self.split_left and self.split_left < from) self.split_left += 1;
@@ -578,6 +683,7 @@ pub const Editor = struct {
         };
         ed.setPath(&ed.scene_path, &ed.scene_path_len, "samples/editor_scene.zson");
         ed.setPath(&ed.open_path, &ed.open_path_len, "samples/scene.zson");
+        ed.setScriptDir("scripts");
         ed.resetLayerNames();
         ed.rebuildRecoveryPaths();
         ed.log(.info, "editor ready — {d} entities", .{model.entityCount()});
@@ -673,6 +779,8 @@ pub const Editor = struct {
     pub fn deinit(self: *Editor) void {
         if (self.play_snapshot) |s| self.allocator.free(s);
         self.play_snapshot = null;
+        if (self.pending_external_open) |p| self.allocator.free(p);
+        self.pending_external_open = null;
         self.prefabs.deinit();
         self.assets.deinit();
         self.quick_files.deinit(self.allocator);
@@ -860,8 +968,14 @@ pub const Editor = struct {
         const freed = self.pane_slots[index].?;
         freed.deinit();
         var i = index;
-        while (i + 1 < self.pane_count) : (i += 1) self.pane_slots[i] = self.pane_slots[i + 1];
+        while (i + 1 < self.pane_count) : (i += 1) {
+            self.pane_slots[i] = self.pane_slots[i + 1];
+            // Stamps are indexed by SLOT: leaving them behind would compare
+            // the surviving document against a different file's mtime.
+            self.stamps[i] = self.stamps[i + 1];
+        }
         self.pane_slots[self.pane_count - 1] = freed;
+        self.stamps[self.pane_count - 1] = null;
         self.pane_count -= 1;
         // The surviving pointers shift LEFT. With [A,B,C] and B active, closing
         // A used to leave active_pane = 1, which was now C. The active document
@@ -892,7 +1006,6 @@ pub const Editor = struct {
         self.pane = self.activePane();
     }
 
-
     pub const layout_path = "editor.layout";
 
     pub fn toggleInspectorLock(self: *Editor) void {
@@ -919,6 +1032,30 @@ pub const Editor = struct {
         @memcpy(self.save_as_path[0..n], path[0..n]);
         self.save_as_path[n] = 0;
         self.save_as_open = true;
+    }
+
+    /// File ▸ New Project… The dialog only copies strings; the writes happen
+    /// in preFrame, outside the frame's allocation guard.
+    pub fn requestNewProject(self: *Editor) void {
+        self.new_project.openDialog();
+    }
+
+    pub fn applyNewProject(self: *Editor) void {
+        const req = self.new_project.takeRequest() orelse return;
+        const result = new_project.create(&req) catch |err| {
+            self.new_project.fail(err);
+            self.log(.err, "new project: {s}", .{@errorName(err)});
+            return;
+        };
+        self.log(.success, "created project at {s}", .{result.dirSlice()});
+        self.new_project_created = result;
+    }
+
+    /// Consumed by `main` right after preFrame — one read, one owner.
+    pub fn takeNewProject(self: *Editor) ?new_project.Result {
+        const result = self.new_project_created;
+        self.new_project_created = null;
+        return result;
     }
 
     pub fn applySaveAs(self: *Editor) void {
@@ -1021,15 +1158,13 @@ pub const Editor = struct {
 
     fn writeLayout(self: *Editor) void {
         var buf: [512]u8 = undefined;
-        const text = std.fmt.bufPrint(&buf,
+        const text = std.fmt.bufPrint(
+            &buf,
             "layout {d} {d} {d} {d} {d}\npanels {d} {d} {d} {d} {d}\nflags {d} {d}\ntheme {s}\nbottom {s}\n",
             .{
-                self.layout.left, self.layout.right, self.layout.console, self.layout.split, self.layout.history,
-                @intFromBool(self.panels.hierarchy), @intFromBool(self.panels.inspector),
-                @intFromBool(self.panels.assets), @intFromBool(self.panels.console),
-                @intFromBool(self.panels.tilemap), @intFromBool(self.show_scene_toolbar), @intFromBool(self.show_history),
-                self.theme_preset.token(),
-                @tagName(self.bottom_tab),
+                self.layout.left,                      self.layout.right,                   self.layout.console,              self.layout.split,                 self.layout.history,
+                @intFromBool(self.panels.hierarchy),   @intFromBool(self.panels.inspector), @intFromBool(self.panels.assets), @intFromBool(self.panels.console), @intFromBool(self.panels.tilemap),
+                @intFromBool(self.show_scene_toolbar), @intFromBool(self.show_history),     self.theme_preset.token(),        @tagName(self.bottom_tab),
             },
         ) catch return;
         const io = std.Io.Threaded.global_single_threaded.io();
@@ -1084,9 +1219,25 @@ pub const Editor = struct {
             return;
         };
         self.pane_count += 1;
+        // A fresh document must prime its stamp in preFrame, not inherit the
+        // stamp of whatever used this slot before it was closed.
+        self.stamps[self.pane_count - 1] = null;
         self.active_pane = self.pane_count - 1;
         self.pane = slot;
         self.workspace = .script;
+    }
+
+    /// Queues a document to be opened in the developer's own editor. The copy
+    /// is owned by the editor: the pane's path can be reallocated by a reload
+    /// before preFrame sees it, and a menu click must not keep a borrowed
+    /// pointer into a buffer it does not own.
+    pub fn queueExternalOpen(self: *Editor, path: []const u8) void {
+        if (path.len == 0) return;
+        if (self.pending_external_open) |old| self.allocator.free(old);
+        self.pending_external_open = self.allocator.dupe(u8, path) catch {
+            self.log(.err, "could not queue external editor launch: out of memory", .{});
+            return;
+        };
     }
 
     /// Ctrl+P: the same palette, but the rows are project scripts.
@@ -1399,6 +1550,10 @@ pub const Editor = struct {
     /// then the selection — because `create` picks the new entity and the
     /// selection has to be applied after it exists.
     pub fn preFrame(self: *Editor) void {
+        // New Project writes directories and encodes project.config; both
+        // allocate, so the dialog only queues and the work happens here.
+        self.new_project.tick();
+        self.applyNewProject();
         if (self.pending_save_layout) {
             self.pending_save_layout = false;
             self.writeLayout();
@@ -1416,6 +1571,60 @@ pub const Editor = struct {
             self.pending_open_len = 0;
             self.openDocument(self.pending_open_path[0..len]);
         }
+
+        if (self.pending_external_open) |path| {
+            self.pending_external_open = null;
+            defer self.allocator.free(path);
+            // Config, argv and the process spawn all happen HERE, outside the
+            // frame's no-allocation guard. A failed command is console output,
+            // not a reason to lose the frame.
+            const cfg = external.Config.fromEnv(self.allocator);
+            if (external.openFile(self.allocator, cfg, path)) |_| {
+                self.log(.success, "opened {s} in {s}", .{ path, cfg.get() });
+            } else |err| {
+                self.log(.err, "external editor '{s}' on {s}: {s}", .{ cfg.get(), path, @errorName(err) });
+            }
+        }
+
+        // Ember stays authoritative: an outside editor may change the bytes,
+        // but the editor decides when they enter a buffer. Only CLEAN panes
+        // reload — an unsaved buffer wins over the file on disk.
+        var pane_i: usize = 0;
+        while (pane_i < self.pane_count) : (pane_i += 1) {
+            const pane = self.pane_slots[pane_i] orelse continue;
+            if (pane.path.len == 0) continue;
+
+            if (self.stamps[pane_i] == null) {
+                // First sight of this document in this slot: prime the
+                // baseline, do not call it a change.
+                self.stamps[pane_i] = external.stamp(pane.path);
+                continue;
+            }
+            if (!external.changed(pane.path, self.stamps[pane_i])) continue;
+
+            // Record what was seen even when the reload is refused, so one
+            // disk change produces one decision instead of a per-frame retry.
+            self.stamps[pane_i] = external.stamp(pane.path);
+            if (pane.buffer.isDirty()) {
+                self.log(.warn, "{s} changed on disk; keeping unsaved edits", .{pane.path});
+                continue;
+            }
+            // loadFile reinitialises the pane, which frees its old path. A
+            // borrowed `pane.path` would dangle inside that call, so keep an
+            // owned copy for the duration of the reload.
+            const saved_path = self.allocator.dupe(u8, pane.path) catch {
+                self.log(.warn, "reload {s}: out of memory", .{pane.path});
+                continue;
+            };
+            defer self.allocator.free(saved_path);
+            const io = std.Io.Threaded.global_single_threaded.io();
+            pane.loadFile(io, self.allocator, saved_path) catch |err| {
+                self.log(.warn, "reload {s}: {s}", .{ saved_path, @errorName(err) });
+                continue;
+            };
+            self.log(.info, "reloaded {s} (changed on disk)", .{saved_path});
+        }
+
         if (self.pending_quick_open) {
             self.pending_quick_open = false;
             self.openQuickOpen();
@@ -1451,6 +1660,21 @@ pub const Editor = struct {
         if (self.pending_remove_component) |id| {
             self.pending_remove_component = null;
             if (self.selection) |e| self.removeComponent(e, id);
+        }
+        if (self.pending_reset_component) |id| {
+            self.pending_reset_component = null;
+            if (self.selection) |e| self.resetComponent(e, id);
+        }
+        if (self.pending_new_script) {
+            self.pending_new_script = false;
+            self.createScriptAndAttach();
+        }
+        if (self.pending_script_path_len != 0) {
+            const len = self.pending_script_path_len;
+            self.pending_script_path_len = 0;
+            const target = self.pending_script_entity orelse self.selection;
+            self.pending_script_entity = null;
+            if (target) |e| self.attachScriptByPath(self.pending_script_path[0..len], e);
         }
 
         if (self.pending_rename) {
@@ -1628,6 +1852,230 @@ pub const Editor = struct {
     fn openComponentPicker(self: *Editor, e: Entity) void {
         self.component_picker_entity = e;
         self.component_picker_open = true;
+        @memset(&self.component_picker_query, 0);
+        // The picker lists behaviours too, so its script list has to be
+        // current: the list is scanned HERE, outside the frame, not while the
+        // modal is drawing.
+        self.refreshScriptFiles();
+    }
+
+    // ── Scripts ─────────────────────────────────────────────────────────────
+
+    pub fn setScriptDir(self: *Editor, dir: []const u8) void {
+        const n = @min(dir.len, self.new_script_dir.len - 1);
+        @memcpy(self.new_script_dir[0..n], dir[0..n]);
+        self.new_script_dir[n] = 0;
+        self.new_script_dir_len = n;
+    }
+
+    pub fn newScriptDir(self: *const Editor) []const u8 {
+        if (self.new_script_dir_len == 0) return "scripts";
+        return self.new_script_dir[0..self.new_script_dir_len];
+    }
+
+    /// How many behaviours the project declares. The scene's `Script {script:
+    /// N}` is 1-based, so this is also the largest legal index.
+    pub fn behaviorCount(self: *const Editor) usize {
+        const cfg = self.project_config orelse return 0;
+        return cfg.scripts.behavior.len;
+    }
+
+    /// The path a component's behaviour index names, or "" when the index is
+    /// 0 / outside the project's table. The INSPECTOR shows this instead of a
+    /// meaningless number, which is the whole point of the table.
+    pub fn behaviorPath(self: *const Editor, index: u32) []const u8 {
+        if (index == 0) return "";
+        const cfg = self.project_config orelse return "";
+        const i = index - 1;
+        if (i >= cfg.scripts.behavior.len) return "";
+        return cfg.scripts.behavior[i];
+    }
+
+    /// Drag a `.lua` onto an entity, or click a script in the picker. The path
+    /// is copied now; the config write, the compile and the component add all
+    /// happen in `preFrame`.
+    pub fn requestAttachScript(self: *Editor, path: []const u8, e: Entity) void {
+        const n = @min(path.len, self.pending_script_path.len - 1);
+        @memcpy(self.pending_script_path[0..n], path[0..n]);
+        self.pending_script_path[n] = 0;
+        self.pending_script_path_len = n;
+        self.pending_script_entity = e;
+    }
+
+    /// Open the "New Behaviour Script" dialog. `dir` is where the file will be
+    /// written (the Project browser passes its current folder; the Inspector
+    /// passes `scripts`).
+    pub fn requestNewScript(self: *Editor, dir: []const u8, e: ?Entity) void {
+        self.setScriptDir(if (dir.len > 0) dir else "scripts");
+        @memset(&self.new_script_name, 0);
+        self.new_script_entity = e orelse self.selection;
+        self.new_script_open = true;
+    }
+
+    /// The dialog's Create button. It validates and queues the work; the file
+    /// write and the component add are not allowed inside the frame.
+    pub fn beginCreateScript(self: *Editor) void {
+        const raw = std.mem.trim(u8, std.mem.sliceTo(&self.new_script_name, 0), " \t");
+        var clean_buf: [64]u8 = undefined;
+        const clean = sanitizeScriptName(&clean_buf, raw);
+        if (clean.len == 0) {
+            self.log(.warn, "script name: use letters, digits and underscores", .{});
+            return;
+        }
+        @memset(&self.new_script_name, 0);
+        @memcpy(self.new_script_name[0..clean.len], clean);
+        self.pending_new_script = true;
+        self.new_script_open = false;
+    }
+
+    /// The project config the behaviour table lives in. If the project has no
+    /// `project.config` yet, the first script creates one from defaults: a
+    /// project without a config cannot declare a behaviour, and silently
+    /// attaching a script nobody can run is worse than writing the file that
+    /// makes it runnable.
+    fn ensureProjectConfig(self: *Editor) ?*engine.project.config.Config {
+        if (self.project_config) |cfg| return cfg;
+        const cfg = self.allocator.create(engine.project.config.Config) catch return null;
+        cfg.* = .{};
+        engine.project.config.save(cfg, engine.project.config.default_path) catch |err| {
+            self.log(.err, "project.config: {s}", .{@errorName(err)});
+        };
+        self.project_config = cfg;
+        self.log(.info, "created {s}", .{engine.project.config.default_path});
+        return cfg;
+    }
+
+    /// Makes `path` a declared behaviour and returns its 1-based index. An
+    /// existing entry is reused, so dragging the same script twice does not
+    /// grow the table. The config is written immediately: the index is only
+    /// meaningful if the runtime reads the same list.
+    fn ensureBehaviorPath(self: *Editor, path: []const u8) ?u32 {
+        const cfg = self.ensureProjectConfig() orelse {
+            self.log(.err, "cannot attach '{s}': no project config", .{path});
+            return null;
+        };
+        for (cfg.scripts.behavior, 0..) |p, i| {
+            if (std.mem.eql(u8, p, path)) return @intCast(i + 1);
+        }
+        if (cfg.scripts.behavior.len >= engine.project.config.max_behavior_scripts) {
+            self.log(.err, "too many behaviour scripts (max {d})", .{engine.project.config.max_behavior_scripts});
+            return null;
+        }
+        const alloc = cfg.allocator();
+        const next = alloc.alloc([]const u8, cfg.scripts.behavior.len + 1) catch return null;
+        @memcpy(next[0..cfg.scripts.behavior.len], cfg.scripts.behavior);
+        next[cfg.scripts.behavior.len] = alloc.dupe(u8, path) catch return null;
+        cfg.scripts.behavior = next;
+        cfg.markDirty();
+        engine.project.config.save(cfg, engine.project.config.default_path) catch |err| {
+            self.log(.err, "project.config: {s}", .{@errorName(err)});
+            return null;
+        };
+        return @intCast(cfg.scripts.behavior.len);
+    }
+
+    /// Compiles `path` into the live behaviour table at `index`. A compile
+    /// error is reported and leaves the component attached to an index the
+    /// project declares but the running VM does not know — which is exactly
+    /// what the runtime does with a broken script, so Play behaves the same.
+    fn loadBehavior(self: *Editor, path: []const u8, index: u32) void {
+        const b = self.behaviors orelse return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, self.allocator, .limited(engine.assets.script_asset.default_max_bytes)) catch |err| {
+            self.log(.err, "script '{s}': {s}", .{ path, @errorName(err) });
+            return;
+        };
+        defer self.allocator.free(bytes);
+        const v = engine.assets.script_asset.validate(bytes, engine.assets.script_asset.default_max_bytes) catch |err| {
+            self.log(.err, "script '{s}' rejected: {s}", .{ path, @errorName(err) });
+            return;
+        };
+        const id = b.load(path, v.source) catch |err| {
+            self.log(.err, "script '{s}' failed to compile: {s}", .{ path, @errorName(err) });
+            return;
+        };
+        b.setBehaviorId(index, id);
+    }
+
+    /// Writes the behaviour index into the entity's `Script` component, adding
+    /// the component if it is not there yet. This is the editor-side half of
+    /// what the runtime's scene loader does: the component stores the project
+    /// index, and `behaviors.attach` resolves it at Play.
+    fn attachBehavior(self: *Editor, e: Entity, index: u32) void {
+        if (index == 0) return;
+        const w = self.world();
+        if (!w.isAlive(e)) return;
+        if (w.get(e, ecs.components.Script) != null) {
+            self.model.set(ecs.components.Script, e, .{ .script = index }) catch |err| {
+                self.log(.err, "set Script: {s}", .{@errorName(err)});
+                return;
+            };
+        } else {
+            self.model.add(e, ecs.components.Script{ .script = index }) catch |err| {
+                self.log(.err, "add Script: {s}", .{@errorName(err)});
+                return;
+            };
+        }
+        self.dirty = true;
+        self.insp_open[ecs.components.componentId(ecs.components.Script)] = true;
+        self.log(.success, "attached {s}", .{self.behaviorPath(index)});
+    }
+
+    fn attachScriptByPath(self: *Editor, path: []const u8, e: Entity) void {
+        const index = self.ensureBehaviorPath(path) orelse return;
+        self.loadBehavior(path, index);
+        self.attachBehavior(e, index);
+    }
+
+    /// The New Script dialog's queued half: write the template, declare it in
+    /// the project, load it, attach it, and open it in the code pane — the
+    /// same four steps Unity's Create ▸ Behaviour Script performs.
+    fn createScriptAndAttach(self: *Editor) void {
+        const name = std.mem.sliceTo(&self.new_script_name, 0);
+        if (name.len == 0) return;
+        const dir = self.newScriptDir();
+        var path_buf: [240]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "{s}/{s}.lua", .{ dir, name }) catch {
+            self.log(.err, "script path too long", .{});
+            return;
+        };
+        const io = std.Io.Threaded.global_single_threaded.io();
+        std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+        const exists = blk: {
+            _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch break :blk false;
+            break :blk true;
+        };
+        if (exists) {
+            self.log(.err, "'{s}' already exists", .{path});
+            return;
+        }
+        std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = script_template }) catch |err| {
+            self.log(.err, "cannot write '{s}': {s}", .{ path, @errorName(err) });
+            return;
+        };
+        self.log(.success, "created {s}", .{path});
+
+        const index = self.ensureBehaviorPath(path) orelse return;
+        self.loadBehavior(path, index);
+        if (self.new_script_entity orelse self.selection) |e| self.attachBehavior(e, index);
+        self.new_script_entity = null;
+        self.openDocument(path);
+    }
+
+    fn resetComponent(self: *Editor, e: Entity, id: u16) void {
+        inline for (ecs.components.entries, 0..) |entry, i| {
+            if (i == id) {
+                const T = entry.type;
+                var value: T = undefined;
+                ecs.components.writeDefault(id, std.mem.asBytes(&value));
+                self.model.set(T, e, value) catch |err| {
+                    self.log(.err, "reset {s}: {s}", .{ entry.name, @errorName(err) });
+                    return;
+                };
+                self.dirty = true;
+                self.log(.info, "reset {s}", .{entry.name});
+            }
+        }
     }
 
     // ── Re-parenting ────────────────────────────────────────────────────────
@@ -1841,6 +2289,20 @@ pub const Editor = struct {
 
     pub fn setAllTreeOpen(self: *Editor, open: bool) void {
         @memset(&self.tree_open, open);
+    }
+
+    /// Opens every ancestor of `e`, so the hierarchy can reveal an entity that
+    /// was selected in the viewport even when its parent was folded. Bounded
+    /// like every `Parent` walk in the editor.
+    pub fn openTreePath(self: *Editor, e: Entity) void {
+        var cur = e;
+        var hops: usize = 0;
+        while (hops < 32) : (hops += 1) {
+            const p = self.world().get(cur, ecs.components.Parent) orelse return;
+            if (!self.world().isAlive(p.parent)) return;
+            if (p.parent.index < self.tree_open.len) self.tree_open[p.parent.index] = true;
+            cur = p.parent;
+        }
     }
 
     fn applyRename(self: *Editor, e: Entity) void {
@@ -2230,7 +2692,10 @@ pub const Editor = struct {
 
         // The new root is selected: an instantiated prefab is what the user
         // is now looking at, and selecting it is what shows its properties.
-        if (created > 0) self.select(created_buf[0]);
+        if (created > 0) {
+            self.select(created_buf[0]);
+            self.reveal_selection = true;
+        }
 
         self.log(.success, "instantiated {s} ({d} entities)", .{ path, created });
         self.dirty = true;
@@ -2479,6 +2944,28 @@ pub const Editor = struct {
         self.play = self.play_after_begin;
         self.play_after_begin = .playing;
 
+        // The project's behaviours are attached HERE, before `startAll`. An
+        // entity's `Script` component holds the project index, and until it is
+        // resolved through the behaviour table it is just a number: without
+        // this step Play ran the globals and silently ignored every entity
+        // script. The entities are collected first because attaching adds a
+        // component, and a structural change while a query batch is being
+        // walked invalidates the batch.
+        if (self.behaviors) |b| {
+            var ents: std.ArrayListUnmanaged(Entity) = .empty;
+            defer ents.deinit(self.allocator);
+            var q = self.world().query(.{ecs.components.Script});
+            while (q.nextBatch()) |batch| {
+                for (batch.entitySlice()) |e| ents.append(self.allocator, e) catch {};
+            }
+            for (ents.items) |e| {
+                const sc = self.world().get(e, ecs.components.Script) orelse continue;
+                const id = b.behaviorIdAt(sc.script) orelse continue;
+                b.attach(e, id) catch |err| {
+                    self.log(.warn, "play: script {d} did not attach: {s}", .{ sc.script, @errorName(err) });
+                };
+            }
+        }
         // Idempotent, on purpose: actors already started are skipped. It runs
         // AFTER the snapshot, so everything a Lua `start` does (spawning,
         // rewriting) is gameplay — part of what Stop throws away, never part of
@@ -2610,7 +3097,8 @@ test "the selection is a SET, and the current object is one of them" {
     try testing.expect(!ed.isSelected(a));
 }
 
-test "describeMask: the three cases a mask can be in" {    var model = try Model.init(testing.allocator, ecs.World.init(testing.allocator));
+test "describeMask: the three cases a mask can be in" {
+    var model = try Model.init(testing.allocator, ecs.World.init(testing.allocator));
     defer model.deinit();
     var ed = Editor.init(testing.allocator, &model);
     defer ed.deinit();
@@ -2633,8 +3121,8 @@ test "play/stop restores the world the play began from, through the editor" {
     var ed = Editor.init(testing.allocator, &model);
     defer ed.deinit();
 
-    const baby = try ed.world().spawn(.{ ecs.components.Transform{ .position = .{ .x = 3, .y = -4 } } });
-    _ = try ed.world().spawn(.{ ecs.components.Name.init("player") });
+    const baby = try ed.world().spawn(.{ecs.components.Transform{ .position = .{ .x = 3, .y = -4 } }});
+    _ = try ed.world().spawn(.{ecs.components.Name.init("player")});
     ed.select(baby);
     ed.preFrame();
 
@@ -2644,7 +3132,7 @@ test "play/stop restores the world the play began from, through the editor" {
     try testing.expect(ed.play == .playing);
 
     // The game wrecks the world: spawns, destroys, rewrites. None of it survives.
-    const wrecked = try ed.world().spawn(.{ ecs.components.Name.init("boss") });
+    const wrecked = try ed.world().spawn(.{ecs.components.Name.init("boss")});
     ed.model.despawn(baby) catch unreachable;
     var q = ed.world().query(.{ecs.components.Transform});
     while (q.next()) |row| row.get(ecs.components.Transform).position.x += 100;
@@ -2682,7 +3170,7 @@ test "play over an already-playing world, and stopping without one, are both saf
 
     // Pause → resume keeps the SAME snapshot: a paused world restored on a mere
     // pause/press cycle would be a Stop the user never asked for.
-    _ = try ed.world().spawn(.{ ecs.components.Transform{} });
+    _ = try ed.world().spawn(.{ecs.components.Transform{}});
     ed.togglePlay();
     ed.preFrame();
     try testing.expect(ed.play == .playing);
@@ -2748,7 +3236,7 @@ test "the recovery file is written atomically and reads back as the scene" {
     ed.rebuildRecoveryPaths();
     try testing.expectEqualStrings(recovery, ed.autosavePath());
 
-    _ = try ed.world().spawn(.{ ecs.components.Name.init("kept") });
+    _ = try ed.world().spawn(.{ecs.components.Name.init("kept")});
     ed.dirty = true;
     ed.requestAutosaveNow();
     ed.preFrame();
@@ -2796,7 +3284,7 @@ test "a prefab is created from the selection, with its children" {
     const io = std.Io.Threaded.global_single_threaded.io();
     defer std.Io.Dir.cwd().deleteFile(io, "prefabs/turret.zson") catch {};
 
-    const parent = try ed.world().spawn(.{ ecs.components.Name.init("turret") });
+    const parent = try ed.world().spawn(.{ecs.components.Name.init("turret")});
     _ = try ed.world().spawn(.{
         ecs.components.Name.init("barrel"),
         ecs.components.Parent{ .parent = parent },

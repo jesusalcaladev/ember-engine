@@ -78,7 +78,11 @@ pub fn spacer(w: f32, h: f32) void {
 /// coming back through the other door.
 pub fn labelSlot(t: *const theme.Theme, label: []const u8, slot_w: f32, h: f32) void {
     if (label.len != 0) {
-        cimgui.ember_ui_text_colored(t.colors.text_dim.pack(), cimgui.text(label));
+        // A label longer than its slot is CLIPPED here, not printed through the
+        // field beside it. "Gravity Scale" in a 76px column used to overlap its
+        // own value; the column owns the text, so the column truncates it.
+        const fit = fitText(label, @max(slot_w - t.metrics.gap() - 2, 8));
+        cimgui.ember_ui_text_colored(t.colors.text_dim.pack(), cimgui.text(fit));
     } else {
         // An EMPTY label still reserves its slot. A row with a blank label and
         // a row with "Opacity:" are both real, and a column that only lines up
@@ -89,6 +93,18 @@ pub fn labelSlot(t: *const theme.Theme, label: []const u8, slot_w: f32, h: f32) 
     // (this item's left edge + slot_w), whatever the label was. That one call
     // is the entire column alignment.
     cimgui.ember_ui_same_line(slot_w, t.metrics.gap());
+}
+
+/// The longest prefix of `text` that fits in `w`. Used by the fixed label
+/// columns, so a long name is truncated by its own column rather than drawn
+/// under the value it belongs to.
+pub fn fitText(text: []const u8, w: f32) []const u8 {
+    if (draw.textSize(text).x <= w) return text;
+    var end = text.len;
+    while (end > 0) : (end -= 1) {
+        if (draw.textSize(text[0..end]).x <= w) return text[0..end];
+    }
+    return text[0..0];
 }
 
 /// A label in a fixed-width slot, RELATIVE to where the cursor is.

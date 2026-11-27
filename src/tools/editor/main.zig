@@ -340,6 +340,7 @@ pub fn main(init: std.process.Init) !void {
         .width = 1600,
         .height = 900,
         .resizable = true,
+        .maximized = true,
     });
     has_window = true;
     platform.setUserPointer(window.handle, &window);
@@ -945,6 +946,13 @@ pub fn main(init: std.process.Init) !void {
         if (has_window) {
             window.poll();
             if (window.shouldClose()) break;
+            // Last line of defence for "the cursor disappeared": a compositor
+            // can drop the OS pointer without a focus/enter callback, and this
+            // editor has no ImGui platform backend to draw a replacement.
+            // GLFW treats a repeated assignment as a no-op, so this is safe
+            // and cheap. showCursor() also falls back to the platform default
+            // arrow if glfwCreateStandardCursor returns null.
+            window.showCursor();
         }
 
         // Resize handling
@@ -1200,6 +1208,24 @@ pub fn main(init: std.process.Init) !void {
         // ── Editor pre-frame (queued edits, asset refresh, scene replace) ─────
         editor.preFrame();
         if (editor.should_quit) break;
+        // New Project lands here, on the safe side of preFrame: the files are
+        // already written and the Result is by value. No chdir — every other
+        // path in the editor (assets, layout, watchers) is cwd-relative, so
+        // only the pointers and the open scene move to the new project root.
+        if (editor.takeNewProject()) |created| {
+            if (project_config) |old| old.destroy(boot_alloc);
+            project_config = project.config.load(boot_alloc, created.configSlice()) catch null;
+            editor.project_config = project_config;
+            applyDisplayConfig(&editor, project_config);
+            if (config_watcher) |*w| w.deinit();
+            config_watcher = if (project_config != null)
+                platform.watchFile(boot_alloc, project.config.default_path) catch null
+            else
+                null;
+            editor.setSceneFile(created.sceneSlice());
+            editor.requestOpen(); // the same queued path the File menu uses
+            log.info("switched to project {s}", .{created.dirSlice()});
+        }
 
         // A document opened THIS frame (Project double-click, Quick Open, the
         // Open menu) is loaded inside preFrame — AFTER the warm above. Its

@@ -83,7 +83,9 @@ pub const Panel = struct {
             const r = ui.list.row(.{
                 .id = std.fmt.bufPrint(&id_buf, "ab.bus.{d}", .{i}) catch "ab.bus",
                 .label = label,
-                .icon = if (i == 0) .camera else .dot_,
+                .icon = if (i == 0) .camera else .layers,
+                .icon_box = true,
+                .icon_tint = if (i == 0) ctx.theme.colors.accent_text else ctx.theme.colors.text_dim,
                 .trailing = trailing,
                 .selected = self.selected_bus == id,
             }, .{ .ctx = ctx });
@@ -125,8 +127,12 @@ pub const Panel = struct {
         })) sys.setBusSolo(id, solo);
 
         self.drawSend(ctx, sys, id);
+        ui.layout.space(ctx, 0.5);
         ui.cimgui.ember_ui_separator();
+        ui.text.caption(ctx, "3-band EQ");
         self.drawEq(ctx, sys, id);
+        ui.layout.space(ctx, 0.5);
+        ui.text.caption(ctx, "Response");
         self.drawEqCurve(ctx, sys, id);
     }
 
@@ -242,12 +248,31 @@ pub const Panel = struct {
         const r = hit.rect;
         const list = ui.draw.itemList();
         list.rect(r, t.colors.bg, t.metrics.radius_sm());
+        list.rectOutline(r, t.colors.border, t.metrics.radius_sm(), 1);
 
         // 0 dB line and the ±18 dB rails.
         const y0 = r.min.y + h * 0.5;
         list.line(.{ .x = r.min.x, .y = y0 }, .{ .x = r.max.x, .y = y0 }, t.colors.border_strong, 1);
         list.line(.{ .x = r.min.x, .y = r.min.y + 2 }, .{ .x = r.max.x, .y = r.min.y + 2 }, t.colors.border, 1);
         list.line(.{ .x = r.min.x, .y = r.max.y - 2 }, .{ .x = r.max.x, .y = r.max.y - 2 }, t.colors.border, 1);
+
+        // A frequency grid, because an unlabelled response curve is decoration:
+        // the user cannot tell a 100 Hz cut from a 1 kHz one. Lines land on the
+        // same log scale the curve is sampled with.
+        const marks = [_]struct { hz: f32, label: []const u8 }{
+            .{ .hz = 100, .label = "100" },
+            .{ .hz = 1000, .label = "1k" },
+            .{ .hz = 10000, .label = "10k" },
+        };
+        for (marks) |mark| {
+            const u = std.math.log(f32, 1000.0, mark.hz / 20.0);
+            const gx = r.min.x + u * ui.draw.width(r);
+            list.line(.{ .x = gx, .y = r.min.y + 2 }, .{ .x = gx, .y = r.max.y - 14 }, t.colors.border.withAlpha(0.6), 1);
+            const tx = gx - ui.draw.textSize(mark.label).x * 0.5;
+            list.text(.{ .x = tx, .y = r.max.y - 13 }, t.colors.text_faint, mark.label);
+        }
+        list.text(.{ .x = r.min.x + 4, .y = r.min.y + 3 }, t.colors.text_faint, "+18");
+        list.text(.{ .x = r.min.x + 4, .y = r.max.y - 26 }, t.colors.text_faint, "-18");
 
         const samples: usize = 128;
         var prev: ui.cimgui.Vec2 = .{ .x = r.min.x, .y = y0 };

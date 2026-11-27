@@ -614,9 +614,15 @@ pub const Viewport = struct {
                 // the beginning of a move.
                 if (ctrl) {
                     ed.selectAdd(e);
+                    ed.reveal_selection = true;
                     return;
                 }
                 ed.select(e);
+                // The hierarchy follows a viewport pick: the two panels are
+                // views of ONE selection, and a selected object the tree keeps
+                // scrolled out of sight is a selection half the editor cannot
+                // see.
+                ed.reveal_selection = true;
                 // Dragging the object itself MOVES it, but only when the
                 // gizmo says so: in the rotate and scale modes a drag on the
                 // body does nothing, exactly as it does in Godot.
@@ -722,7 +728,12 @@ pub const Viewport = struct {
             .move_x, .move_y => {
                 // The drag follows the object's OWN axis, so a rotated object
                 // moves along the arrow the user is holding.
-                const axis = if (vp.grabbed == .move_x)
+                // Local (Unity's default) follows the object's own rotated
+                // axes; Global uses the world axes. The toggle in the scene
+                // toolbar writes `ed.transform_space`, so the two agree.
+                const axis = if (ed.transform_space == .global)
+                    (if (vp.grabbed == .move_x) Vec2{ .x = 1, .y = 0 } else Vec2{ .x = 0, .y = 1 })
+                else if (vp.grabbed == .move_x)
                     Vec2{ .x = @cos(vp.grabbed_rot), .y = @sin(vp.grabbed_rot) }
                 else
                     Vec2{ .x = -@sin(vp.grabbed_rot), .y = @cos(vp.grabbed_rot) };
@@ -925,8 +936,10 @@ pub const Viewport = struct {
         var quads: usize = 0;
         const cap: usize = 1024; // hard cap; a 4K screen at min zoom fits under it
 
-        // A major line every 4 minors — 128 world units at the base pitch.
+        // A major line every 4 minors, and a stronger anchor every 8 — the
+        // three-level rhythm that makes a fine grid readable at a glance.
         const major_every = 4.0 * cell;
+        const emphasis_every = 8.0 * cell;
 
         // The world's y grows UP, so the TOP of the screen is the world's
         // LARGEST y. The grid starts there and walks down.
@@ -1037,6 +1050,11 @@ pub const Viewport = struct {
 
         const t = &ctx.theme;
 
+        // The resolution frame belongs to the camera, not the selection: it
+        // must still be there when nothing is picked, or the safe-frame asks
+        // the user to select an object before it will tell them the resolution.
+        if (vp.show_resolution) vp.drawResolutionGuide(list, t);
+
         // An entity the pointer is over but has not picked: a ghost outline.
         if (vp.hover) |h| switch (h) {
             .entity => |e| {
@@ -1057,8 +1075,13 @@ pub const Viewport = struct {
         if (!ed.world().isAlive(sel)) return;
         const box = vp.selectionBox(ed, sel) orelse return;
 
-        // The selection's own box, above everything it edits.
+        // The selection's own box, above everything it edits: a translucent
+        // fill, a bright outline, and corner handles — Godot's cue that this
+        // is a thing you grabbed, not just a border someone drew.
         drawBoxOutline(list, box, t.colors.accent, 1.5);
+        // The scale gizmo already owns four corner squares; two sets would be
+        // one set too many. Every other mode gets the handles.
+        if (vp.tool == .cursor and vp.gizmo != .scale) drawSelectionHandles(list, box, t.colors.accent);
 
         // The gizmo belongs to the cursor tool (the tile tool does not edit
         // entities). It shows while a simulation runs, too: Godot edits live,
@@ -1149,6 +1172,11 @@ pub const Viewport = struct {
     }
 
     // ── The HUD ──────────────────────────────────────────────────────────
+    //
+    // RETIRED: `main.zig` no longer calls `drawHud`. It was a floating ImGui
+    // window over the viewport that swallowed the pointer and duplicated the
+    // main toolbar. Kept only as a reference for the draw-list calls it used;
+    // do not wire it back in without solving the capture problem first.
 
     var drawing_vp: ?*Viewport = null;
 
@@ -1249,8 +1277,32 @@ pub const Viewport = struct {
             .id = "vp.grid",
             .icon = .grid,
             .variant = if (vp.show_grid) .primary else .ghost,
-            .tooltip = "The grid",
+            .tooltip = "The grid — fine, cool slate, with a brighter anchor every 8 cells",
         })) vp.show_grid = !vp.show_grid;
+        // Grid contrast, live. A grid you keep noticing is a grid that is
+        // competing with the scene; this lets it be turned down without losing
+        // the pitch that snapping uses. Kept next to the toggle it belongs to.
+        cimgui.ember_ui_same_line(0, 8);
+        var grid_pct = vp.grid_opacity * 100.0;
+        if (ui.input.slider(.{
+            .ctx = ctx,
+            .id = "vp.grid_opacity",
+            .label = "Grid",
+            .value = &grid_pct,
+            .min = 0,
+            .max = 100,
+            .format = "%.0f%%",
+            .label_slot = 30,
+            .width = 64,
+        })) vp.grid_opacity = grid_pct / 100.0;
+        cimgui.ember_ui_same_line(0, 4);
+        if (ui.button.icon(.{
+            .ctx = ctx,
+            .id = "vp.resolution",
+            .icon = .camera,
+            .variant = if (vp.show_resolution) .primary else .ghost,
+            .tooltip = "Game resolution frame — the size the game renders at",
+        })) vp.show_resolution = !vp.show_resolution;
         cimgui.ember_ui_same_line(0, 4);
         if (ui.button.icon(.{
             .ctx = ctx,
@@ -1262,8 +1314,38 @@ pub const Viewport = struct {
 
     }
 
+    /// A small orientation gizmo in the viewport's top-right corner, the 2D
+    /// equivalent of Unity's navigation cube. It names the world axes without
+    /// taking a toolbar slot, and it is clipped to the scene region so it can
+    /// never spill over the Inspector dock.
+    pub fn drawAxisGizmo(vp: *Viewport, ctx: *ui.Context) void {
+        const list = ui.draw.backgroundList();
+        list.pushClip(vp.region.rect(), true);
+        defer list.popClip();
+
+        const t = &ctx.theme;
+        const c = ui.cimgui.Vec2{
+            .x = vp.region.x + vp.region.w - 44,
+            .y = vp.region.y + 44,
+        };
+        const r: f32 = 22;
+        list.circleOutline(c, r, t.colors.text_faint, 1.0);
+
+        // World y grows UP, so +Y points toward the TOP of the screen.
+        const dim = t.colors.text_faint;
+        const red = ui.Rgba.of(0.91, 0.34, 0.34, 1);
+        const green = ui.Rgba.of(0.38, 0.86, 0.50, 1);
+        list.line(.{ .x = c.x - r, .y = c.y }, .{ .x = c.x + r, .y = c.y }, dim, 1.0);
+        list.line(.{ .x = c.x, .y = c.y + r }, .{ .x = c.x, .y = c.y - r }, dim, 1.0);
+        list.line(c, .{ .x = c.x + r, .y = c.y }, red, 2.0);
+        list.line(c, .{ .x = c.x, .y = c.y - r }, green, 2.0);
+        list.text(.{ .x = c.x + r + 3, .y = c.y - 7 }, red, "X");
+        list.text(.{ .x = c.x - 4, .y = c.y - r - 15 }, green, "Y");
+    }
+
     /// The readouts, in the region's bottom-left corner: the zoom, the
-    /// pointer's world position and how much is selected.
+    /// pointer's world position, the game's resolution, the grid cell you are
+    /// snapping to, and how much is selected.
     ///
     /// They are NOT in the toolbar. A toolbar is for controls, and a toolbar
     /// with a number on the end of it is a toolbar that is too wide to be a
@@ -1275,12 +1357,15 @@ pub const Viewport = struct {
         defer list.popClip();
 
         const t = &ctx.theme;
-        var buf: [128]u8 = undefined;
+        var buf: [192]u8 = undefined;
         var w = std.Io.Writer.fixed(&buf);
-        w.print("{d:.0}%   {d:.0}, {d:.0}", .{
+        w.print("{d:.0}%   {d:.0}, {d:.0}   ·   {d}x{d}   ·   cell {d}", .{
             vp.cam.zoom * 100,
             vp.cursor_world.x,
             vp.cursor_world.y,
+            @as(i32, @intFromFloat(@max(vp.game_resolution.x, 0))),
+            @as(i32, @intFromFloat(@max(vp.game_resolution.y, 0))),
+            @as(i32, @intFromFloat(vp.gridCell())),
         }) catch {};
         if (vp.selected_count > 1) {
             w.print("   ·   {d} selected", .{vp.selected_count}) catch {};
@@ -1318,6 +1403,17 @@ fn drawBoxOutline(list: ui.draw.List, box: Box, col: ui.Rgba, thickness: f32) vo
     list.pathReset();
     for (box.corners) |c| list.pathLine(drawVec(c));
     list.pathStroke(col, thickness, true);
+}
+
+/// Four small squares at the selection's corners. A border alone says "this
+/// is outlined"; handles say "this is selected and you can drag it" — the
+/// difference between a highlight and an affordance.
+fn drawSelectionHandles(list: ui.draw.List, box: Box, col: ui.Rgba) void {
+    for (box.corners) |c| {
+        const r = ui.draw.rect(c.x - 4, c.y - 4, c.x + 4, c.y + 4);
+        list.rect(r, col.withAlpha(0.32), 1);
+        list.rectOutline(r, col, 1, 1.0);
+    }
 }
 
 fn drawArrow(list: ui.draw.List, from: Vec2, tip: Vec2, col: ui.Rgba) void {

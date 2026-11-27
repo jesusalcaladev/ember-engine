@@ -425,6 +425,11 @@ fn drawComponent(ctx: *ui.Context, ed: *Editor, e: Entity, comptime T: type, id:
             // Per-sprite override of the scene-wide normal dial: 0 keeps the
             // flat look, 1 is full strength, 2 is stylized exaggeration.
             changed |= drawFloat(ctx, "Normal Strength", &local.normal_strength, 0.05, "", 0, 2);
+            // Where on the quad the Transform sits: (0.5, 0.5) is centred (the
+            // legacy default), (0, 0) top-left, (1, 1) bottom-right. Only the
+            // drawing moves; the body and occluders stay on the Transform.
+            changed |= drawFloat(ctx, "Pivot X", &local.pivot.x, 0.05, "", 0, 1);
+            changed |= drawFloat(ctx, "Pivot Y", &local.pivot.y, 0.05, "", 0, 1);
             changed |= drawInt(ctx, "Order", &local.order, -1_000_000, 1_000_000);
             changed |= drawVec4(ctx, "UV", &local.uv, 0.01);
             changed |= drawBool(ctx, "spr.vis", "Visible", &local.visible);

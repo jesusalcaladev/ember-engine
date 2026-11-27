@@ -91,6 +91,10 @@ pub const Context = struct {
     base: []const u8 = "",
     prefix: []const u8 = "",
     start: u32 = 0,
+    /// End of the whole identifier under the caret, including bytes AFTER it.
+    /// Accepting a completion replaces [start, end); without `end`, "ac|to"
+    /// becomes "actorto" instead of "actor".
+    end: u32 = 0,
 };
 
 /// Reads the context backwards from `offset`. The scan is over identifier bytes
@@ -102,7 +106,9 @@ pub fn contextOf(src: []const u8, offset: u32) Context {
     var at = at_end;
     while (at > 0 and isIdentByte(src[at - 1])) at -= 1;
     const prefix = src[at..at_end];
-    var c = Context{ .prefix = prefix, .start = @intCast(at) };
+    var word_end = at_end;
+    while (word_end < src.len and isIdentByte(src[word_end])) word_end += 1;
+    var c = Context{ .prefix = prefix, .start = @intCast(at), .end = @intCast(word_end) };
     if (at >= 2 and (src[at - 1] == '.' or src[at - 1] == ':') and src[at - 2] != '.') {
         const sep = at - 1;
         var b = sep;
@@ -450,6 +456,15 @@ test "the context is read from the buffer, not the cursor line" {
     // An empty prefix after a dot still knows its table.
     try testing.expectEqualStrings("world", contextOf("world.", 6).base);
     try testing.expectEqualStrings("", contextOf("world.", 6).prefix);
+}
+
+test "accepting a completion replaces the whole word, not just the prefix" {
+    // Caret between "ac" and "tor". Only reading backwards would make the
+    // accepted "actor" leave the old suffix behind: "actorto".
+    const c = contextOf("local actor = 1", 8);
+    try testing.expectEqualStrings("ac", c.prefix);
+    try testing.expectEqual(@as(u32, 6), c.start);
+    try testing.expectEqual(@as(u32, 11), c.end);
 }
 
 test "a fuzzy prefix still finds the name" {

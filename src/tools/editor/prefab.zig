@@ -196,6 +196,20 @@ pub const Sidecar = struct {
         return out.toOwnedSlice(allocator);
     }
 
+    /// Copies this entity's overrides into a caller-owned buffer. The
+    /// Inspector draws every frame, so allocating a slice there would be an
+    /// allocation per frame just to display a list that rarely changes.
+    pub fn overridesInto(self: *const Sidecar, entity: ecs.SceneId, out: []Override) usize {
+        var n: usize = 0;
+        for (self.overrides.items) |o| {
+            if (o.entity != entity) continue;
+            if (n >= out.len) break;
+            out[n] = o;
+            n += 1;
+        }
+        return n;
+    }
+
     /// Records an override. The previous value for the same (entity,
     /// component, field) is REPLACED, not appended to: a field changed twice
     /// has one current value, and the prefab's is the one revert restores.

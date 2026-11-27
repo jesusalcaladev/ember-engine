@@ -77,6 +77,10 @@ pub const Context = struct {
     window: *platform.Window,
     store: reactive.Store,
     theme: theme_mod.Theme,
+    /// The content scale the style was last built for. Moving the window to a
+    /// monitor with a different DPI changes it; `newFrame` re-applies the theme
+    /// when it does. Fonts and padding are scaled once here, not per frame.
+    applied_dpi: f32 = 0,
     stats: Stats = .{},
 
     /// The engine's Dawn device, borrowed. `?*anyopaque` and not a typed
@@ -101,8 +105,8 @@ pub const Context = struct {
     /// also be 350 calls of noise. The delta is 3 lines and it is also correct
     /// about the "key pressed and released inside one frame" case, which
     /// happens on every fast typist and on every frame that runs long.
-    prev_keys: [352]bool = [_]bool{false} ** 352,
-    prev_mouse: [8]bool = [_]bool{false} ** 8,
+    prev_keys: [352]bool = @as([352]bool, @splat(false)),
+    prev_mouse: [8]bool = @as([8]bool, @splat(false)),
     /// Suppresses ImGui's own hover handling for one frame after the window
     /// moves, so a panel does not light up under a cursor that did not move.
     mouse_valid: bool = true,
@@ -132,8 +136,14 @@ pub const Context = struct {
             .device = device,
             .swapchain_format = swapchain_format,
         };
+        // The preset and the palette are one fact, not two. A fresh Context
+        // used to carry `preset = .unity` with the literal mono palette until
+        // somebody called `usePreset` — the theme menu then checked a scheme
+        // the screen was not showing. Apply the preset first, once, here; every
+        // later change goes through `usePreset` + `applyTheme` like before.
+        self.theme.usePreset(self.theme.preset);
         self.loadFonts(Fonts{});
-        self.theme.apply();
+        self.applyTheme();
         return self;
     }
 
@@ -219,6 +229,10 @@ pub const Context = struct {
             @floatFromInt(self.window.fb_width),
             @floatFromInt(self.window.fb_height),
         );
+        // A monitor change can alter the DPI ratio without a resize of the
+        // framebuffer. Rebuild the scaled style on that frame only.
+        const dpi = self.window.dpiScale();
+        if (@abs(dpi - self.applied_dpi) > 0.01) self.applyTheme();
         cimgui.ember_ui_set_focus(if (mouse.focused) 1 else 0);
         cimgui.ember_ui_set_mouse_pos(mouse.x, mouse.y);
         cimgui.ember_ui_set_mouse_wheel(mouse.wheel_x, mouse.wheel_y);
@@ -325,11 +339,21 @@ pub const Context = struct {
 
     // ── Theme ────────────────────────────────────────────────────────────
 
-    /// Re-applies the theme. Called by the demo's accent picker; in the editor
-    /// it is what a future "change theme" menu item calls, which is why it is
-    /// a method and not a one-off in `init`.
+    /// Re-applies the theme AND the display scale. There is one owner for font
+    /// scaling (`FontScaleMain`, set here) and one for size scaling
+    /// (`ScaleAllSizes`, also here); the docking branch's `ConfigDpiScaleFonts`
+    /// stays off so nothing overwrites the font scale behind our back.
+    ///
+    /// Called at boot, by the theme menu, and when the window moves to a
+    /// monitor with a different DPI. The size reset first is what keeps a
+    /// second application from compounding already-scaled padding.
     pub fn applyTheme(self: *Context) void {
+        cimgui.ember_ui_style_reset_sizes();
         self.theme.apply();
+        const dpi = self.window.dpiScale();
+        cimgui.ember_ui_set_font_scale_main(dpi);
+        if (dpi > 1.001) cimgui.ember_ui_scale_all_sizes(dpi);
+        self.applied_dpi = dpi;
     }
 
     pub fn now(self: *const Context) f64 {

@@ -40,6 +40,15 @@
 //! per-frame work in the steady state, and it is a linear copy over the token
 //! count, not a re-scan of the text.
 //!
+//! ## Folding and the minimap
+//!
+//! Both are VIEWS of that same token list. Fold ranges are derived from keyword
+//! spans when the version moves (`doc/fold.zig`); the pane keeps only the START
+//! lines the user collapsed and a row -> line map, and the widget draws the rows
+//! it is handed. The minimap paints the cached tokens and a viewport rectangle
+//! on the right strip. Neither path lexes, allocates or learns a document type
+//! inside a frame — the widget's fold input is a `[]u32`, not a `Pane`.
+//!
 //! ## What is deliberately NOT here (yet)
 //!
 //! - **An incremental lexer.** Editing still re-tokenizes the whole document.
@@ -61,6 +70,11 @@ const Vec2 = cimgui.Vec2;
 
 const Buffer = editor.Buffer;
 const Cursor = editor.Cursor;
+// Folds are pane state derived from the SAME spans the highlighter cached. The
+// engine's `editor` module re-exports the pure `doc/fold.zig`, so the pane takes
+// it from there — a relative import crosses the module boundary and fails to
+// compile. `ui` still never sees it.
+const fold = editor.fold;
 
 // ── Translation 1: the two Kind enums ────────────────────────────────────
 
@@ -128,17 +142,24 @@ pub fn offsetAtPoint(
     advance: f32,
     gutter: f32,
     tab_width: u32,
+    /// Visual row -> source line, when the view is folded. A click is a row in
+    /// what the user SEES; without this map it would land on the source line
+    /// with the same number and select code from inside a collapsed block.
+    row_lines: ?[]const u32,
 ) u32 {
     if (line_starts.len == 0) return 0;
     const lh: f32 = if (line_h > 1.0) line_h else 14.0;
     const adv: f32 = if (advance > 0.0) advance else 1.0;
 
-    const row = (point.y - origin.y) / lh + scroll;
-    const line_f = @floor(row);
-    const line: u32 = @intFromFloat(std.math.clamp(
-        line_f,
+    const row_f = (point.y - origin.y) / lh + scroll;
+    const last_line: u32 = @intCast(line_starts.len - 1);
+    const line: u32 = if (row_lines) |m| blk: {
+        const row_u: u32 = @intFromFloat(@max(@floor(row_f), 0.0));
+        break :blk @min(if (row_u < m.len) m[row_u] else last_line, last_line);
+    } else @intFromFloat(std.math.clamp(
+        @floor(row_f),
         0.0,
-        @as(f32, @floatFromInt(line_starts.len - 1)),
+        @as(f32, @floatFromInt(last_line)),
     ));
 
     const col_f = (point.x - origin.x - gutter - 8.0) / adv;
@@ -153,6 +174,23 @@ pub fn offsetAtPoint(
         text_end -= 1;
     }
     return byteAtColumn(text, line_starts[line], text_end, col, tab_width);
+}
+
+/// The dominant token colour at `offset`, for one minimap row. A binary search
+/// over the cached, sorted tokens: a 200k-line file still draws a handful of
+/// rows, and none of them scans the token list from the beginning. Plain gaps
+/// stay plain — a blank line should not inherit the colour of the line before.
+fn minimapKind(tokens: []const ui.CodeToken, offset: u32) ui.CodeKind {
+    var lo: usize = 0;
+    var hi: usize = tokens.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (tokens[mid].start <= offset) lo = mid + 1 else hi = mid;
+    }
+    if (lo == 0) return .plain;
+    const tok = tokens[lo - 1];
+    if (offset < tok.start + tok.len and tok.kind != .plain) return tok.kind;
+    return .plain;
 }
 
 // ── The pane ─────────────────────────────────────────────────────────────
@@ -209,6 +247,21 @@ pub const Pane = struct {
     /// summary instead of from here.
     last_draw_cmds: usize = 0,
 
+    // ── Folding ──────────────────────────────────────────────────────────────
+    // All of this is rebuilt in `tokens()`, which the main loop warms OUTSIDE
+    // the frame guard. Draw only reads it. The collapsed set is a tiny array of
+    // fold START lines rather than a per-line bitset: an edit shifts line
+    // numbers, so a bitset would need a full rewrite anyway, while a handful of
+    // starts can be matched against freshly derived ranges and dropped if they
+    // no longer exist.
+    fold_ranges: []fold.Range = &.{},
+    fold_version: u64 = std.math.maxInt(u64),
+    collapsed: std.ArrayListUnmanaged(u32) = .empty,
+    /// Visual row -> source line. Rebuilt only when folds or the line count
+    /// change, so an idle frame is still one integer compare.
+    row_lines: std.ArrayListUnmanaged(u32) = .empty,
+    rows_line_count: u32 = 0,
+
     // Set by a click handler during the draw, acted on after it: mutating the
     // buffer while ImGui is mid-window is how a re-entrancy bug is born.
     request_save: bool = false,
@@ -218,6 +271,10 @@ pub const Pane = struct {
     /// A click on a completion row is detected during draw; the buffer is
     /// mutated only in applyRequests, after the window has closed.
     request_accept: bool = false,
+    /// A gutter chevron click is detected during draw; rebuilding the row map
+    /// allocates, so the toggle itself waits for `applyRequests` like every
+    /// other edit that originates in a draw callback.
+    request_fold_line: ?u32 = null,
 
     // ── Find / replace ─────────────────────────────────────────────────────
     // The find ENGINE lives in engine/editor/doc/find.zig and is fully tested;
@@ -320,6 +377,9 @@ pub const Pane = struct {
         if (self.path.len > 0) self.allocator.free(self.path);
         self.view_tokens.deinit(self.allocator);
         self.item_views.deinit(self.allocator);
+        if (self.fold_ranges.len > 0) self.allocator.free(self.fold_ranges);
+        self.collapsed.deinit(self.allocator);
+        self.row_lines.deinit(self.allocator);
         self.cache.deinit();
         self.buffer.deinit();
     }
@@ -335,12 +395,146 @@ pub const Pane = struct {
     /// cached spans to re-tag them; the lexer runs only when the version moved.
     pub fn tokens(self: *Pane) ![]const ui.CodeToken {
         const spans = try self.cache.spans(self.buffer.textBytes(), self.buffer.version);
+        // Folding is derived from these SAME spans, on this same pre-frame warm
+        // path: no second lex, no allocation inside the draw guard.
+        self.refreshFolds(spans);
         try self.view_tokens.ensureTotalCapacity(self.allocator, spans.len);
         self.view_tokens.items.len = spans.len;
         for (spans, 0..) |s, i| {
             self.view_tokens.items[i] = .{ .start = s.start, .len = s.len, .kind = codeKind(s.kind) };
         }
         return self.view_tokens.items;
+    }
+
+    // ── Folds ─────────────────────────────────────────────────────────────
+
+    /// Rebuilds ranges when the buffer version moved, keeping the collapsed
+    /// starts that still name a fold. The row map is left alone when neither
+    /// the ranges nor the line count changed — the common case, including every
+    /// idle frame and most keystrokes.
+    fn refreshFolds(self: *Pane, spans: []const editor.highlight_cache.Span) void {
+        // The row map is derived state too. An unmodified document that has
+        // never been warmed (a freshly opened pane) still needs its first map;
+        // returning on version equality alone left every pane with a zero-row
+        // view until the first keystroke.
+        if (self.fold_version == self.buffer.version and
+            self.rows_line_count == self.buffer.lineCount() and
+            self.fold_ranges.len != 0) return;
+        const next = fold.ranges(self.allocator, self.buffer.textBytes(), spans) catch return;
+        var same = next.len == self.fold_ranges.len;
+        if (same) {
+            for (next, self.fold_ranges) |a, b| {
+                if (a.start_line != b.start_line or a.end_line != b.end_line) {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        if (self.fold_ranges.len > 0) self.allocator.free(self.fold_ranges);
+        self.fold_ranges = next;
+        self.fold_version = self.buffer.version;
+
+        // An edit can delete the line a fold started on. Remembering a stale
+        // start would hide a range that now belongs to different code.
+        var w: usize = 0;
+        for (self.collapsed.items) |start| {
+            if (self.foldRangeAt(start) != null) {
+                self.collapsed.items[w] = start;
+                w += 1;
+            }
+        }
+        self.collapsed.items.len = w;
+        if (!same or self.rows_line_count != self.buffer.lineCount()) self.rebuildRows();
+    }
+
+    fn foldRangeAt(self: *const Pane, start_line: u32) ?fold.Range {
+        for (self.fold_ranges) |r| {
+            if (r.start_line == start_line) return r;
+        }
+        return null;
+    }
+
+    /// The fold a key or a click on `line` should act on: an exact start wins,
+    /// otherwise the innermost range that contains the line. Acting on the
+    /// innermost block is what makes Ctrl+] inside an `if` inside a `function`
+    /// collapse the `if` first.
+    fn enclosingFoldStart(self: *const Pane, line: u32) ?u32 {
+        var best: ?u32 = null;
+        for (self.fold_ranges) |r| {
+            if (r.start_line == line) return line;
+            if (line > r.start_line and line < r.end_line) {
+                if (best == null or r.start_line > best.?) best = r.start_line;
+            }
+        }
+        return best;
+    }
+
+    fn collapsedIndex(self: *const Pane, start_line: u32) ?usize {
+        for (self.collapsed.items, 0..) |s, i| {
+            if (s == start_line) return i;
+        }
+        return null;
+    }
+
+    /// True only for lines strictly inside a collapsed block: the opener line
+    /// and its `end` stay visible, which is what makes the arrow meaningful.
+    pub fn isLineHidden(self: *const Pane, line: u32) bool {
+        for (self.collapsed.items) |start| {
+            if (self.foldRangeAt(start)) |r| {
+                // `end_line` names the line that CLOSES the block; it stays
+                // visible so the chevron has something to point at.
+                if (line > r.start_line and line < r.end_line) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Toggles the fold starting at (or enclosing) `line`. Public so a menu or
+    /// a future gutter gesture can share the exact same behaviour as the keys.
+    pub fn toggleFoldAtLine(self: *Pane, line: u32) void {
+        const start = self.enclosingFoldStart(line) orelse return;
+        self.setCollapsed(start, self.collapsedIndex(start) == null);
+    }
+
+    fn setCollapsed(self: *Pane, start_line: u32, collapse: bool) void {
+        if (collapse) {
+            if (self.collapsedIndex(start_line) != null) return;
+            self.collapsed.append(self.allocator, start_line) catch return;
+        } else {
+            const idx = self.collapsedIndex(start_line) orelse return;
+            _ = self.collapsed.orderedRemove(idx);
+        }
+        self.rebuildRows();
+    }
+
+    /// Rebuilds the row -> line map. Called only from a mutation on the
+    /// pre-frame side of the guard; draw never grows this array.
+    fn rebuildRows(self: *Pane) void {
+        const count = self.buffer.lineCount();
+        self.row_lines.clearRetainingCapacity();
+        self.row_lines.ensureTotalCapacity(self.allocator, count) catch return;
+
+        // Resolve the collapsed STARTS to ranges ONCE, before the line loop.
+        // Calling `isLineHidden` per line would turn a large file into
+        // lines x folds x collapsed comparisons on every edit.
+        var active: std.ArrayListUnmanaged(fold.Range) = .empty;
+        defer active.deinit(self.allocator);
+        active.ensureTotalCapacity(self.allocator, self.collapsed.items.len) catch return;
+        for (self.collapsed.items) |start| {
+            if (self.foldRangeAt(start)) |r| active.appendAssumeCapacity(r);
+        }
+        var line: u32 = 0;
+        while (line < count) : (line += 1) {
+            var hidden = false;
+            for (active.items) |r| {
+                if (line > r.start_line and line < r.end_line) {
+                    hidden = true;
+                    break;
+                }
+            }
+            if (!hidden) self.row_lines.appendAssumeCapacity(line);
+        }
+        self.rows_line_count = count;
     }
 
     /// The tokens LAST warmed outside the frame guard. `tokens()` can run the
@@ -538,7 +732,9 @@ pub const Pane = struct {
         self.cursor.anchor = @min(offset, self.buffer.byteLen());
         self.cursor.moveTo(offset);
         const line = self.buffer.lineOfOffset(self.cursor.pos);
-        self.scroll = @max(@as(f32, @floatFromInt(line)) - 4.0, 0.0);
+        // Scroll is in visible rows: a jump to a line inside a folded block
+        // lands on the chevron that represents it, not on a blank gap.
+        self.scroll = @max(@as(f32, @floatFromInt(self.rowOfSourceLine(line))) - 4.0, 0.0);
     }
 
     /// Ctrl+Click resolves the name at the CLICKED offset and opens the Help
@@ -584,7 +780,7 @@ pub const Pane = struct {
         const span = editor.goto.definition(self.buffer.textBytes(), parsed, self.cursor.pos) orelse return;
         self.cursor.anchor = span.start;
         self.cursor.moveTo(span.start + span.len);
-        self.scroll = @max(@as(f32, @floatFromInt(self.buffer.lineOfOffset(span.start))) - 4.0, 0.0);
+        self.scroll = @max(@as(f32, @floatFromInt(self.rowOfSourceLine(self.buffer.lineOfOffset(span.start)))) - 4.0, 0.0);
     }
 
     fn nextDiagnostic(self: *Pane) void {
@@ -593,7 +789,7 @@ pub const Pane = struct {
         const d = self.diags[self.diag_cursor];
         self.cursor.anchor = d.start;
         self.cursor.moveTo(d.start + d.len);
-        self.scroll = @max(@as(f32, @floatFromInt(self.buffer.lineOfOffset(d.start))) - 4.0, 0.0);
+        self.scroll = @max(@as(f32, @floatFromInt(self.rowOfSourceLine(self.buffer.lineOfOffset(d.start)))) - 4.0, 0.0);
     }
 
     /// Moves the caret to the next (or previous) match and SELECTS it, so a
@@ -734,6 +930,19 @@ pub const Pane = struct {
             }
             if (input.pressed(glfw.KEY_SPACE)) {
                 self.refreshCompletions(true) catch {};
+                return;
+            }
+            // Ctrl+[ / Ctrl+] collapse / expand the block around the caret.
+            // They live in the command block, before movement, so a bracket
+            // press can never also move the caret one character.
+            if (input.pressed(glfw.KEY_LEFT_BRACKET)) {
+                const start = self.enclosingFoldStart(self.buffer.lineOfOffset(self.cursor.pos));
+                if (start) |s| self.setCollapsed(s, true);
+                return;
+            }
+            if (input.pressed(glfw.KEY_RIGHT_BRACKET)) {
+                const start = self.enclosingFoldStart(self.buffer.lineOfOffset(self.cursor.pos));
+                if (start) |s| self.setCollapsed(s, false);
                 return;
             }
             if (shift and input.pressed(glfw.KEY_F)) {
@@ -907,7 +1116,10 @@ pub const Pane = struct {
         const act_gap: f32 = 2.0;
         const actions_total = act_w * 4 + act_gap * 3;
         const show_actions = avail.x > actions_total + 120;
-        const text_right = if (show_actions) origin.x + avail.x - actions_total - m.panel_pad() * 2 else origin.x + avail.x - m.panel_pad();
+        const text_right = @max(
+            if (show_actions) origin.x + avail.x - actions_total - m.panel_pad() * 2 else origin.x + avail.x - m.panel_pad(),
+            origin.x + m.panel_pad() + 24,
+        );
 
         list.pushClip(ui.draw.rect(bar.min.x, bar.min.y, text_right, bar.max.y), true);
         if (self.path.len > 0) {
@@ -1031,6 +1243,11 @@ pub const Pane = struct {
         const code_y = local.y + header_h + strip_h; // window-local, for SetCursorPos
         const code_screen_y = origin.y + header_h + strip_h; // screen, for draw-lists
         const code_h = @max(avail.y - header_h - strip_h - footer_h, 40.0);
+        // The minimap is drawn by THIS pane (it needs token colours and the
+        // buffer), so the widget is narrowed by its width. Without that, the
+        // code view's own scrollbar would sit underneath the strip.
+        const map_w: f32 = if (avail.x > 360.0) 14.0 else 0.0;
+        const code_w = avail.x - map_w;
         // `CodeView` asks the CURRENT layout cursor for its rect, so the cursor
         // has to be parked at the panel's top-left before the call.
         ui.draw.setCursorPos(.{ .x = local.x, .y = code_y });
@@ -1078,12 +1295,82 @@ pub const Pane = struct {
             .caret = self.cursor.pos,
             .selection = sel,
             .markers = markers[0..marker_count],
-            .width = avail.x,
+            .row_lines = if (self.row_lines.items.len > 0) self.row_lines.items else null,
+            .width = code_w,
             .height = code_h,
         });
 
-        const panel = ui.draw.rect(origin.x, code_screen_y, origin.x + avail.x, code_screen_y + code_h);
-        self.handleMouse(ctx, panel, geom);
+        const panel = ui.draw.rect(origin.x, code_screen_y, origin.x + code_w, code_screen_y + code_h);
+        const map: ?cimgui.Rect = if (map_w > 0) ui.code_view.minimapRect(
+            ui.draw.rect(origin.x, code_screen_y, origin.x + avail.x, code_screen_y + code_h),
+            map_w,
+            2.0,
+        ) else null;
+
+        // Fold chevrons belong to the gutter, not to the code view: the widget
+        // never learns what a fold is. A chevron is only drawn on a line that
+        // actually starts a fold, and its shape comes from asking whether the
+        // NEXT line is hidden — the same predicate the row map used.
+        if (self.fold_ranges.len > 0) {
+            const visible_f: f32 = @max(@floor(@max(code_h / geom.line_h, 1.0)), 1.0);
+            const visible_rows: u32 = @as(u32, @intFromFloat(visible_f)) + 2;
+            var row: u32 = @intFromFloat(@max(@floor(self.scroll), 0.0));
+            const row_end = @min(row + visible_rows, @as(u32, @intCast(self.row_lines.items.len)));
+            while (row < row_end) : (row += 1) {
+                const line = self.row_lines.items[row];
+                if (self.foldRangeAt(line) == null) continue;
+                const fy = panel.min.y + (@as(f32, @floatFromInt(row)) - self.scroll) * geom.line_h + geom.line_h * 0.5;
+                const fx = panel.min.x + 8.0;
+                const fc = if (self.isLineHidden(line + 1)) t.colors.accent else t.colors.text_faint;
+                if (self.isLineHidden(line + 1)) {
+                    // A right-pointing wedge: the body is tucked away.
+                    list.line(.{ .x = fx, .y = fy - 3 }, .{ .x = fx + 3, .y = fy }, fc, 1.5);
+                    list.line(.{ .x = fx + 3, .y = fy }, .{ .x = fx, .y = fy + 3 }, fc, 1.5);
+                } else {
+                    // A down-pointing wedge: click it to collapse.
+                    list.line(.{ .x = fx - 2, .y = fy - 1 }, .{ .x = fx, .y = fy + 2 }, fc, 1.5);
+                    list.line(.{ .x = fx, .y = fy + 2 }, .{ .x = fx + 2, .y = fy - 1 }, fc, 1.5);
+                }
+            }
+        }
+
+        // The minimap paints one pixel-row per two source lines. It reads the
+        // warmed token list, never `tokens()`, so no lexing happens here.
+        if (map) |mr| {
+            list.rect(mr, t.colors.surface_hi.withAlpha(0.7), 2);
+            const map_h = mr.max.y - mr.min.y;
+            const rows: u32 = @intFromFloat(@max(@floor(map_h / 2.0), 1.0));
+            const line_count = self.buffer.lineCount();
+            const pal = ui.code_view.palette(t);
+            var r: u32 = 0;
+            while (r < rows) : (r += 1) {
+                const line = ui.code_view.minimapLine(r, line_count, rows);
+                const ls = self.buffer.lineStart(line);
+                const le = @min(self.buffer.lineEnd(line), @as(u32, @intCast(self.buffer.byteLen())));
+                const bar_w = @min(mr.max.x - mr.min.x - 4.0, 2.0 + @as(f32, @floatFromInt(le - ls)) * 0.12);
+                const y0 = mr.min.y + @as(f32, @floatFromInt(r)) * map_h / @as(f32, @floatFromInt(rows));
+                list.rect(
+                    ui.draw.rect(mr.min.x + 2.0, y0, mr.min.x + 2.0 + bar_w, y0 + 1.5),
+                    pal.of(minimapKind(toks, ls)),
+                    0,
+                );
+            }
+            // The viewport rectangle is the only thing on the map that moves
+            // with scrolling: it answers "where am I" without reading a number.
+            const visible = @max(code_h / geom.line_h, 1.0);
+            // The map shows SOURCE lines, so the viewport has to be placed by
+            // the source line at the top row — not by the row number itself,
+            // which diverges as soon as a block is folded away.
+            const top_row: u32 = @intFromFloat(@max(@floor(self.scroll), 0.0));
+            const top_line: f32 = if (self.row_lines.items.len > 0)
+                @floatFromInt(self.row_lines.items[@min(top_row, self.row_lines.items.len - 1)])
+            else
+                self.scroll;
+            const vp = ui.code_view.minimapViewport(mr, top_line, visible, line_count);
+            list.rectOutline(vp, t.colors.accent.withAlpha(0.9), 2.0, 1.0);
+        }
+
+        self.handleMouse(ctx, panel, geom, map);
         self.drawHoverTooltip(ctx, panel, geom);
         self.followCaret(geom.line_h, code_h);
 
@@ -1099,6 +1386,7 @@ pub const Pane = struct {
                 .selected = &self.popup_selected,
                 .anchor = at,
                 .header = header,
+                .bounds = panel,
             })) |picked| {
                 self.popup_selected = picked;
                 self.request_accept = true;
@@ -1124,11 +1412,11 @@ pub const Pane = struct {
         // does, so they own the left edge. The old single grey line buried
         // them between the notice and the line count.
         var problems_buf: [64]u8 = undefined;
-        const problems = std.fmt.bufPrint(&problems_buf, "⊗ {d}   △ {d}", .{
+        const problems = std.fmt.bufPrint(&problems_buf, "{d} errors   {d} warnings", .{
             counts.errors, counts.warnings,
         }) catch "";
         const problems_col = if (counts.errors > 0) t.colors.danger else if (counts.warnings > 0) t.colors.warning else t.colors.text_faint;
-        const left_limit = foot.max.x - pos_w - m.panel_pad() * 2 - 12;
+        const left_limit = @max(foot.max.x - pos_w - m.panel_pad() * 2 - 12, foot.min.x + 40);
         list.pushClip(ui.draw.rect(foot.min.x, foot.min.y, left_limit, foot.max.y), true);
         var lx = foot.min.x + m.panel_pad();
         list.text(.{ .x = lx, .y = foot.min.y + 5 }, problems_col, problems);
@@ -1173,11 +1461,45 @@ pub const Pane = struct {
 
     /// Places the caret and drags a selection. Uses the panel rect plus the same
     /// geometry the widget drew with, so a click lands where the user aimed.
-    fn handleMouse(self: *Pane, ctx: *ui.Context, panel: cimgui.Rect, geom: Geom) void {
+    /// The minimap and the fold gutter claim their own pixels before the code
+    /// hit test runs, so neither gesture moves the caret by accident.
+    fn handleMouse(self: *Pane, ctx: *ui.Context, panel: cimgui.Rect, geom: Geom, map: ?cimgui.Rect) void {
         const mouse = &ctx.window.input.mouse;
         const inside = mouse.x >= panel.min.x and mouse.x <= panel.max.x and
             mouse.y >= panel.min.y and mouse.y <= panel.max.y;
-        if (!inside) return;
+        if (!inside) {
+            if (map) |mr| {
+                if (mouse.x >= mr.min.x and mouse.x <= mr.max.x and
+                    mouse.y >= mr.min.y and mouse.y <= mr.max.y)
+                {
+                    self.handleMinimapClick(mouse, mouse.x, mouse.y, mr, geom, panel);
+                }
+            }
+            return;
+        }
+        if (map) |mr| {
+            if (mouse.x >= mr.min.x and mouse.x <= mr.max.x and
+                mouse.y >= mr.min.y and mouse.y <= mr.max.y)
+            {
+                self.handleMinimapClick(mouse, mouse.x, mouse.y, mr, geom, panel);
+                return;
+            }
+        }
+        // The chevron column is only ~16px wide. A click there toggles a fold
+        // instead of putting the caret at column 0 on that line.
+        if (mouse.justPressed(0) and mouse.x >= panel.min.x + 4 and mouse.x <= panel.min.x + 14) {
+            const visible_f: f32 = @max(@floor(@max((panel.max.y - panel.min.y) / geom.line_h, 1.0)), 1.0);
+            const visible_rows: u32 = @as(u32, @intFromFloat(visible_f)) + 2;
+            const first_row: u32 = @intFromFloat(@max(@floor(self.scroll), 0.0));
+            const row: u32 = @intFromFloat(@max(@floor((mouse.y - panel.min.y) / geom.line_h + self.scroll), 0.0));
+            if (row >= first_row and row < first_row + visible_rows and row < self.row_lines.items.len) {
+                const line = self.row_lines.items[row];
+                if (self.foldRangeAt(line) != null) {
+                    self.request_fold_line = line;
+                    return;
+                }
+            }
+        }
         const at = offsetAtPoint(
             self.buffer.textBytes(),
             self.buffer.line_starts.items,
@@ -1188,6 +1510,7 @@ pub const Pane = struct {
             geom.advance,
             geom.gutter,
             4,
+            if (self.row_lines.items.len > 0) self.row_lines.items else null,
         );
         if (mouse.justPressed(0)) {
             self.buffer.breakRun();
@@ -1208,15 +1531,57 @@ pub const Pane = struct {
         }
     }
 
-    /// Keeps the caret on screen. Whole lines, because a half-scrolled editor is
-    /// a screenshot nobody can read.
+    /// A click (or a drag) on the minimap centres that source line. The caret
+    /// follows so `followCaret` cannot immediately undo the scroll, and the
+    /// mapping is the widget's own inverse — no duplicate ratio in this file.
+    fn handleMinimapClick(self: *Pane, mouse: *const platform.Mouse, x: f32, y: f32, mr: cimgui.Rect, geom: Geom, panel: cimgui.Rect) void {
+        _ = x;
+        if (!mouse.justPressed(0) and !mouse.down(0)) return;
+        const map_h = mr.max.y - mr.min.y;
+        const rows: u32 = @intFromFloat(@max(@floor(map_h / 2.0), 1.0));
+        const row: u32 = @intFromFloat(std.math.clamp(
+            @floor((y - mr.min.y) / map_h * @as(f32, @floatFromInt(rows))),
+            0.0,
+            @as(f32, @floatFromInt(rows - 1)),
+        ));
+        const line_count = self.buffer.lineCount();
+        const line = ui.code_view.minimapLine(row, line_count, rows);
+        const visible = @max((panel.max.y - panel.min.y) / geom.line_h, 1.0);
+        self.buffer.breakRun();
+        self.cursor.anchor = null;
+        self.cursor.moveTo(self.buffer.lineStart(line));
+        self.scroll = ui.code_view.clampScroll(@as(f32, @floatFromInt(line)) - visible * 0.5, line_count, visible);
+    }
+
+    /// Keeps the caret on screen. Whole rows, because a half-scrolled editor is
+    /// a screenshot nobody can read. A caret inside a collapsed fold follows
+    /// the chevron row rather than its hidden source line.
     fn followCaret(self: *Pane, line_h: f32, height: f32) void {
-        const line = self.buffer.lineOfOffset(self.cursor.pos);
         const visible = @max(height / line_h, 1.0);
-        const caret_f: f32 = @floatFromInt(line);
+        const row_count: u32 = if (self.row_lines.items.len > 0) @intCast(self.row_lines.items.len) else self.buffer.lineCount();
+        const caret_f: f32 = @floatFromInt(self.caretRow());
         if (caret_f < self.scroll) self.scroll = caret_f;
         if (caret_f >= self.scroll + visible) self.scroll = caret_f - visible + 1.0;
-        self.scroll = ui.code_view.clampScroll(self.scroll, self.buffer.lineCount(), visible);
+        self.scroll = ui.code_view.clampScroll(self.scroll, row_count, visible);
+    }
+
+    /// Visual row of a source line. Binary search over the row map: the last
+    /// row whose source line is at or before `line` is exactly the fold start
+    /// when the line itself is hidden.
+    fn rowOfSourceLine(self: *const Pane, line: u32) u32 {
+        const m = self.row_lines.items;
+        if (m.len == 0) return line;
+        var lo: usize = 0;
+        var hi: usize = m.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (m[mid] <= line) lo = mid + 1 else hi = mid;
+        }
+        return if (lo == 0) 0 else @intCast(lo - 1);
+    }
+
+    fn caretRow(self: *const Pane) u32 {
+        return self.rowOfSourceLine(self.buffer.lineOfOffset(self.cursor.pos));
     }
 
     fn caretScreenPos(self: *Pane, panel: cimgui.Rect, geom: Geom) Vec2 {
@@ -1225,7 +1590,7 @@ pub const Pane = struct {
         const col = ui.code_view.columnAt(self.buffer.textBytes(), ls, self.cursor.pos, 4);
         return .{
             .x = panel.min.x + geom.gutter + 8.0 + @as(f32, @floatFromInt(col)) * geom.advance,
-            .y = panel.min.y + (@as(f32, @floatFromInt(line)) - self.scroll + 1.0) * geom.line_h,
+            .y = panel.min.y + (@as(f32, @floatFromInt(self.caretRow())) - self.scroll + 1.0) * geom.line_h,
         };
     }
 
@@ -1249,6 +1614,7 @@ pub const Pane = struct {
             geom.advance,
             geom.gutter,
             4,
+            if (self.row_lines.items.len > 0) self.row_lines.items else null,
         );
         const topic = editor.help.hover(self.buffer.textBytes(), parsed, at) orelse return;
         const tip = if (topic.summary.len > 0) topic.summary else if (topic.signature.len > 0) topic.signature else topic.name;
@@ -1309,6 +1675,10 @@ pub const Pane = struct {
         // The parse + diagnostic rules allocate, so they run HERE — ahead of
         // the frame's no-allocation guard — and the draw only reads the cache.
         self.refreshDiagnostics();
+        if (self.request_fold_line) |line| {
+            self.request_fold_line = null;
+            self.toggleFoldAtLine(line);
+        }
         if (self.request_save) {
             self.request_save = false;
             self.save(true);
@@ -1359,3 +1729,66 @@ pub const Pane = struct {
         }
     }
 };
+
+// ── Tests ────────────────────────────────────────────────────────────────
+
+const testing = std.testing;
+
+/// A pane with a real buffer/cursor but no window. Folds are pure document
+/// state, so their tests do not need ImGui, a font or a frame at all.
+fn testPane(allocator: std.mem.Allocator, src: []const u8) !Pane {
+    var p = Pane{
+        .allocator = allocator,
+        .buffer = Buffer.init(allocator),
+        .cursor = undefined,
+        .cache = editor.highlight_cache.Cache.init(allocator),
+    };
+    p.cursor = Cursor.init(&p.buffer);
+    errdefer p.deinit();
+    try p.buffer.load(src);
+    const spans = try p.cache.spans(p.buffer.textBytes(), p.buffer.version);
+    // Reuse the warmed spans: a fold test must prove the cache path, not run
+    // the lexer a second time behind the module's back.
+    p.refreshFolds(spans);
+    return p;
+}
+
+test "code pane: a collapsed fold hides its body but neither border" {
+    const a = testing.allocator;
+    const src =
+        \\local x = 0
+        \\function f()
+        \\    if x > 0 then
+        \\        x = 1
+        \\    end
+        \\end
+        \\local y = 2
+    ;
+    var p = try testPane(a, src);
+    defer p.deinit();
+    try testing.expectEqual(@as(usize, 2), p.fold_ranges.len);
+    try testing.expectEqual(@as(usize, 7), p.row_lines.items.len);
+
+    p.toggleFoldAtLine(1); // the outer function
+    try testing.expect(!p.isLineHidden(0));
+    try testing.expect(!p.isLineHidden(1)); // the chevron's own line stays
+    try testing.expect(p.isLineHidden(2));
+    try testing.expect(p.isLineHidden(4));
+    try testing.expect(!p.isLineHidden(5)); // so does its `end`
+    try testing.expect(!p.isLineHidden(6));
+    try testing.expectEqual(@as(usize, 4), p.row_lines.items.len);
+    try testing.expectEqual(@as(u32, 0), p.row_lines.items[0]);
+    try testing.expectEqual(@as(u32, 5), p.row_lines.items[2]);
+
+    p.toggleFoldAtLine(1); // expand again
+    try testing.expectEqual(@as(usize, 7), p.row_lines.items.len);
+    try testing.expect(!p.isLineHidden(3));
+
+    // A line inside the nested if acts on the INNERMOST fold, not on the
+    // function that contains it — that is what Ctrl+] should do at the caret.
+    p.toggleFoldAtLine(3);
+    try testing.expect(p.isLineHidden(3));
+    try testing.expect(!p.isLineHidden(2));
+    try testing.expect(!p.isLineHidden(4));
+    try testing.expectEqual(@as(usize, 6), p.row_lines.items.len);
+}

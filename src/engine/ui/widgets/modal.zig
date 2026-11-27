@@ -42,17 +42,30 @@ pub const Modal = struct {
 };
 
 pub fn modal(m: Modal) void {
-    if (cimgui.ember_ui_begin_popup_modal(cimgui.text(m.id), 0) != 0) {
-        const t = &m.ctx.theme;
-        const met = t.metrics;
-        const win = draw.contentAvail();
-        const w = clampWidth(if (m.width > 0) m.width else 420, win.x);
-        const h = clampHeight(if (m.height > 0) m.height else 0, win.y);
+    const id = cimgui.text(m.id);
+    const was_open = cimgui.ember_ui_is_popup_open(id, 0) != 0;
 
-        cimgui.ember_ui_set_next_window_size(w, h, @intFromEnum(cimgui.Cond.Always));
-        // The dim behind the dialog. ImGui's `ModalWindowDimBg` does this
-        // already, and the theme sets its colour — this is here so a reader
-        // knows where the dimming comes from and does not add a second one.
+    // Open on the frame the owner asks, not the frame after. The old code
+    // checked `IsPopupOpen` and called `OpenPopup` AFTER Begin/End, so a dialog
+    // always appeared one frame late — and `SetNextWindowSize` was called
+    // after Begin too, where it applied to whatever window happened to open
+    // next instead of to this dialog.
+    if (m.open.* and !was_open) _ = cimgui.ember_ui_open_popup(id);
+
+    // Both of these are "next window" settings: they MUST precede Begin.
+    // The engine's whole UI works in framebuffer pixels, so the display to
+    // clamp and centre against is the window's framebuffer, not the popup's
+    // own (still nonexistent) content region.
+    const win_w: f32 = @floatFromInt(m.ctx.window.fb_width);
+    const win_h: f32 = @floatFromInt(m.ctx.window.fb_height);
+    const w = clampWidth(if (m.width > 0) m.width else 420, win_w);
+    const h = clampHeight(if (m.height > 0) m.height else 0, win_h);
+    cimgui.ember_ui_set_next_window_size(w, h, @intFromEnum(cimgui.Cond.Always));
+    cimgui.ember_ui_set_next_window_pos_center(win_w * 0.5, win_h * 0.5, @intFromEnum(cimgui.Cond.Always));
+
+    if (cimgui.ember_ui_begin_popup_modal(id, 0) != 0) {
+        // The dim behind the dialog is ImGui's `ModalWindowDimBg`, coloured by
+        // the theme. Do not add a second one.
         if (m.body) |b| {
             cimgui.ember_ui_text(cimgui.text(m.title));
             cimgui.ember_ui_separator();
@@ -64,18 +77,22 @@ pub fn modal(m: Modal) void {
             cimgui.ember_ui_spacing();
             f(m.ctx);
         }
-        if (m.escapable and cimgui.ember_ui_is_item_hovered(cimgui.HoveredFlags.None) != 0) {
-            // Escape is handled by ImGui's popup machinery; the flag is
-            // recorded rather than acted on here so the rule has a name.
-        }
+        // The owner may have cleared the flag from a button callback in the
+        // footer. Close now, inside Begin/End, so the dialog leaves with the
+        // state it was showing instead of lingering for another frame.
+        if (!m.open.*) cimgui.ember_ui_close_current_popup();
         cimgui.ember_ui_end_popup();
-        _ = met;
     }
-    if (cimgui.ember_ui_is_popup_open(cimgui.text(m.id), 0) == 0) {
-        if (m.open.*) {
-            _ = cimgui.ember_ui_open_popup(cimgui.text(m.id));
+
+    // Keep the owner's bool honest when ImGui dismissed the popup itself
+    // (Escape or a click outside). `escapable = false` reopens it: Dear ImGui
+    // 1.92 has no "no close on Escape" popup flag, so reopening is the only
+    // way to stop a destructive confirmation from vanishing on Escape.
+    if (m.open.* and was_open and cimgui.ember_ui_is_popup_open(id, 0) == 0) {
+        if (m.escapable) {
+            m.open.* = false;
         } else {
-            return;
+            _ = cimgui.ember_ui_open_popup(id);
         }
     }
 }

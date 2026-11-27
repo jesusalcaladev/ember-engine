@@ -52,6 +52,7 @@ pub const keys = @import("keys.zig");
 pub const theme = @import("theme.zig");
 pub const Theme = theme.Theme;
 pub const Palette = theme.Palette;
+pub const Preset = theme.Preset;
 pub const Metrics = theme.Metrics;
 pub const Rgba = cimgui.Rgba;
 pub const Color = cimgui.Rgba;

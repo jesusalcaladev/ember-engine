@@ -389,8 +389,8 @@ test "ui input: the search buffer is compared by bytes, not by length" {
     // Two buffers, because the two values have to be compared with each other:
     // taking both slices of the SAME buffer would compare a buffer with
     // itself, which passes for the wrong reason and catches nothing.
-    var buf_before: [16]u8 = .{0} ** 16;
-    var buf_after: [16]u8 = .{0} ** 16;
+    var buf_before: [16]u8 = @as([16]u8, @splat(0));
+    var buf_after: [16]u8 = @as([16]u8, @splat(0));
     const a = "playe";
     const b = "actor";
     @memcpy(buf_before[0..a.len], a);
@@ -405,7 +405,7 @@ test "ui input: the search buffer is compared by bytes, not by length" {
     try std.testing.expectEqualStrings("actor", after);
     // And the same text twice IS a change-free case: the framework's own
     // comparison is byte equality, and this is the case it must return false for.
-    var buf_same: [16]u8 = .{0} ** 16;
+    var buf_same: [16]u8 = @as([16]u8, @splat(0));
     const c = "playe";
     @memcpy(buf_same[0..c.len], c);
     const same1 = currentSlice(&buf_same, 16);

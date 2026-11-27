@@ -38,6 +38,18 @@ pub const Row = struct {
     id: []const u8,
     label: []const u8,
     icon: ?icons.Icon = null,
+    /// The row's disclosure state: null for a leaf, true open, false closed.
+    /// The triangle gets its OWN hit target before the icon, so folding a
+    /// branch is one click on the arrow instead of a click that also changes
+    /// the selection.
+    chevron: ?bool = null,
+    /// Draw the icon on a small rounded tile, the way Unity draws a Game
+    /// Object's cube and the Project panel draws an asset. The tile is what
+    /// makes a long list scannable by shape and colour instead of by text.
+    icon_box: bool = false,
+    /// The tile's tint. Defaults to a neutral surface; a coloured tint says
+    /// "this kind of thing" (script, sprite, scene) before the label is read.
+    icon_tint: ?cimgui.Rgba = null,
     /// Right-aligned, dim: a file size, an actor type, a line number.
     trailing: []const u8 = "",
     /// Depth in a tree, in ROWS. Zero for a flat list. In rows rather than
@@ -94,6 +106,10 @@ pub const RowOptions = struct {
 /// Draws one row and returns what happened to it.
 pub const RowResult = struct {
     clicked: bool = false,
+    /// The disclosure triangle was clicked. Separate from `clicked` because a
+    /// fold is not a selection: a hierarchy that selects whenever it folds
+    /// loses the object the user was editing.
+    chevron_clicked: bool = false,
     /// Double click, or Enter while focused.
     activated: bool = false,
     hovered: bool = false,
@@ -138,14 +154,40 @@ pub fn row(r: Row, o: RowOptions) RowResult {
     var x = rect.min.x + m.pad_x() + @as(f32, @floatFromInt(r.depth)) * o.indent;
     const cy = rect.min.y + h * 0.5;
 
+    const chevron_x = x;
+    if (r.chevron) |open| {
+        icons.render(
+            list,
+            if (open) .chevron_down else .chevron_right,
+            .{ .x = x + 7, .y = cy },
+            t.colors.text_dim,
+            14,
+            0,
+        );
+        x += 16;
+    }
     if (r.dot) |d| {
         list.circle(.{ .x = x + 3, .y = cy }, 3, d);
         x += 12;
     }
     if (r.icon) |ic| {
-        icons.render(list, ic, .{ .x = x + o.icon_size * 0.5, .y = cy }, t.colors.text_dim, o.icon_size, 0);
-        x += o.icon_size + m.gap();
+        if (r.icon_box) {
+            // A tile, not a bare glyph: 20px square, a tinted fill and the icon
+            // inside it. This is the Unity silhouette — a list of rows is read
+            // by the shape on the left before any text is recognised.
+            const side = o.icon_size + 4.0;
+            const box = draw.rect(x, cy - side * 0.5, x + side, cy + side * 0.5);
+            const tint = r.icon_tint orelse t.colors.text_dim;
+            list.rect(box, tint.withAlpha(0.14), m.radius_sm());
+            list.rectOutline(box, tint.withAlpha(0.28), m.radius_sm(), 1);
+            icons.render(list, ic, draw.center(box), tint, o.icon_size, 0);
+            x += side + m.gap();
+        } else {
+            icons.render(list, ic, .{ .x = x + o.icon_size * 0.5, .y = cy }, t.colors.text_dim, o.icon_size, 0);
+            x += o.icon_size + m.gap();
+        }
     }
+    var label_room = @max(rect.max.x - x - m.pad_x(), 8);
     if (r.trailing.len > 0) {
         const size = draw.textSize(r.trailing);
         o.ctx.withFont(.mono, TrailingInFont, .{
@@ -153,14 +195,14 @@ pub fn row(r: Row, o: RowOptions) RowResult {
             r.trailing,
             o.ctx.theme.colors.text_faint,
         });
+        label_room = @max(label_room - size.x - m.gap(), 8);
     }
-    // The label is drawn LAST so it is never overdrawn by a trailing value: a
-    // long name and a long size meet in the middle, and the name wins because
-    // it is the one the user is looking for.
+    // The label is measured against the space that is actually left, so a long
+    // name is cut by its own row instead of running under the trailing value.
     list.text(
         .{ .x = x, .y = rect.min.y + (h - 16) * 0.5 },
         if (r.selected) t.colors.text else if (r.selectable) t.colors.text else t.colors.text_faint,
-        r.label,
+        widget.fitText(r.label, label_room),
     );
 
     var result: RowResult = .{ .hovered = hit.hovered, .rect = rect };
@@ -194,6 +236,24 @@ pub fn row(r: Row, o: RowOptions) RowResult {
     {
         result.activated = true;
         if (o.on_activate) |cb| cb(o.ctx_arg, r.id);
+    }
+    // The fold arrow's own hit target, stacked over the row's left edge. It is
+    // submitted AFTER the row, so ImGui gives it the click; the row's selection
+    // is cancelled so folding a branch does not re-select the object under the
+    // cursor.
+    if (r.chevron != null) {
+        const after = draw.cursorPos();
+        draw.setCursorPos(.{ .x = chevron_x, .y = rect.min.y });
+        cimgui.ember_ui_push_id_str(cimgui.textLit("chev"));
+        _ = cimgui.ember_ui_invisible_button("hit", 16, h, 0);
+        if (cimgui.ember_ui_is_item_hovered(cimgui.HoveredFlags.None) != 0 and
+            cimgui.ember_ui_is_item_clicked(@intFromEnum(cimgui.MouseButton.Left)) != 0)
+        {
+            result.chevron_clicked = true;
+            result.clicked = false;
+        }
+        cimgui.ember_ui_pop_id();
+        draw.setCursorPos(after);
     }
     // Drop target: declare, accept, hand the bytes to the callback, close. The
     // payload bytes belong to ImGui and die with `end_drag_drop_target`, which
@@ -269,7 +329,8 @@ pub fn tree(t: Tree) void {
     var self = t;
     for (self.nodes, 0..) |node, i| {
         const has_children = node.children != null;
-        const open = if (has_children) getBool(&self.ctx.store, join(self.open_prefix, node.id), false) else false;
+        var key_buf: [256]u8 = undefined;
+        const open = if (has_children) getBool(&self.ctx.store, join(&key_buf, self.open_prefix, node.id), false) else false;
 
         var r: Row = .{
             .id = node.id,
@@ -295,7 +356,7 @@ pub fn tree(t: Tree) void {
         if (res.clicked) {
             self.selected.* = i;
             if (has_children) {
-                self.ctx.store.set(join(self.open_prefix, node.id), bool, !open) catch {};
+                self.ctx.store.set(join(&key_buf, self.open_prefix, node.id), bool, !open) catch {};
             }
         }
         if (has_children and open) {
@@ -314,13 +375,12 @@ fn onTreeClick(arg: ?*anyopaque, node_id: []const u8) void {
 /// `prefix + "/" + id` into a stack buffer. Ids are paths, and paths are short;
 /// the alternative is an allocation per node per frame, which is the kind of
 /// thing that turns a 200-node tree into a GC event.
-fn join(prefix: []const u8, id: []const u8) [:0]const u8 {
+fn join(buf: []u8, prefix: []const u8, id: []const u8) [:0]const u8 {
     // A stack buffer survives as long as the RETURNED SLICE is used, which is
     // the same statement: the caller uses the key to look a store slot, inside
     // the same call, and never past it. Returning `buf[... :0]` from a `var`
     // that is local to this frame is the use-after-scope that the first version
     // had — it compiled, and every node's key was the memory of the last one.
-    var buf: [256]u8 = undefined;
     if (prefix.len + id.len + 2 > buf.len) {
         return prefix[0..@min(prefix.len, buf.len - 1) :0];
     }
@@ -336,8 +396,10 @@ test "ui list: a node's store key is the prefix, a slash, and the id" {
     // The identity rule, as a test: two nodes with the same label in different
     // places must NOT share an open/closed state, and this is what guarantees
     // they do not.
-    const key = join("hierarchy/open", "actors/player");
+    var a_buf: [256]u8 = undefined;
+    const key = join(&a_buf, "hierarchy/open", "actors/player");
     try std.testing.expectEqualStrings("hierarchy/open/actors/player", key);
-    const other = join("hierarchy/open", "actors/enemy");
+    var b_buf: [256]u8 = undefined;
+    const other = join(&b_buf, "hierarchy/open", "actors/enemy");
     try std.testing.expect(!std.mem.eql(u8, key, other));
 }

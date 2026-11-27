@@ -57,6 +57,11 @@ pub const highlight = @import("lang/lua/lexer.zig");
 pub const highlight_cache = @import("lang/lua/highlight_cache.zig");
 pub const cursor = @import("doc/cursor.zig");
 pub const find = @import("doc/find.zig");
+/// Lua block folding. Pure byte ranges over cached spans, so the UI can draw
+/// gutter chevrons without asking the parser to run again.
+pub const fold = @import("doc/fold.zig");
+/// External-editor workflow: launching, file stamps and diagnostics export.
+pub const external = @import("external.zig");
 pub const lexer = highlight;
 pub const parser = @import("lang/lua/parser.zig");
 pub const diagnostics = @import("lang/lua/diagnostics.zig");
@@ -68,7 +73,6 @@ pub const goto = @import("lang/lua/goto.zig");
 pub const rename = @import("lang/lua/rename.zig");
 pub const help_index = @import("lang/lua/help_index.zig");
 pub const format = @import("lang/lua/format.zig");
-pub const tilemap = @import("tilemap.zig");
 
 // Short names for what the UI layer imports constantly. `Token` is a highlighted
 // run; `Span` is a plain byte range, and the two names are kept distinct because

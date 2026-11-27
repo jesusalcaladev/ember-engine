@@ -347,7 +347,8 @@ pub const Cursor = struct {
     pub fn indent(self: *Cursor, outdent: bool) !void {
         const sel = self.selection();
         if (sel == null or sel.?.isEmpty()) {
-            try self.typeChar(" " ** default_tab_width);
+            var spaces: [default_tab_width]u8 = @splat(' ');
+            try self.typeChar(&spaces);
             return;
         }
         self.buffer.breakRun();

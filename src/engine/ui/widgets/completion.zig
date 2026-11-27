@@ -53,6 +53,10 @@ pub const Item = struct {
     label: []const u8,
     /// Drawn right-aligned and dim: a signature, a type, a module name.
     detail: []const u8 = "",
+    /// The registry's one-line summary. It was collected by the completion
+    /// engine and then dropped on the floor by the adapter; without it the
+    /// popup cannot tell `actor.move` from `actor.rotate` at a glance.
+    doc: []const u8 = "",
     kind: Kind = .variable,
 };
 
@@ -99,11 +103,20 @@ pub const Completion = struct {
     /// Where the popup appears, in SCREEN coordinates — the caret's screen
     /// position, normally.
     anchor: Vec2,
-    width: f32 = 280.0,
-    row_height: f32 = 22.0,
-    max_rows: usize = 8,
+    width: f32 = 320.0,
+    /// One compact line per suggestion, like VSCode: label, signature on the
+    /// right, documentation in a tooltip. Two-line rows made eight matches a
+    /// 270px slab covering the code the user was typing.
+    row_height: f32 = 24.0,
+    max_rows: usize = 10,
     /// A header line: "12 matches", a filter echo. Empty draws no header.
     header: []const u8 = "",
+    /// The visible editor rectangle, in screen coordinates. With it the popup
+    /// flips above the caret when there is no room below and never runs off
+    /// the right edge — the behaviour every IDE has. Without it the popup is
+    /// placed at `anchor` unconditionally, which is what left the last rows
+    /// of a long list clipped by the window edge.
+    bounds: ?Rect = null,
 };
 
 /// Draws the popup and returns the index the user clicked, or null. Every frame
@@ -133,9 +146,22 @@ pub fn popup(c: Completion) ?usize {
         cimgui.WindowFlags.NoSavedSettings |
         cimgui.WindowFlags.NoFocusOnAppearing |
         cimgui.WindowFlags.NoNav |
-        cimgui.WindowFlags.NoMove;
+        cimgui.WindowFlags.NoMove |
+        // The window is only a host: the rounded, shadowed surface below is the
+        // popup. Letting ImGui paint its own square background behind it is
+        // what left the stock rectangle peeking out around the design.
+        cimgui.WindowFlags.NoBackground;
 
-    cimgui.ember_ui_set_next_window_pos(c.anchor.x, c.anchor.y, @intFromEnum(cimgui.Cond.Always));
+    var pos = c.anchor;
+    if (c.bounds) |b| {
+        pos.x = @min(pos.x, b.max.x - c.width - 4);
+        pos.x = @max(pos.x, b.min.x + 4);
+        if (pos.y + h > b.max.y) {
+            const above = c.anchor.y - h - c.row_height;
+            pos.y = if (above >= b.min.y) above else @max(b.min.y, b.max.y - h);
+        }
+    }
+    cimgui.ember_ui_set_next_window_pos(pos.x, pos.y, @intFromEnum(cimgui.Cond.Always));
     cimgui.ember_ui_set_next_window_size(c.width, h, @intFromEnum(cimgui.Cond.Always));
 
     if (cimgui.ember_ui_begin(cimgui.text(c.id), @bitCast(flags)) == 0) {
@@ -144,7 +170,12 @@ pub fn popup(c: Completion) ?usize {
     }
     defer cimgui.ember_ui_end();
 
-    const origin = draw.cursorPos();
+    // Draw-lists take SCREEN coordinates; SetCursorPos takes WINDOW-local ones.
+    // Using only the local cursor here painted the popup's background at the
+    // screen origin while its rows landed at the caret — the frame was somewhere
+    // else entirely whenever the popup opened outside a window at 0,0.
+    const origin = draw.cursorScreenPos();
+    const local_origin = draw.cursorPos();
     const list = draw.List.item();
     // The window's own background is drawn by hand first, so the popup matches
     // the rest of the editor rather than ImGui's stock window chrome.
@@ -155,14 +186,17 @@ pub fn popup(c: Completion) ?usize {
 
     var accepted: ?usize = null;
     var y = origin.y + m.gap();
+    var local_y = local_origin.y + m.gap();
 
     if (c.header.len != 0) {
+        list.rect(draw.rect(bg.min.x + 1, bg.min.y + 1, bg.max.x - 1, bg.min.y + c.row_height), t.colors.surface_hi2, m.radius_md());
         list.text(
             .{ .x = origin.x + m.pad_x(), .y = y + (c.row_height - 16) * 0.5 },
             t.colors.text_faint,
             c.header,
         );
         y += c.row_height;
+        local_y += c.row_height;
     }
 
     var i: usize = win.first;
@@ -170,35 +204,62 @@ pub fn popup(c: Completion) ?usize {
     while (i < end) : (i += 1) {
         const item = c.items[i];
         const sel = i == c.selected.*;
-        draw.setCursorPos(.{ .x = origin.x + m.gap(), .y = y });
+        draw.setCursorPos(.{ .x = local_origin.x + m.gap(), .y = local_y });
+        // Every row used to submit `"##row"` — the SAME id for all eight
+        // visible suggestions. Dear ImGui reported "8 visible items with
+        // conflicting ID" and clicks landed on whichever row it happened to
+        // resolve last. `PushID` with the item index is the documented fix;
+        // `##row` stays as the display label so nothing shows a stray glyph.
+        cimgui.ember_ui_push_id_int(@intCast(i));
         _ = cimgui.ember_ui_invisible_button(cimgui.text("##row"), c.width - m.gap() * 2.0, c.row_height, 0);
         const hovered = cimgui.ember_ui_is_item_hovered(@bitCast(cimgui.HoveredFlags.None)) != 0;
         const r = draw.itemRect();
 
         if (sel or hovered) {
             list.rect(r, if (sel) t.colors.accent_soft else t.colors.surface_hi2, m.radius_sm());
+            if (sel) list.rectOutline(r, t.colors.accent.withAlpha(0.35), m.radius_sm(), 1);
         }
         var x = r.min.x + m.pad_x();
-        icons.render(list, item.kind.icon(), .{ .x = x + 7, .y = r.min.y + c.row_height * 0.5 }, t.colors.text_dim, 14, 0);
+        icons.render(list, item.kind.icon(), .{ .x = x + 6, .y = r.min.y + 6 }, if (sel) t.colors.accent_text else t.colors.text_faint, 12, 0);
         x += 20;
-        list.text(
-            .{ .x = x, .y = r.min.y + (c.row_height - 16) * 0.5 },
-            if (sel) t.colors.text else t.colors.text_dim,
-            item.label,
-        );
-        if (item.detail.len != 0) {
-            const size = draw.textSize(item.detail);
+        // The detail column is measured first, so a long label is clipped
+        // INSTEAD of running under it. Overlap here looked like corrupted text.
+        const detail_w = if (item.detail.len != 0) draw.textSize(item.detail).x else 0.0;
+        const label_right = r.max.x - (if (detail_w > 0) detail_w + m.pad_x() * 2 else m.pad_x());
+        list.pushClip(draw.rect(x, r.min.y, label_right, r.max.y), true);
+        list.text(.{ .x = x, .y = r.min.y + 4 }, if (sel) t.colors.text else t.colors.text_dim, item.label);
+        list.popClip();
+        if (detail_w > 0) {
             list.text(
-                .{ .x = r.max.x - size.x - m.pad_x(), .y = r.min.y + (c.row_height - 16) * 0.5 },
+                .{ .x = r.max.x - detail_w - m.pad_x(), .y = r.min.y + 4 },
                 t.colors.text_faint,
                 item.detail,
             );
+        }
+        if (item.doc.len != 0 and hovered) {
+            cimgui.ember_ui_set_tooltip(cimgui.text(item.doc));
         }
         if (hovered and cimgui.ember_ui_is_item_clicked(@intFromEnum(cimgui.MouseButton.Left)) != 0) {
             c.selected.* = i;
             accepted = i;
         }
+        cimgui.ember_ui_pop_id();
         y += c.row_height;
+        local_y += c.row_height;
+    }
+
+    // A slim scroll indicator, so "85 suggestions" does not look like ten
+    // suggestions and a dead end. It is a scrollBAR in looks only: Up/Down and
+    // PageUp/PageDown already move the window, and the caller owns those keys.
+    if (c.items.len > win.len) {
+        const track_x = bg.max.x - 5;
+        const track = draw.rect(track_x, bg.min.y + header_h + m.gap(), track_x + 2, bg.max.y - m.gap());
+        list.rect(track, t.colors.surface_hi2, 1);
+        const frac0 = @as(f32, @floatFromInt(win.first)) / @as(f32, @floatFromInt(c.items.len));
+        const frac1 = @as(f32, @floatFromInt(win.first + win.len)) / @as(f32, @floatFromInt(c.items.len));
+        const ty0 = track.min.y + (track.max.y - track.min.y) * frac0;
+        const ty1 = track.min.y + (track.max.y - track.min.y) * frac1;
+        list.rect(draw.rect(track_x, ty0, track_x + 2, @max(ty1, ty0 + 8)), t.colors.border_strong, 1);
     }
     return accepted;
 }

@@ -27,6 +27,7 @@
 //! symptom is "the mouse stopped tracking when the editor opened" — which is
 //! why the engine feeds ImGui its input directly instead.
 
+const type_info = @import("type_info");
 const std = @import("std");
 // Through a module import, not a path: `../platform/...` is outside this
 // module's root, and Zig 0.16 rejects it with "import of file outside module
@@ -370,7 +371,7 @@ test "ui keys: the mirror matches the pinned imgui.h" {
     // reordering that shifts every implicit value shifts the explicit ones
     // around it, which is what fails.
     var checked: usize = 0;
-    inline for (@typeInfo(Key).@"enum".fields) |f| {
+    inline for (type_info.enumFields(Key)) |f| {
         const needle = "ImGuiKey_" ++ f.name ++ " = ";
         const at: usize = std.mem.indexOf(u8, rest[0..end], needle) orelse 0;
         if (at > 0) {

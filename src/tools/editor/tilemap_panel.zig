@@ -1,25 +1,30 @@
 //! `editor.tilemap_panel` — the tile painting workspace.
 //!
-//! ## Why the storage is here and not in the component
+//! ## Why the storage is not in the component
 //!
 //! `TileMapLayer` is plain data on purpose (spec §7): no slices, no pointers,
-//! no allocator. The chunk pool therefore belongs to whoever owns the editing
-//! session, and that is this file. `Store` is a dense array of chunks behind a
-//! `ChunkMap`, which is the same shape the runtime's system uses — so moving
-//! this into `physics/tilemap.zig` when it is un-parked is a move, not a
-//! rewrite.
+//! no allocator. The chunk pool therefore lives in a world-level store, and
+//! this panel is only a brush over it. `Store` here is a thin adapter around
+//! `ecs.tilemap.Store` — the SAME store the runtime, the renderer, the physics
+//! and the `tilemap.*` bindings read. It used to be a private copy with its own
+//! chunk map, which is why painting in the editor never reached a game.
+//!
+//! The scene carries the recipe: one actor with a `TileMapLayer` whose
+//! `data_path` names a `.tilemap` file. This panel creates that actor when a
+//! scene has none, writes the path into the component, and saves/loads the
+//! tiles through `assets.tilemap_data` — so Ctrl+S persists BOTH documents.
 //!
 //! ## What is real here
 //!
 //! The brushes write tiles, the palette picks one, the layer row toggles
-//! physics, and `pushTiles` hands the painted result to the 2D batcher. The one
-//! thing the panel does NOT do yet is resolve an atlas texture: tiles draw from
-//! the white 1×1 slot and read as flat coloured cells, which is exactly what an
-//! editor wants while the art is not final.
+//! physics, and `pushTiles` hands the painted result to the 2D batcher. Tiles
+//! draw from the white 1×1 slot and read as flat coloured cells, which is what
+//! an editor wants while the art is not final; the ECS data underneath is real.
 
 const std = @import("std");
 const engine = @import("engine");
 const ui = @import("ui");
+const fmt_compat = @import("fmt_compat");
 const c = ui.cimgui;
 const ecs = engine.ecs;
 const components = ecs.components;
@@ -28,6 +33,7 @@ const ChunkKey = components.ChunkKey;
 const ChunkCoord = components.ChunkCoord;
 const TileChunk = components.TileChunk;
 const chunk_size = components.chunk_size;
+const log = engine.core.log.scoped("editor.tilemap");
 
 /// Render layer tiles are pushed on. Below the physics overlay (255) and below
 /// sprites, so a collider is never hidden by the tile it sits on.
@@ -70,68 +76,73 @@ pub const Brush = enum {
     }
 };
 
-/// The editing session's tile storage.
+/// The editing session's tile storage: the world's store plus the ONE layer
+/// the panel paints. No chunks are duplicated here; a brush writes straight
+/// into the chunks the renderer, physics and Lua read.
 pub const Store = struct {
     allocator: std.mem.Allocator,
-    chunks: std.ArrayListUnmanaged(TileChunk) = .empty,
-    map: components.ChunkMap = .{},
+    backend: ecs.tilemap.Store,
+    entity: ecs.Entity = ecs.Entity.invalid,
+    tile_size: f32 = 32,
     /// The number of non-empty tiles, so the status line does not have to walk
     /// the pool to answer "did anything happen".
     painted: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator) !Store {
-        return .{
-            .allocator = allocator,
-            .map = try components.ChunkMap.init(allocator, 64),
-        };
+        var backend = ecs.tilemap.Store.init(allocator);
+        try backend.reserve(4, 64);
+        return .{ .allocator = allocator, .backend = backend };
     }
 
     pub fn deinit(self: *Store) void {
-        self.chunks.deinit(self.allocator);
-        self.map.deinit(self.allocator);
+        self.backend.deinit();
     }
 
-    pub fn chunkCount(self: *const Store) usize {
-        return self.chunks.items.len;
+    /// Points the adapter at a layer of the world. Called at boot, after every
+    /// scene replace and after a Save changed the scene's data path; the store
+    /// itself keeps its tiles across all three (unsaved work survives Play).
+    pub fn bind(self: *Store, entity: ecs.Entity, tile_size: f32) !void {
+        self.entity = entity;
+        self.tile_size = tile_size;
+        _ = try self.backend.layerFor(entity, tile_size);
+        self.recount();
     }
 
-    fn find(self: *Store, key: ChunkKey) ?*TileChunk {
-        const handle = self.map.get(key) orelse return null;
-        if (handle.index >= self.chunks.items.len) return null;
-        const chunk = &self.chunks.items[handle.index];
-        if (chunk.generation != handle.generation) return null;
-        return chunk;
+    pub fn isBound(self: *const Store) bool {
+        return !self.entity.eql(ecs.Entity.invalid);
     }
 
-    fn ensure(self: *Store, key: ChunkKey) !*TileChunk {
-        if (self.find(key)) |chunk| return chunk;
-        const index: u32 = @intCast(self.chunks.items.len);
-        var chunk = TileChunk{ .key = key, .generation = @intCast(index + 1) };
-        chunk.has_tiles = false;
-        try self.chunks.append(self.allocator, chunk);
-        self.map.put(key, .{ .index = index, .generation = chunk.generation });
-        return &self.chunks.items[index];
+    /// Never cache the layer pointer: `layerFor` appends to `layers`, and an
+    /// append can move the array. Looking it up by entity is a one-item walk.
+    fn layer(self: *Store) ?*ecs.tilemap.Store.Layer {
+        if (!self.isBound()) return null;
+        return self.backend.findLayer(self.entity);
+    }
+
+    pub fn chunkCount(self: *Store) usize {
+        const l = self.layer() orelse return 0;
+        var n: usize = 0;
+        var it = self.backend.iterChunks(l);
+        while (it.next()) |_| n += 1;
+        return n;
+    }
+
+    pub fn iterChunks(self: *Store) ecs.tilemap.Store.ChunkIterator {
+        return self.backend.iterChunks(self.layer().?);
     }
 
     pub fn getTile(self: *Store, tile_x: i32, tile_y: i32) Tile {
-        const key = chunkOfTile(tile_x, tile_y);
-        const chunk = self.find(key) orelse return .{};
-        const local = ChunkCoord.fromTile(tile_x, tile_y);
-        return chunk.tiles[local.index()];
+        const l = self.layer() orelse return .{};
+        return self.backend.getTile(l, tile_x, tile_y) orelse .{};
     }
 
     /// Writes one tile. Returns true when the value actually changed, so a drag
     /// that stays on one cell is not counted as a hundred edits.
     pub fn setTile(self: *Store, tile_x: i32, tile_y: i32, tile: Tile) !bool {
-        const key = chunkOfTile(tile_x, tile_y);
-        const chunk = try self.ensure(key);
-        const local = ChunkCoord.fromTile(tile_x, tile_y);
-        const idx = local.index();
-        const before = chunk.tiles[idx];
-        if (before.atlas_index == tile.atlas_index and before.flags == tile.flags) return false;
-        chunk.tiles[idx] = tile;
-        chunk.markDirty(idx);
-        chunk.has_tiles = true;
+        const l = self.layer() orelse return error.NoTileLayer;
+        const before = self.backend.getTile(l, tile_x, tile_y) orelse Tile{};
+        if (before.atlas_index == tile.atlas_index and before.flags == tile.flags and before.user == tile.user) return false;
+        try self.backend.setTile(l, tile_x, tile_y, tile);
         if (tile.isEmpty()) {
             if (!before.isEmpty()) self.painted -|= 1;
         } else if (before.isEmpty()) {
@@ -140,10 +151,23 @@ pub const Store = struct {
         return true;
     }
 
-    /// Flood fill inside ONE chunk, bounded by the chunk's 16×16 cells. That is
-    /// the honest limit of a first slice: a region that spans chunks needs the
-    /// neighbour lookup the runtime system owns, and painting across a seam is a
-    /// feature to add when it can be tested, not to guess at now.
+    /// Recount after a bulk load: reading `painted` must not depend on how the
+    /// tiles got into the store.
+    pub fn recount(self: *Store) void {
+        self.painted = 0;
+        const l = self.layer() orelse return;
+        var it = self.backend.iterChunks(l);
+        while (it.next()) |chunk| {
+            for (chunk.tiles) |tile| {
+                if (!tile.isEmpty()) self.painted += 1;
+            }
+        }
+    }
+
+    /// Flood fill inside ONE chunk, bounded by the chunk's 16×16 cells. The
+    /// visited set is deliberately local and stack-fixed: a brush must not
+    /// allocate inside a frame. The neighbour writes themselves DO cross chunk
+    /// seams correctly — they go through the ECS store, not a private map.
     pub fn floodFill(self: *Store, tile_x: i32, tile_y: i32, tile: Tile) !usize {
         const target = self.getTile(tile_x, tile_y);
         if (target.atlas_index == tile.atlas_index and target.flags == tile.flags) return 0;
@@ -153,7 +177,7 @@ pub const Store = struct {
         const base_x = @as(i32, key.cx) * @as(i32, chunk_size);
         const base_y = @as(i32, key.cy) * @as(i32, chunk_size);
 
-        var visited = [_]bool{false} ** (@as(usize, chunk_size) * @as(usize, chunk_size));
+        var visited = @as([(@as(usize, chunk_size) * @as(usize, chunk_size))]bool, @splat(false));
         var queue: [256]u16 = undefined;
         var head: usize = 0;
         var tail: usize = 0;
@@ -190,9 +214,30 @@ pub const Store = struct {
     }
 };
 
+/// The `.tilemap` file a scene's tiles live in. Derived from the scene path so
+/// two scenes do not silently share one level. A path that cannot be derived
+/// (too long, no extension) falls back to a single editor-owned file.
+pub fn dataPathForScene(scene: []const u8, buf: []u8) []const u8 {
+    const stem = if (std.mem.endsWith(u8, scene, ".zson")) scene[0 .. scene.len - 5] else scene;
+    if (stem.len > 0 and stem.len + 9 <= buf.len) {
+        return std.fmt.bufPrint(buf, "{s}.tilemap", .{stem}) catch fallbackPath(buf);
+    }
+    return fallbackPath(buf);
+}
+
+fn fallbackPath(buf: []u8) []const u8 {
+    @memcpy(buf[0.."assets/editor.tilemap".len], "assets/editor.tilemap");
+    return buf[0.."assets/editor.tilemap".len];
+}
+
 /// The panel: brush state plus the two things a pointer is allowed to change.
 pub const Panel = struct {
     store: *Store,
+    /// The `.tilemap` file paired with the open scene, kept here so Save and
+    /// Open can find it without a second source of truth. `syncLayer` writes
+    /// the same path into the TileMapLayer component in the world.
+    data_path: [256]u8 = undefined,
+    data_path_len: usize = 0,
     brush: Brush = .pencil,
     brush_tile: Tile = .{ .atlas_index = 1 },
     flip_x: bool = false,
@@ -275,6 +320,131 @@ pub const Panel = struct {
         }
     }
 
+    // ── The scene/asset link ────────────────────────────────────────────────
+    //
+    // The zson scene owns the RECIPE (an actor with a `TileMapLayer` and a data
+    // path); the `.tilemap` asset owns the TILES. These three methods are the
+    // whole bridge. They run outside the frame guard — spawning an entity,
+    // decoding a file and writing one all allocate.
+
+    /// Finds the layer actor for `scene_path`, creating one when the scene has
+    /// none, and binds the store to it. Idempotent: calling it after every
+    /// scene replace is how unsaved tiles stay attached to the new world.
+    pub fn syncLayer(self: *Panel, world: *ecs.World, scene_path: []const u8) !void {
+        var path_buf: [256]u8 = undefined;
+        const path = dataPathForScene(scene_path, &path_buf);
+
+        var found: ?ecs.Entity = null;
+        var q = world.query(.{components.TileMapLayer});
+        while (q.nextBatch()) |batch| {
+            const layers = batch.slice(components.TileMapLayer);
+            var i: usize = 0;
+            while (i < batch.len()) : (i += 1) {
+                if (std.mem.eql(u8, layers[i].data_path.slice(), path)) {
+                    found = batch.entityAt(i);
+                    break;
+                }
+            }
+            if (found != null) break;
+        }
+
+        var size = self.store.tile_size;
+        if (found) |e| {
+            if (world.get(e, components.TileMapLayer)) |l| {
+                l.data_path.set(path);
+                if (l.tile_size > 0) size = l.tile_size;
+            }
+        } else {
+            var layer = components.TileMapLayer{
+                .layer = tile_layer,
+                .tile_size = size,
+                .tile_count = self.tile_count,
+                .tiles_per_row = @intCast(@min(self.cols, 255)),
+                .atlas_slot = 0,
+                .physics_enabled = self.layer_physics[self.active_layer],
+            };
+            layer.data_path.set(path);
+            found = try world.spawn(.{ components.Transform{}, layer });
+        }
+
+        self.setDataPath(path);
+        try self.store.bind(found.?, size);
+    }
+
+    /// Rebinds after a `zson.replace` WITHOUT reloading from disk: the tiles in
+    /// the store are the authoritative, possibly unsaved, document.
+    pub fn rebind(self: *Panel, world: *ecs.World, scene_path: []const u8) void {
+        self.syncLayer(world, scene_path) catch |err| {
+            log.warn("tilemap rebind failed: {s}", .{@errorName(err)});
+        };
+    }
+
+    pub fn setDataPath(self: *Panel, path: []const u8) void {
+        const n = @min(path.len, self.data_path.len);
+        @memcpy(self.data_path[0..n], path[0..n]);
+        self.data_path_len = n;
+    }
+
+    pub fn dataPath(self: *const Panel) []const u8 {
+        return self.data_path[0..self.data_path_len];
+    }
+
+    /// Loads the `.tilemap` data named by the current scene through the SAME
+    /// asset pipeline the runtime uses: `AssetManager.getOrLoad` dispatches the
+    /// path to `assets/tilemap_data.zig`'s decoder. The panel cannot import that
+    /// file directly — it belongs to the `assets` build module — so the manager
+    /// is the door, exactly as it is in `runtime/main.zig:loadTileMaps`.
+    pub fn loadData(self: *Panel, manager: *engine.assets.AssetManager) !usize {
+        const path = self.dataPath();
+        if (path.len == 0) return error.NoDataPath;
+        const handle = try manager.getOrLoad(path);
+        const payload = manager.get(.{ .id = handle, .generation = 0 }) orelse return error.AssetNotResident;
+        const map: *const engine.assets.asset_types.TileMapData = @ptrCast(@alignCast(payload));
+
+        self.store.backend.clearLayer(self.store.layer().?);
+        for (map.tiles.items) |t| {
+            _ = try self.store.setTile(t.x, t.y, .{ .atlas_index = t.atlas_index, .flags = t.flags });
+        }
+        self.store.recount();
+        return map.tiles.items.len;
+    }
+
+    /// Writes the store back in the format `tilemap_data.decode` reads. There is
+    /// no encoder in the asset module yet (it is a decoder by contract), so the
+    /// small writer lives here, next to the one caller that owns the edits.
+    /// The manager's cached copy is dropped, so the next load decodes the NEW
+    /// bytes instead of the tilemap that was resident before the save.
+    pub fn saveData(self: *Panel, allocator: std.mem.Allocator, manager: *engine.assets.AssetManager) !usize {
+        const path = self.dataPath();
+        if (path.len == 0) return error.NoDataPath;
+
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(allocator);
+        try out.appendSlice(allocator, "tilemap 1\ntileset asset_0000000000000000\n");
+
+        var written: usize = 0;
+        var it = self.store.iterChunks();
+        while (it.next()) |chunk| {
+            const base_x = @as(i32, chunk.key.cx) * @as(i32, chunk_size);
+            const base_y = @as(i32, chunk.key.cy) * @as(i32, chunk_size);
+            for (chunk.tiles, 0..) |tile, i| {
+                if (tile.isEmpty()) continue;
+                const tx = base_x + @as(i32, @intCast(i % chunk_size));
+                const ty = base_y + @as(i32, @intCast(i / chunk_size));
+                try out.print(allocator, "tile {d} {d} {d}", .{ tx, ty, tile.atlas_index });
+                if (tile.flipX()) try out.appendSlice(allocator, " flipx");
+                if (tile.flipY()) try out.appendSlice(allocator, " flipy");
+                try out.append(allocator, '\n');
+                written += 1;
+            }
+        }
+
+        const io = std.Io.Threaded.global_single_threaded.io();
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = out.items });
+        _ = manager.remove(path);
+        return written;
+    }
+
     /// Draws the panel as its own floating window. Kept for a standalone run;
     /// the editor shell calls `drawContents` inside the window IT owns, so the
     /// panel is a dock like every other one.
@@ -352,7 +522,7 @@ pub const Panel = struct {
             if (col != 0) c.ember_ui_same_line(0, 2);
 
             var id_buf: [32]u8 = undefined;
-            const id = std.fmt.bufPrintZ(&id_buf, "tile##{d}", .{idx}) catch "tile";
+            const id = fmt_compat.bufPrintZ(&id_buf, "tile##{d}", .{idx}) catch "tile";
             _ = c.ember_ui_invisible_button(id.ptr, cell, cell, 0);
 
             var min_xy: [2]f32 = undefined;
@@ -385,14 +555,14 @@ pub const Panel = struct {
         while (i < self.layer_visible.len) : (i += 1) {
             var label_buf: [24]u8 = undefined;
             var vis_buf: [32]u8 = undefined;
-            const label = std.fmt.bufPrintZ(&label_buf, "Layer {d}", .{i}) catch "Layer";
-            const vis_id = std.fmt.bufPrintZ(&vis_buf, "vis{d}", .{i}) catch "vis";
+            const label = fmt_compat.bufPrintZ(&label_buf, "Layer {d}", .{i}) catch "Layer";
+            const vis_id = fmt_compat.bufPrintZ(&vis_buf, "vis{d}", .{i}) catch "vis";
             var visible = self.layer_visible[i];
             if (ui.toggle.checkbox(.{ .ctx = host_ctx.?, .id = vis_id, .label = label, .value = &visible })) {
                 self.layer_visible[i] = visible;
             }
             var phys_buf: [32]u8 = undefined;
-            const phys_id = std.fmt.bufPrintZ(&phys_buf, "phys{d}", .{i}) catch "phys";
+            const phys_id = fmt_compat.bufPrintZ(&phys_buf, "phys{d}", .{i}) catch "phys";
             var physics = self.layer_physics[i];
             if (ui.toggle.checkbox(.{ .ctx = host_ctx.?, .id = phys_id, .label = "collides", .value = &physics })) {
                 self.layer_physics[i] = physics;
@@ -404,10 +574,10 @@ pub const Panel = struct {
         _ = c.ember_ui_separator();
         var buf: [96]u8 = undefined;
         if (self.hover) |h| {
-            const msg = std.fmt.bufPrintZ(&buf, "Tile {d},{d}  |  {d} painted", .{ h[0], h[1], self.store.painted }) catch "?";
+            const msg = fmt_compat.bufPrintZ(&buf, "Tile {d},{d}  |  {d} painted", .{ h[0], h[1], self.store.painted }) catch "?";
             _ = c.ember_ui_text(msg.ptr);
         } else {
-            const msg = std.fmt.bufPrintZ(&buf, "{d} painted  |  {d} chunks", .{ self.store.painted, self.store.chunkCount() }) catch "?";
+            const msg = fmt_compat.bufPrintZ(&buf, "{d} painted  |  {d} chunks", .{ self.store.painted, self.store.chunkCount() }) catch "?";
             _ = c.ember_ui_text(msg.ptr);
         }
     }
@@ -417,7 +587,8 @@ pub const Panel = struct {
     pub fn pushTiles(self: *Panel, r2d: anytype) usize {
         const half = self.tile_size * 0.5;
         var pushed: usize = 0;
-        for (self.store.chunks.items) |chunk| {
+        var it = self.store.iterChunks();
+        while (it.next()) |chunk| {
             if (!chunk.has_tiles) continue;
             const base_x = @as(f32, @floatFromInt(@as(i32, chunk.key.cx) * @as(i32, chunk_size)));
             const base_y = @as(f32, @floatFromInt(@as(i32, chunk.key.cy) * @as(i32, chunk_size)));
@@ -493,6 +664,7 @@ fn hsv(h: f32, s: f32, v: f32) ui.Rgba {
 test "store: a tile round-trips and the painted count tracks emptiness" {
     var store = try Store.init(std.testing.allocator);
     defer store.deinit();
+    try store.bind(ecs.Entity{ .index = 1, .generation = 0 }, 32);
 
     try std.testing.expectEqual(@as(usize, 0), store.painted);
     try std.testing.expect(store.getTile(3, 5).isEmpty());
@@ -514,6 +686,7 @@ test "store: a tile round-trips and the painted count tracks emptiness" {
 test "store: flood fill stops at the region boundary" {
     var store = try Store.init(std.testing.allocator);
     defer store.deinit();
+    try store.bind(ecs.Entity{ .index = 2, .generation = 0 }, 32);
 
     // A 3x1 run of tile 2, with tile 9 as the wall.
     _ = try store.setTile(0, 0, .{ .atlas_index = 2 });
@@ -532,10 +705,66 @@ test "store: flood fill stops at the region boundary" {
 test "brush: the eraser erases whatever the brush tile was" {
     var store = try Store.init(std.testing.allocator);
     defer store.deinit();
+    try store.bind(ecs.Entity{ .index = 3, .generation = 0 }, 32);
     var panel = Panel{ .store = &store, .brush_tile = .{ .atlas_index = 5 } };
     panel.brush = .eraser;
     try panel.paintAt(1, 1, true);
     // The eraser writes an empty tile, so nothing is left behind.
     try std.testing.expect(store.getTile(1, 1).isEmpty());
     try std.testing.expectEqual(@as(usize, 0), store.painted);
+}
+
+test "panel: a painted layer is the ECS store and round-trips through .tilemap" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var scene_buf: [256]u8 = undefined;
+    const scene_path = try std.fmt.bufPrint(&scene_buf, ".zig-cache/tmp/{s}/scene.zson", .{tmp.sub_path});
+
+    var world = ecs.World.init(std.testing.allocator);
+    defer world.deinit();
+    try world.reserveEntities(16);
+
+    var store = try Store.init(std.testing.allocator);
+    defer store.deinit();
+    var manager = try engine.assets.AssetManager.init(std.testing.allocator, 8, 1 << 20);
+    defer manager.deinit();
+    var panel = Panel{ .store = &store };
+    try panel.syncLayer(&world, scene_path);
+    try std.testing.expect(store.isBound());
+
+    // The panel writes the WORLD's store, not a private copy.
+    try panel.paintAt(3, 5, true);
+    try std.testing.expectEqual(@as(u16, 1), store.getTile(3, 5).atlas_index);
+    try std.testing.expectEqual(@as(usize, 1), store.painted);
+
+    const written = try panel.saveData(std.testing.allocator, &manager);
+    try std.testing.expectEqual(@as(usize, 1), written);
+
+    store.backend.clearLayer(store.layer().?);
+    store.recount();
+    try std.testing.expectEqual(@as(usize, 0), store.painted);
+    const loaded = try panel.loadData(&manager);
+    try std.testing.expectEqual(@as(usize, 1), loaded);
+    try std.testing.expectEqual(@as(u16, 1), store.getTile(3, 5).atlas_index);
+
+    // And the RECIPE is in the scene: the runtime reads this path to load the
+    // tiles the editor just painted.
+    const doc = try ecs.zson.encodeToString(&world, std.testing.allocator);
+    defer std.testing.allocator.free(doc);
+    try std.testing.expect(std.mem.indexOf(u8, doc, "TileMapLayer") != null);
+
+    // Decode it again: the runtime's `loadTileMaps` finds this actor and reads
+    // exactly this path to load the tiles the editor just painted.
+    var reloaded = ecs.World.init(std.testing.allocator);
+    defer reloaded.deinit();
+    try ecs.zson.replace(&reloaded, doc);
+    var recipe_found = false;
+    var rq = reloaded.query(.{components.TileMapLayer});
+    while (rq.nextBatch()) |batch| {
+        const layers = batch.slice(components.TileMapLayer);
+        for (layers) |l| {
+            if (std.mem.eql(u8, l.data_path.slice(), panel.dataPath())) recipe_found = true;
+        }
+    }
+    try std.testing.expect(recipe_found);
 }

@@ -51,6 +51,7 @@ const cimgui = ui.cimgui;
 
 const ed_mod = @import("editor_state.zig");
 const Editor = ed_mod.Editor;
+const new_project = @import("new_project.zig");
 
 const hierarchy_mod = @import("hierarchy.zig");
 const inspector_mod = @import("inspector.zig");
@@ -238,7 +239,7 @@ fn dock(ctx: *ui.Context, id: []const u8, d: Dock, body: *const fn (ctx: *ui.Con
 
     var vars: c_int = 0;
     var cols: c_int = 0;
-    cimgui.ember_ui_push_style_var_f(@intFromEnum(cimgui.StyleVar.WindowRounding), 0);
+    cimgui.ember_ui_push_style_var_f(@backingInt(cimgui.StyleVar.WindowRounding), 0);
     vars += 1;
     // Child windows inherit the THEME's rounding (6px) unless a dock says
     // otherwise. A scrollable list or a split pane inside a square dock then
@@ -246,24 +247,24 @@ fn dock(ctx: *ui.Context, id: []const u8, d: Dock, body: *const fn (ctx: *ui.Con
     // that shows up in the seam between the file browser and the inspector.
     // Children of a dock are part of the same panel: square corners, same
     // surface colour, no hole in the layout.
-    cimgui.ember_ui_push_style_var_f(@intFromEnum(cimgui.StyleVar.ChildRounding), 0);
+    cimgui.ember_ui_push_style_var_f(@backingInt(cimgui.StyleVar.ChildRounding), 0);
     vars += 1;
     if (d.pad) |p| {
-        cimgui.ember_ui_push_style_var_v2(@intFromEnum(cimgui.StyleVar.WindowPadding), p[0], p[1]);
+        cimgui.ember_ui_push_style_var_v2(@backingInt(cimgui.StyleVar.WindowPadding), p[0], p[1]);
         vars += 1;
     }
     if (d.background) {
         // A dock is a SURFACE, not a hole in the window. The viewport behind it
         // is the scene, which has nothing to do with the docks' colour.
         cimgui.ember_ui_push_style_color(
-            @intFromEnum(cimgui.Col.WindowBg),
+            @backingInt(cimgui.Col.WindowBg),
             @intCast(t.colors.surface.pack()),
         );
         cols += 1;
         // Without this, an empty child region falls back to ImGui's ChildBg —
         // pure black — and reads as a missing panel rather than an empty one.
         cimgui.ember_ui_push_style_color(
-            @intFromEnum(cimgui.Col.ChildBg),
+            @backingInt(cimgui.Col.ChildBg),
             @intCast(t.colors.surface.pack()),
         );
         cols += 1;
@@ -321,7 +322,7 @@ fn grip(ctx: *ui.Context, g: Grip) void {
     grip_pending = g;
     defer grip_pending = undefined;
 
-    cimgui.ember_ui_push_style_var_v2(@intFromEnum(cimgui.StyleVar.WindowPadding), 0, 0);
+    cimgui.ember_ui_push_style_var_v2(@backingInt(cimgui.StyleVar.WindowPadding), 0, 0);
     defer cimgui.ember_ui_pop_style_var(1);
 
     ui.layout.floating(ctx, g.id, .{
@@ -604,11 +605,11 @@ fn drawConsolePrompt(ctx: *ui.Context) void {
 
     // Up/Down walk the history, Tab completes the first matching palette
     // action. All three are ignored unless the prompt owns the focus.
-    if (focused and cimgui.ember_ui_is_key_pressed(@intFromEnum(ui.keys.Key.UpArrow), 0) != 0 and c.command_cursor > 0) {
+    if (focused and cimgui.ember_ui_is_key_pressed(@backingInt(ui.keys.Key.UpArrow), 0) != 0 and c.command_cursor > 0) {
         c.command_cursor -= 1;
         copyIntoCommandBuf(c, c.historyAt(c.command_cursor));
     }
-    if (focused and cimgui.ember_ui_is_key_pressed(@intFromEnum(ui.keys.Key.DownArrow), 0) != 0 and c.command_cursor < c.command_history_len) {
+    if (focused and cimgui.ember_ui_is_key_pressed(@backingInt(ui.keys.Key.DownArrow), 0) != 0 and c.command_cursor < c.command_history_len) {
         c.command_cursor += 1;
         if (c.command_cursor == c.command_history_len) {
             c.command_buf[0] = 0;
@@ -616,7 +617,7 @@ fn drawConsolePrompt(ctx: *ui.Context) void {
             copyIntoCommandBuf(c, c.historyAt(c.command_cursor));
         }
     }
-    if (focused and cimgui.ember_ui_is_key_pressed(@intFromEnum(ui.keys.Key.Tab), 0) != 0) {
+    if (focused and cimgui.ember_ui_is_key_pressed(@backingInt(ui.keys.Key.Tab), 0) != 0) {
         if (firstCommandMatch(std.mem.sliceTo(&c.command_buf, 0))) |title| copyIntoCommandBuf(c, title);
     }
 
@@ -844,6 +845,7 @@ fn drawPane(ctx: *ui.Context) void {
     tab_list.separator(ui.draw.rect(bar.min.x, bar.max.y - 1, bar.max.x, bar.max.y), t.colors.border);
 
     var tab_rects: [ed_mod.max_panes]cimgui.Rect = undefined;
+    var tab_count: usize = 0;
     var tab_x = bar_origin.x;
     var i: usize = 0;
     while (i < ed.pane_count) : (i += 1) {
@@ -899,6 +901,7 @@ fn drawPane(ctx: *ui.Context) void {
             .tooltip = "Close (Ctrl+W)",
         })) ed.requestClosePane(i);
         tab_rects[i] = r;
+        tab_count += 1;
         tab_x += w;
     }
 
@@ -909,7 +912,7 @@ fn drawPane(ctx: *ui.Context) void {
         const mouse = &ctx.window.input.mouse;
         if (mouse.justPressed(0)) {
             ed.drag_tab = null;
-            for (tab_rects[0..ed.pane_count], 0..) |r, idx| {
+            for (tab_rects[0..tab_count], 0..) |r, idx| {
                 if (mouse.x >= r.min.x and mouse.x <= r.max.x and
                     mouse.y >= r.min.y and mouse.y <= r.max.y)
                 {
@@ -935,8 +938,11 @@ fn drawPane(ctx: *ui.Context) void {
             }
         }
     }
-    ui.cimgui.ember_ui_separator();
-    ui.layout.space(ctx, 0.5);
+    // The tab bar is painted with draw-lists, but the layout cursor still sits
+    // after the LAST close button. Park it at the start of the row below the
+    // bar: otherwise `contentAvail()` measures from the last tab's right edge
+    // and the editor below is squeezed into whatever width is left.
+    ui.draw.setCursorPos(.{ .x = bar_local.x, .y = bar_local.y + tab_h });
 
     // ── Split editor ──────────────────────────────────────────────────────
     // Two child regions inside the SAME dock: the outer shell, the menu and
@@ -1261,16 +1267,33 @@ pub fn draw(ed: *Editor, ctx: *ui.Context, fb_w: u32, g: Geometry) void {
         // layout.
         const ty = g.y0 + g.view_tabs_h + 12 + hud_h;
         if (!tool_moved and (!tool_placed or tx != tool_applied.x or ty != tool_applied.y)) {
-            cimgui.ember_ui_set_next_window_pos(tx, ty, @intFromEnum(cimgui.Cond.Always));
+            cimgui.ember_ui_set_next_window_pos(tx, ty, @backingInt(cimgui.Cond.Always));
             tool_applied = .{ .x = tx, .y = ty };
             tool_placed = true;
         }
         // The size is set ONCE: after that the user's own resize stands.
-        cimgui.ember_ui_set_next_window_size(tw, th, @intFromEnum(cimgui.Cond.FirstUseEver));
+        cimgui.ember_ui_set_next_window_size(tw, th, @backingInt(cimgui.Cond.FirstUseEver));
+        // A tool window is a PANEL like any dock. Without these pushes it keeps
+        // the theme's 8px rounding and a dark default background, and its
+        // bottom-right corner paints a rounded black blob over the scene —
+        // the artefact that reads as a hole between the file list and the
+        // inspector.
+        cimgui.ember_ui_push_style_var_f(@backingInt(cimgui.StyleVar.WindowRounding), 0);
+        cimgui.ember_ui_push_style_var_f(@backingInt(cimgui.StyleVar.ChildRounding), 0);
+        cimgui.ember_ui_push_style_color(
+            @backingInt(cimgui.Col.WindowBg),
+            @intCast(ctx.theme.colors.surface.pack()),
+        );
+        cimgui.ember_ui_push_style_color(
+            @backingInt(cimgui.Col.ChildBg),
+            @intCast(ctx.theme.colors.surface.pack()),
+        );
         if (cimgui.ember_ui_begin(cimgui.text("TileMap"), @bitCast(tool_flags)) != 0) {
             drawTilemap(ctx);
         }
         cimgui.ember_ui_end();
+        cimgui.ember_ui_pop_style_color(2);
+        cimgui.ember_ui_pop_style_var(2);
     }
 
     // ── Component picker ──────────────────────────────────────────────────
@@ -1327,6 +1350,12 @@ pub fn draw(ed: *Editor, ctx: *ui.Context, fb_w: u32, g: Geometry) void {
             .footer = drawSaveAsFooter,
         });
     }
+
+    // ── New Project ─────────────────────────────────────────────────────────
+    // Call unconditionally: ui.Modal owns the popup lifecycle, Escape and the
+    // "open on the frame it was asked" rule. The nested Browse picker draws
+    // from entries scanned in preFrame, so draw itself never touches the disk.
+    new_project.draw(ctx, &ed.new_project);
 
     // ── Command palette (Ctrl+Shift+P) ────────────────────────────────────
     if (ed.palette_open) {
@@ -1842,25 +1871,59 @@ const Command = struct {
     run: *const fn (*ed_mod.Editor) void,
 };
 
-fn cmdNewScene(ed: *ed_mod.Editor) void { ed.requestNewScene(); }
-fn cmdOpenScene(ed: *ed_mod.Editor) void { ed.requestOpen(); }
-fn cmdSaveScene(ed: *ed_mod.Editor) void { ed.requestSave(); }
-fn cmdCreateEntity(ed: *ed_mod.Editor) void { ed.requestCreate(); }
-fn cmdDuplicate(ed: *ed_mod.Editor) void { ed.requestDuplicate(); }
-fn cmdDelete(ed: *ed_mod.Editor) void { ed.requestDelete(); }
-fn cmdUndo(ed: *ed_mod.Editor) void { ed.requestUndo(); }
-fn cmdRedo(ed: *ed_mod.Editor) void { ed.requestRedo(); }
+fn cmdNewScene(ed: *ed_mod.Editor) void {
+    ed.requestNewScene();
+}
+fn cmdOpenScene(ed: *ed_mod.Editor) void {
+    ed.requestOpen();
+}
+fn cmdSaveScene(ed: *ed_mod.Editor) void {
+    ed.requestSave();
+}
+fn cmdCreateEntity(ed: *ed_mod.Editor) void {
+    ed.requestCreate();
+}
+fn cmdDuplicate(ed: *ed_mod.Editor) void {
+    ed.requestDuplicate();
+}
+fn cmdDelete(ed: *ed_mod.Editor) void {
+    ed.requestDelete();
+}
+fn cmdUndo(ed: *ed_mod.Editor) void {
+    ed.requestUndo();
+}
+fn cmdRedo(ed: *ed_mod.Editor) void {
+    ed.requestRedo();
+}
 /// Always toggles. The old guard made the palette and console entry point a
 /// no-op while the world was running, even though its name says "Play / Pause".
-fn cmdPlay(ed: *ed_mod.Editor) void { ed.togglePlay(); }
-fn cmdStop(ed: *ed_mod.Editor) void { if (ed.play != .stopped) ed.stop(); }
-fn cmdStep(ed: *ed_mod.Editor) void { ed.step(); }
-fn cmdInstantiatePrefab(ed: *ed_mod.Editor) void { ed.requestPrefabPicker(); }
-fn cmdLayerNames(ed: *ed_mod.Editor) void { ed.layer_names_open = true; }
-fn cmdCurveEditor(ed: *ed_mod.Editor) void { ed.workspace = .curve; }
-fn cmdAudioMixer(ed: *ed_mod.Editor) void { ed.workspace = .audio; }
-fn cmdSceneView(ed: *ed_mod.Editor) void { ed.workspace = .scene; }
-fn cmdGameView(ed: *ed_mod.Editor) void { ed.workspace = .game; }
+fn cmdPlay(ed: *ed_mod.Editor) void {
+    ed.togglePlay();
+}
+fn cmdStop(ed: *ed_mod.Editor) void {
+    if (ed.play != .stopped) ed.stop();
+}
+fn cmdStep(ed: *ed_mod.Editor) void {
+    ed.step();
+}
+fn cmdInstantiatePrefab(ed: *ed_mod.Editor) void {
+    ed.requestPrefabPicker();
+}
+fn cmdLayerNames(ed: *ed_mod.Editor) void {
+    ed.layer_names_open = true;
+}
+fn cmdCurveEditor(ed: *ed_mod.Editor) void {
+    ed.workspace = .curve;
+}
+fn cmdAudioMixer(ed: *ed_mod.Editor) void {
+    ed.workspace = .audio;
+}
+fn cmdSceneView(ed: *ed_mod.Editor) void {
+    ed.workspace = .scene;
+}
+fn cmdGameView(ed: *ed_mod.Editor) void {
+    ed.workspace = .game;
+}
 fn cmdShowConsole(ed: *ed_mod.Editor) void {
     ed.panels.console = true;
     ed.bottom_tab = .console;
@@ -1869,8 +1932,12 @@ fn cmdShowProject(ed: *ed_mod.Editor) void {
     ed.panels.assets = true;
     ed.bottom_tab = .project;
 }
+fn cmdNewProject(ed: *ed_mod.Editor) void {
+    ed.requestNewProject();
+}
 
 const commands = [_]Command{
+    .{ .title = "New Project…", .path = "File > New Project", .run = cmdNewProject },
     .{ .title = "New Scene", .path = "File > New Scene", .run = cmdNewScene },
     .{ .title = "Open Scene…", .path = "File > Open Scene", .run = cmdOpenScene },
     .{ .title = "Save Scene", .path = "File > Save Scene", .run = cmdSaveScene },
@@ -1986,10 +2053,10 @@ fn drawPaletteBody(ctx: *ui.Context) void {
 
     // Up/Down move the selection without leaving the text field. ImGui owns
     // the key state, so this is the same path the rest of the shell uses.
-    if (cimgui.ember_ui_is_key_pressed(@intFromEnum(ui.keys.Key.UpArrow), 0) != 0) {
+    if (cimgui.ember_ui_is_key_pressed(@backingInt(ui.keys.Key.UpArrow), 0) != 0) {
         ed.palette_selected = if (ed.palette_selected == 0) n - 1 else ed.palette_selected - 1;
     }
-    if (cimgui.ember_ui_is_key_pressed(@intFromEnum(ui.keys.Key.DownArrow), 0) != 0) {
+    if (cimgui.ember_ui_is_key_pressed(@backingInt(ui.keys.Key.DownArrow), 0) != 0) {
         ed.palette_selected = (ed.palette_selected + 1) % n;
     }
 
@@ -2025,11 +2092,11 @@ fn drawPaletteBody(ctx: *ui.Context) void {
 // the one that knows whether a text field is focused.
 
 fn keyPressed(k: ui.keys.Key) bool {
-    return cimgui.ember_ui_is_key_pressed(@intFromEnum(k), 0) != 0;
+    return cimgui.ember_ui_is_key_pressed(@backingInt(k), 0) != 0;
 }
 
 fn keyDown(k: ui.keys.Key) bool {
-    return cimgui.ember_ui_is_key_down(@intFromEnum(k)) != 0;
+    return cimgui.ember_ui_is_key_down(@backingInt(k)) != 0;
 }
 
 fn handleShortcuts(ed: *Editor, ctx: *ui.Context) void {
@@ -2150,10 +2217,19 @@ fn drawMenuBar(ctx: *ui.Context) void {
 
     // ── File ──────────────────────────────────────────────────────────────
     if (cimgui.ember_ui_begin_menu(cimgui.text("File"), 1) != 0) {
+        if (menuItem("New Project…", "", true)) ed.requestNewProject();
         if (menuItem("New Scene", "Ctrl+N", true)) ed.requestNewScene();
         if (menuItem("Open Scene…", "Ctrl+O", true)) ed.requestOpen();
         if (menuItem("Save Scene", "Ctrl+S", true)) ed.requestSave();
         if (menuItem("Save Scene As…", "Ctrl+Shift+S", true)) ed.requestSaveAs();
+        _ = cimgui.ember_ui_separator();
+        // The external editor needs a FILE, not a scene: enable this only for
+        // an active document that actually has a path. Disabled items are the
+        // existing menu's way of saying "this has no target" without a modal.
+        const has_document = if (ed.activePane()) |p| p.path.len > 0 else false;
+        if (menuItem("Open in External Editor", "", has_document)) {
+            if (ed.activePane()) |p| ed.queueExternalOpen(p.path);
+        }
         _ = cimgui.ember_ui_separator();
         // The reload item is only worth a click when there IS something to
         // take: the scene file changed on disk, or a recovery file is waiting.
