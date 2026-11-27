@@ -1,0 +1,19 @@
+{
+  "version": 2,
+  "skills": {
+    "create-ui": {
+      "source": "Unity-Technologies/skills",
+      "commit": "8974588c0d76745c7eb9bee530b4053451bfc1aa",
+      "sourceType": "github",
+      "skillPath": "skills/create-ui/SKILL.md",
+      "computedHash": "3872abe44fe426412cbaadadd9d6ee177edaab4328636d0f06274cdcd57265e9"
+    },
+    "imgui-ui-ux-engineering": {
+      "source": "muhosekerci/imgui-ui-ux-engineering",
+      "commit": "97e7afd7e08b583a138ca3b6bb602f892e120002",
+      "sourceType": "github",
+      "skillPath": "SKILL.md",
+      "computedHash": "c110ed2751a3150a14946aff288265e385efaed2e55923f2442b67adca271818"
+    }
+  }
+}
