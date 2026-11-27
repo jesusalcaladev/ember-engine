@@ -21,6 +21,10 @@ pub const WindowDesc = struct {
     height: u32 = 720,
     title: [:0]const u8 = "ember",
     resizable: bool = true,
+    /// Start maximized. The editor sets this so its fixed docks fill the
+    /// monitor on the very first frame instead of opening at a fixed size.
+    /// Default false keeps the runtime and ui_demo behaviour unchanged.
+    maximized: bool = false,
 };
 
 /// Native handles to create a WebGPU surface (Dawn).
@@ -195,10 +199,16 @@ pub const Window = struct {
     win_width: u32 = 0,
     win_height: u32 = 0,
     resized: bool = false,
+    /// An explicit arrow cursor. `glfwSetInputMode(CURSOR_NORMAL)` alone leaves
+    /// the shape up to the platform: under XWayland a focus cycle can end with
+    /// no cursor assigned at all, and the pointer appears to vanish. Owning the
+    /// object makes "visible arrow" a state we set, not a default we assume.
+    arrow_cursor: ?*glfw.GLFWcursor = null,
 
     pub fn create(desc: WindowDesc) !Window {
         glfw.glfwWindowHint(glfw.CLIENT_API, glfw.NO_API);
         glfw.glfwWindowHint(glfw.RESIZABLE, if (desc.resizable) glfw.TRUE else glfw.FALSE);
+        glfw.glfwWindowHint(glfw.MAXIMIZED, if (desc.maximized) glfw.TRUE else glfw.FALSE);
         const handle = glfw.glfwCreateWindow(
             @intCast(desc.width),
             @intCast(desc.height),
@@ -233,13 +243,30 @@ pub const Window = struct {
         _ = glfw.glfwSetWindowFocusCallback(handle, focusCallback);
         // The OS pointer must stay visible: the editor has no platform backend
         // that draws one, so a hidden GLFW cursor means the user cannot see
-        // where they are clicking. Set it explicitly instead of assuming the
-        // window hint default survived every focus change.
-        glfw.glfwSetInputMode(handle, glfw.CURSOR, glfw.CURSOR_NORMAL);
+        // where they are clicking. Set BOTH the mode and an explicit standard
+        // arrow — the mode alone has been observed to leave an invisible
+        // pointer after focus changes under Hyprland's XWayland.
+        self.showCursor();
         return self;
     }
 
+    /// Re-assert a visible arrow. Called on create, on focus and on enter —
+    /// the three moments a window manager can drop the cursor — and safe to
+    /// call any time (GLFW treats a repeated assignment as a no-op).
+    pub fn showCursor(self: *Window) void {
+        if (self.arrow_cursor == null) {
+            self.arrow_cursor = glfw.glfwCreateStandardCursor(glfw.ARROW_CURSOR);
+        }
+        glfw.glfwSetInputMode(self.handle, glfw.CURSOR, glfw.CURSOR_NORMAL);
+        glfw.glfwSetCursor(self.handle, self.arrow_cursor);
+    }
+
     pub fn destroy(self: *Window) void {
+        // GLFW owns no cursor for us: the object belongs to this window, and
+        // destroying it after the window is still valid (it is a separate X
+        // resource), so release both explicitly.
+        if (self.arrow_cursor) |cursor| glfw.glfwDestroyCursor(cursor);
+        self.arrow_cursor = null;
         glfw.glfwDestroyWindow(self.handle);
     }
 
@@ -364,7 +391,11 @@ pub const Window = struct {
         const self: *Window = @ptrCast(@alignCast(userPointer(win).?));
         const m = &self.input.mouse;
         m.inside = entered != 0;
-        if (!m.inside) {
+        if (m.inside) {
+            // Re-show the arrow when the pointer comes back. Without a
+            // platform ImGui backend there is nobody else that can do it.
+            self.showCursor();
+        } else {
             // Leaving the window RELEASES every button, which is the only way
             // a drag that ends outside the window ever ends.
             m.buttons = @as([8]bool, @splat(false));
@@ -377,7 +408,7 @@ pub const Window = struct {
         m.focused = focused != 0;
         // A focus cycle can leave the pointer hidden if anything ever changed
         // the input mode. Reclaim a visible arrow on the way back in.
-        if (m.focused) glfw.glfwSetInputMode(self.handle, glfw.CURSOR, glfw.CURSOR_NORMAL);
+        if (m.focused) self.showCursor();
         if (!m.focused) {
             m.buttons = @as([8]bool, @splat(false));
             // Modifiers are the classic stuck-key bug: alt-tab away holding
@@ -489,4 +520,15 @@ pub fn isAudioAsset(name: []const u8) bool {
 /// editor's asset browser and the importer must not each carry their own list.
 pub fn isImageAsset(name: []const u8) bool {
     return inotify.isImageAsset(name);
+}
+
+// Regression guard for "everything stays reusable / defaults unchanged":
+// the maximize option must be opt-in so the runtime and ui_demo keep their
+// original window size when they construct a WindowDesc with defaults.
+test "WindowDesc defaults keep the original window size" {
+    const desc = WindowDesc{};
+    try std.testing.expectEqual(false, desc.maximized);
+    try std.testing.expectEqual(@as(u32, 1280), desc.width);
+    try std.testing.expectEqual(@as(u32, 720), desc.height);
+    try std.testing.expectEqual(true, desc.resizable);
 }
