@@ -102,6 +102,12 @@ pub fn writeStubs(writer: anytype) !void {
         seen_len += 1;
         try writer.print("-- ── {s} ──\n", .{module});
 
+        // Constants before functions: a reader looking for `math.pi` should
+        // find it at the top of the module, not after thirty function stubs.
+        for (metadata.constants) |c| {
+            if (std.mem.eql(u8, c.module, module)) try writeConstant(writer, c);
+        }
+
         var i: usize = 0;
         while (i < metadata.bindings.len) : (i += 1) {
             const b = metadata.bindings[i];
@@ -112,6 +118,15 @@ pub fn writeStubs(writer: anytype) !void {
     }
 }
 
+/// Writes one annotated module constant. `---@meta` files may contain
+/// assignments; LuaLS reads the `---@type` line and ignores the value, but
+/// keeping the exact literal makes the stub diffable and self-explanatory.
+fn writeConstant(writer: anytype, c: metadata.Constant) !void {
+    try writer.print("---{s}\n", .{c.summary});
+    try writer.writeAll("---@type number\n");
+    try writer.print("{s} = {s}\n\n", .{ c.name, c.literal });
+}
+
 /// Writes one annotated function stub. The signature comes from the structured
 /// params (not the prose `signature` field) so `---@param` types are exact.
 fn writeBinding(writer: anytype, b: Binding) !void {
@@ -119,7 +134,16 @@ fn writeBinding(writer: anytype, b: Binding) !void {
 
     for (b.params) |p| {
         const lua_type = p.kind.luaName();
-        if (p.default) |def| {
+        if (p.doc.len == 0) {
+            // A trailing space on an empty doc is `git diff --check` noise in
+            // the generated stubs, and a stub that is regenerated with noise
+            // fails CI on every touch of the metadata.
+            if (p.default) |def| {
+                try writer.print("---@param {s} {s}? #{s}#\n", .{ p.name, lua_type, def });
+            } else {
+                try writer.print("---@param {s} {s}\n", .{ p.name, lua_type });
+            }
+        } else if (p.default) |def| {
             try writer.print("---@param {s} {s}? #{s}# {s}\n", .{ p.name, lua_type, def, p.doc });
         } else {
             try writer.print("---@param {s} {s} {s}\n", .{ p.name, lua_type, p.doc });
@@ -176,6 +200,11 @@ test "stub generation covers every binding and annotates types" {
     // Every binding's summary appears.
     for (metadata.bindings) |b| {
         try std.testing.expect(std.mem.indexOf(u8, out, b.summary) != null);
+    }
+    for (metadata.constants) |c| {
+        try std.testing.expect(std.mem.indexOf(u8, out, c.summary) != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, c.name) != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, c.literal) != null);
     }
     // Actor methods are emitted as `Actor:name` (the colon form gameplay uses).
     try std.testing.expect(std.mem.indexOf(u8, out, "function Actor:get_position(") != null);

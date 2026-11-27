@@ -437,7 +437,7 @@ pub const Behaviors = struct {
     /// `actor.spawn` uses: 1 is the first entry of
     /// `scripts { behavior "..." }`. The list is 1-based because 0 means "no
     /// script" in the component.
-    behavior_ids: [max_behavior_scripts]u32 = [_]u32{0} ** max_behavior_scripts,
+    behavior_ids: [max_behavior_scripts]u32 = @as([max_behavior_scripts]u32, @splat(0)),
     /// Which entries of the table are filled.
     ///
     /// A SEPARATE bitmask, and not a sentinel in the id: the script cache's
@@ -2077,7 +2077,7 @@ test "destroying an actor fires on_destroy while the actor is still alive" {
 fn attachBehaviorHook(ctx: ?*anyopaque, entity_bits: u64, index: u32) bool {
     const b: *Behaviors = @ptrCast(@alignCast(ctx orelse return false));
     const id = b.behaviorIdAt(index) orelse return false;
-    const e: Entity = @bitCast(entity_bits);
+    const e = Entity.fromBits(entity_bits);
     b.attach(e, id) catch return false;
     // The behavior's `start` runs NOW: an actor that was spawned a moment ago
     // is not an actor that starts on the next `startAll`, because there may
@@ -2090,7 +2090,7 @@ fn attachBehaviorHook(ctx: ?*anyopaque, entity_bits: u64, index: u32) bool {
 /// alive), then the solver body, then the entity.
 fn destroyActorHook(ctx: ?*anyopaque, entity_bits: u64) bool {
     const b: *Behaviors = @ptrCast(@alignCast(ctx orelse return false));
-    const e: Entity = @bitCast(entity_bits);
+    const e = Entity.fromBits(entity_bits);
     if (!b.ctx.world.isAlive(e)) return false;
     b.fireDestroy(e);
     // The solver body goes before the entity: a body that outlives its actor
@@ -2758,8 +2758,12 @@ pub const CollisionCtx = struct {
             .{ .name = "ended", .value = .{ .boolean = c.ended } },
             .{ .name = "approach_speed", .value = .{ .number = c.approach_speed } },
             .{ .name = "other_is_sensor", .value = .{ .boolean = c.other_is_sensor } },
-            .{ .name = "self", .value = .{ .integer = @bitCast(@as(u64, @bitCast(self_entity))) } },
-            .{ .name = "other", .value = .{ .integer = @bitCast(@as(u64, @bitCast(other_entity))) } },
+            .{ .name = "point_x", .value = .{ .number = c.point_x } },
+            .{ .name = "point_y", .value = .{ .number = c.point_y } },
+            .{ .name = "normal_x", .value = .{ .number = c.normal_x } },
+            .{ .name = "normal_y", .value = .{ .number = c.normal_y } },
+            .{ .name = "self", .value = .{ .integer = @bitCast(Entity.toBits(self_entity)) } },
+            .{ .name = "other", .value = .{ .integer = @bitCast(Entity.toBits(other_entity)) } },
         };
         b.dispatchSignalPayload(physics_mod.contact_signal, &fields);
     }

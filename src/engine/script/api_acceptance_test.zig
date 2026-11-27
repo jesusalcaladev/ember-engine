@@ -156,6 +156,76 @@ const checks = [_]Check{
     \\local v = noise.fbm(1.0, 1.0, 3, "not-a-basis")
     \\return v >= -1 and v <= 1
     },
+    .{ .name = "math.pi and math.tau exist in the engine's shadowing table", .text =
+    \\return math.pi ~= nil and math.tau ~= nil
+    \\  and math.abs(math.tau - math.pi * 2) < 0.0001
+    },
+    .{ .name = "angles take the short way round instead of spinning", .text =
+    \\local a = math.deg_to_rad(359)
+    \\local b = math.deg_to_rad(1)
+    \\local d = math.angle_delta(a, b)
+    \\if math.abs(d - math.deg_to_rad(2)) > 0.0001 then return false end
+    \\if math.abs(math.lerp_angle(a, b, 0.5) - math.deg_to_rad(0)) > 0.0001 then return false end
+    \\local step = math.approach_angle(a, b, 10)
+    \\return math.abs(step - b) < 0.0001
+    },
+    .{ .name = "the new scalar helpers are total and round-trip", .text =
+    \\if math.abs(math.snap(12, 5) - 10) > 0.0001 then return false end
+    \\if math.abs(math.remap_clamped(999, 0, 10, 0, 1) - 1) > 0.0001 then return false end
+    \\if math.abs(math.bezier3(0, 0, 1, 1, 0) - 0) > 0.0001 then return false end
+    \\if math.abs(math.bezier3(0, 0, 1, 1, 1) - 1) > 0.0001 then return false end
+    \\if math.abs(math.catmull_rom(0, 0, 10, 10, 1) - 10) > 0.0001 then return false end
+    \\local t = 0.3
+    \\return math.abs(math.inverse_smoothstep(0, 1, math.smoothstep(0, 1, t)) - t) < 0.001
+    },
+    .{ .name = "the inverse trig functions never produce NaN", .text =
+    \\local a = math.asin(1.5)
+    \\local b = math.acos(-1.5)
+    \\return a == a and b == b and math.tan(0) == 0 and math.atan(0) == 0
+    },
+    .{ .name = "vec2 movement helpers keep directions and distances", .text =
+    \\local p = vec2.move_toward(vec2.new(0, 0), vec2.new(10, 10), 10)
+    \\if math.abs(vec2.length(p) - 10) > 0.001 then return false end
+    \\local proj = vec2.project(vec2.new(3, 4), vec2.new(1, 0))
+    \\local rej = vec2.reject(vec2.new(3, 4), vec2.new(1, 0))
+    \\if math.abs(proj.x - 3) > 0.001 or math.abs(proj.y) > 0.001 then return false end
+    \\if math.abs(rej.x) > 0.001 or math.abs(rej.y - 4) > 0.001 then return false end
+    \\local snap = vec2.snap(vec2.new(12, -7), 5)
+    \\local foot = vec2.closest_point_on_segment(vec2.new(7, 9), vec2.new(0, 0), vec2.new(10, 0))
+    \\return math.abs(snap.x - 10) < 0.001 and math.abs(snap.y + 5) < 0.001
+    \\  and math.abs(foot.x - 7) < 0.001 and math.abs(foot.y) < 0.001
+    },
+    .{ .name = "the extended noise fields are deterministic and in range", .text =
+    \\noise.seed(11)
+    \\local a = noise.cellular(3.7, 1.2)
+    \\local b = noise.turbulence(3.7, 1.2, 4, "simplex")
+    \\local c = noise.domain_warp(3.7, 1.2, 2, "perlin")
+    \\local d = noise.value_1d(3.7)
+    \\if a < 0 or a > 1 or b < -1 or b > 1 then return false end
+    \\if c < -1 or c > 1 or d < -1 or d > 1 then return false end
+    \\if noise.cellular(3.7, 1.2) ~= a then return false end
+    \\return noise.range01(d) >= 0 and noise.range01(d) <= 1
+    },
+    .{ .name = "noise.fbm_tuned accepts explicit lacunarity and gain", .text =
+    \\noise.seed(3)
+    \\local a = noise.fbm_tuned(1.1, 2.2, 4, "perlin", 2.4, 0.4)
+    \\local b = noise.fbm_tuned(1.1, 2.2, 4, "perlin", 2.4, 0.4)
+    \\return a == b and a >= -1 and a <= 1
+    },
+    .{ .name = "rand.stream is independent of the global sequence", .text =
+    \\rand.seed(77)
+    \\local before = rand.float(0, 1000)
+    \\local s = rand.stream(99)
+    \\if s < 1 then return false end
+    \\local first = rand.stream_next(s)
+    \\local second = rand.stream_next(s)
+    \\if first == second then return false end
+    \\-- the global sequence did not move when the stream was drawn from
+    \\local s2 = rand.stream(99)
+    \\if rand.stream_next(s2) ~= first then return false end
+    \\rand.seed(77)
+    \\return math.abs(rand.float(0, 1000) - before) < 0.0001
+    },
 };
 
 /// Runs one check. Returns true when the script evaluated to `true`.
@@ -329,6 +399,24 @@ fn checkPhysics(allocator: std.mem.Allocator) bool {
             ,
         },
         .{
+            .name = "per-actor physics options round-trip through one read",
+            .src =
+            \\local self = T.__actor_self
+            \\actor.set_gravity_scale(self, 0.4)
+            \\actor.set_damping(self, 2.5, 8)
+            \\actor.set_fixed_rotation(self, true)
+            \\actor.set_bullet(self, true)
+            \\local g, ld, ad, locked, bullet = actor.get_physics(self)
+            \\-- put it back: later cases share this body, and a slow-falling
+            \\-- bullet would change their timing for reasons unrelated to them.
+            \\actor.set_gravity_scale(self, 1)
+            \\actor.set_damping(self, 0, 0)
+            \\actor.set_fixed_rotation(self, false)
+            \\actor.set_bullet(self, false)
+            \\return g == 0.4 and ld == 2.5 and ad == 8 and locked == true and bullet == true
+            ,
+        },
+        .{
             .name = "apply_impulse is queued, then takes effect on the next step",
             .src =
             \\local self = T.__actor_self
@@ -431,6 +519,57 @@ fn checkPhysics(allocator: std.mem.Allocator) bool {
             ,
         },
         .{
+            .name = "overlap_circle is exact for a small pickup radius",
+            .src =
+            \\local self = T.__actor_self
+            \\physics.create_shape(self, 0, 10, 10)
+            \\TSTEP.step(1)
+            \\local n, found = physics.overlap_circle(0, 0, 3)
+            \\return n >= 1 and found ~= nil
+            ,
+        },
+        .{
+            .name = "cast_ray_all reports every hit with its geometry",
+            .src =
+            \\local n, first, second = physics.cast_ray_all(-150, 0, 150, 0)
+            \\if n < 1 or first == nil then return false end
+            \\if first.t == nil or first.x == nil or first.y == nil then return false end
+            \\if first.nx == nil or first.ny == nil then return false end
+            \\return first.t >= 0 and first.t <= 1
+            ,
+        },
+        .{
+            .name = "apply_force and torque reach the solver on the next step",
+            .src =
+            \\local self = T.__actor_self
+            \\actor.set_linear_velocity(self, 0, 0)
+            \\actor.set_angular_velocity(self, 0)
+            \\actor.set_gravity_scale(self, 0)
+            \\actor.apply_force(self, actor.get_mass(self) * 60, 0)
+            \\actor.apply_torque(self, 50)
+            \\TSTEP.step(1)
+            \\local vx, vy = actor.get_linear_velocity(self)
+            \\local spin = actor.get_angular_velocity(self)
+            \\actor.set_gravity_scale(self, 1)
+            \\return vx > 0 and spin > 0
+            ,
+        },
+        .{
+            .name = "angular velocity and gravity scale round-trip",
+            .src =
+            \\local self = T.__actor_self
+            \\actor.set_angular_velocity(self, 1.5)
+            \\TSTEP.step(1)
+            \\actor.set_gravity_scale(self, 0.25)
+            \\TSTEP.step(1)
+            \\local spin = actor.get_angular_velocity(self)
+            \\local g = actor.get_gravity_scale(self)
+            \\actor.set_gravity_scale(self, 1)
+            \\actor.set_angular_velocity(self, 0)
+            \\return math.abs(spin - 1.5) < 0.1 and math.abs(g - 0.25) < 0.001
+            ,
+        },
+        .{
             .name = "a prototype can be drawn with no texture at all",
             .src =
             \\local self = T.__actor_self
@@ -473,6 +612,19 @@ fn checkPhysics(allocator: std.mem.Allocator) bool {
             \\local no_transform = actor.remove_component(self, "Transform")
             \\local gone = actor.remove_component(self, "Sprite")
             \\return w == 40 and h == 24 and r == 1 and g == 0 and no_transform == false and gone == true
+            ,
+        },
+        .{
+            .name = "sprite pivot is set, clamped and read back",
+            .src =
+            \\local self = T.__actor_self
+            \\if not actor.has_component(self, "Sprite") then actor.add_component(self, "Sprite") end
+            \\sprite.set_pivot(self, 0, 1)
+            \\local px, py = sprite.get_pivot(self)
+            \\-- out-of-range values clamp instead of moving the art offscreen
+            \\sprite.set_pivot(self, -3, 9)
+            \\local cx, cy = sprite.get_pivot(self)
+            \\return px == 0 and py == 1 and cx == 0 and cy == 1
             ,
         },
         .{

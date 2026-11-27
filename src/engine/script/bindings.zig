@@ -1083,6 +1083,47 @@ fn lua_rand_seed(L: ?*lua_State) callconv(.c) c_int {
     return 0;
 }
 
+/// A separate, seeded PRNG for one subsystem. The global `rand.*` sequence is
+/// untouched, so an actor rolling for loot cannot change the weather's rolls.
+/// Returns a handle 1..16; asks beyond 16 reuse the oldest slot.
+fn lua_rand_stream(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const slot: usize = ctx.next_stream % context_mod.max_rand_streams;
+    ctx.next_stream +%= 1;
+    ctx.streams[slot] = core_random.Rng.init(toSeed(L, 1));
+    pushInt(L, @intCast(slot + 1));
+    return 1;
+}
+
+fn streamRng(ctx: *Context, L: ?*lua_State, idx: c_int) ?*core_random.Rng {
+    const h = toInt(L, idx);
+    if (h < 1 or h > context_mod.max_rand_streams) return null;
+    return &ctx.streams[@intCast(h - 1)];
+}
+
+/// `rand.stream_next(handle) -> number` in [0, 1). An invalid handle returns 0
+/// rather than panicking: a stale handle after a hot reload is recoverable.
+fn lua_rand_stream_next(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const rng = streamRng(ctx, L, 1) orelse {
+        lua.pushF32(L, 0);
+        return 1;
+    };
+    lua.pushF32(L, rng.nextFloat());
+    return 1;
+}
+
+/// `rand.stream_int(handle, lo, hi) -> integer`, inclusive bounds.
+fn lua_rand_stream_int(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const rng = streamRng(ctx, L, 1) orelse {
+        pushInt(L, 0);
+        return 1;
+    };
+    pushInt(L, rng.int(toInt(L, 2), toInt(L, 3)));
+    return 1;
+}
+
 /// `rand.float(lo, hi)`. Both bounds are required: a default of 0..1 would make
 /// `rand.float()` silently mean "unit interval" while every caller reading the
 /// signature would have to guess.
@@ -1241,6 +1282,59 @@ fn lua_noise_ridged(L: ?*lua_State) callconv(.c) c_int {
         lua.toF32(L, 2),
         toOctaves(L, 3),
         basisArg(L, 4),
+    ));
+    return 1;
+}
+
+/// The extended toolkit. All follow the same argument shape as `noise.fbm`:
+/// position first, shape parameters next, optional trailing seed. The seed
+/// slot is chosen by argument count, so leaving it out uses the field's seed.
+
+fn lua_noise_value_1d(L: ?*lua_State) callconv(.c) c_int {
+    lua.pushF32(L, core_noise.value1D(noiseSeedFor(L, 2), lua.toF32(L, 1)));
+    return 1;
+}
+
+fn lua_noise_cellular(L: ?*lua_State) callconv(.c) c_int {
+    lua.pushF32(L, core_noise.cellular(
+        noiseSeedFor(L, 3),
+        lua.toF32(L, 1),
+        lua.toF32(L, 2),
+    ));
+    return 1;
+}
+
+fn lua_noise_turbulence(L: ?*lua_State) callconv(.c) c_int {
+    lua.pushF32(L, core_noise.turbulence(
+        noiseSeedFor(L, 5),
+        lua.toF32(L, 1),
+        lua.toF32(L, 2),
+        toOctaves(L, 3),
+        basisArg(L, 4),
+    ));
+    return 1;
+}
+
+fn lua_noise_domain_warp(L: ?*lua_State) callconv(.c) c_int {
+    lua.pushF32(L, core_noise.domainWarp(
+        noiseSeedFor(L, 6),
+        lua.toF32(L, 1),
+        lua.toF32(L, 2),
+        lua.toF32(L, 3),
+        basisArg(L, 4),
+    ));
+    return 1;
+}
+
+fn lua_noise_fbm_tuned(L: ?*lua_State) callconv(.c) c_int {
+    lua.pushF32(L, core_noise.fbmTuned(
+        noiseSeedFor(L, 8),
+        lua.toF32(L, 1),
+        lua.toF32(L, 2),
+        toOctaves(L, 3),
+        basisArg(L, 4),
+        lua.toF32(L, 5),
+        lua.toF32(L, 6),
     ));
     return 1;
 }
@@ -1422,7 +1516,21 @@ const actor_regs = [_]luaL_Reg{
     .{ .name = "set_linear_velocity", .func = lua_actor_set_linear_velocity },
     .{ .name = "get_linear_velocity", .func = lua_actor_get_linear_velocity },
     .{ .name = "apply_impulse", .func = lua_actor_apply_impulse },
+    .{ .name = "apply_impulse_at", .func = lua_actor_apply_impulse_at },
+    .{ .name = "apply_force", .func = lua_actor_apply_force },
+    .{ .name = "apply_force_at", .func = lua_actor_apply_force_at },
+    .{ .name = "apply_torque", .func = lua_actor_apply_torque },
+    .{ .name = "get_angular_velocity", .func = lua_actor_get_angular_velocity },
+    .{ .name = "set_angular_velocity", .func = lua_actor_set_angular_velocity },
+    .{ .name = "get_gravity_scale", .func = lua_actor_get_gravity_scale },
+    .{ .name = "get_mass", .func = lua_actor_get_mass },
     .{ .name = "is_awake", .func = lua_actor_is_awake },
+    .{ .name = "get_physics", .func = lua_actor_get_physics },
+    .{ .name = "set_gravity_scale", .func = lua_actor_set_gravity_scale },
+    .{ .name = "set_damping", .func = lua_actor_set_damping },
+    .{ .name = "set_fixed_rotation", .func = lua_actor_set_fixed_rotation },
+    .{ .name = "set_bullet", .func = lua_actor_set_bullet },
+    .{ .name = "set_awake", .func = lua_actor_set_awake },
     // The component inspector (M2/editor): generic add/remove/has, so a tool
     // does not need a setter per component.
     .{ .name = "add_component", .func = lua_actor_add_component },
@@ -1499,6 +1607,47 @@ fn lua_physics_cast_ray(L: ?*lua_State) callconv(.c) c_int {
     return 6;
 }
 
+/// `physics.cast_ray_all(x1, y1, x2, y2) -> count, {t=, x=, y=, nx=, ny=}, ...`
+///
+/// Bounded by a fixed scratch list: a ray that crosses a crowded room returns
+/// at most 64 hits, and the count tells the caller whether it was truncated.
+/// Unlike `cast_ray` it allocates Lua tables (one per hit), which is why the
+/// single-hit version remains the one to use inside a frame loop.
+const ray_all_capacity: usize = 64;
+const RayAllSink = struct { count: usize = 0 };
+var ray_all_scratch: [ray_all_capacity]physics_mod.RayHit = undefined;
+
+fn visitRayAll(user: *anyopaque, hit: physics_mod.RayHit) void {
+    const sink: *RayAllSink = @ptrCast(@alignCast(user));
+    if (sink.count < ray_all_capacity) ray_all_scratch[sink.count] = hit;
+    sink.count += 1;
+}
+
+fn lua_physics_cast_ray_all(L: ?*lua_State) callconv(.c) c_int {
+    const world = physicsOf(L) orelse return 0;
+    const p1 = physics_mod.Vec2{ .x = lua.toF32(L, 1), .y = lua.toF32(L, 2) };
+    const p2 = physics_mod.Vec2{ .x = lua.toF32(L, 3), .y = lua.toF32(L, 4) };
+    var sink = RayAllSink{};
+    world.world.castRayAll(p1, p2, .pass_all, visitRayAll, &sink);
+    const n = @min(sink.count, ray_all_capacity);
+    for (ray_all_scratch[0..n]) |hit| {
+        _ = lua.lua_createtable(L, 0, 5);
+        lua.pushF32(L, hit.fraction);
+        lua.setField(L, -2, "t");
+        lua.pushF32(L, hit.point.x);
+        lua.setField(L, -2, "x");
+        lua.pushF32(L, hit.point.y);
+        lua.setField(L, -2, "y");
+        lua.pushF32(L, hit.normal.x);
+        lua.setField(L, -2, "nx");
+        lua.pushF32(L, hit.normal.y);
+        lua.setField(L, -2, "ny");
+    }
+    lua.lua_pushinteger(L, @intCast(n));
+    lua.lua_insert(L, -@as(c_int, @intCast(n + 1)));
+    return @intCast(n + 1);
+}
+
 /// `physics.line_of_sight(x1, y1, x2, y2) -> boolean`
 ///
 /// The same query with everything but the answer discarded. It exists because
@@ -1562,6 +1711,80 @@ fn lua_actor_apply_impulse(L: ?*lua_State) callconv(.c) c_int {
     return 0;
 }
 
+/// The same family as `apply_impulse`, extended with a point and with forces.
+/// All are QUEUED, for the same reason as the jump impulse: `pushDown` writes
+/// the component's velocity before applying them, so an immediate solver call
+/// would be cancelled before a single step could integrate it.
+fn lua_actor_apply_impulse_at(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const e = entityOf(L, 1) orelse return 0;
+    const sys = ctx.physics orelse return 0;
+    sys.pendingImpulseAt(e, .{ .x = lua.toF32(L, 2), .y = lua.toF32(L, 3) }, .{
+        .x = lua.toF32(L, 4),
+        .y = lua.toF32(L, 5),
+    });
+    return 0;
+}
+
+fn lua_actor_apply_force(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const e = entityOf(L, 1) orelse return 0;
+    const sys = ctx.physics orelse return 0;
+    sys.pendingForce(e, .{ .x = lua.toF32(L, 2), .y = lua.toF32(L, 3) });
+    return 0;
+}
+
+fn lua_actor_apply_force_at(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const e = entityOf(L, 1) orelse return 0;
+    const sys = ctx.physics orelse return 0;
+    sys.pendingForceAt(e, .{ .x = lua.toF32(L, 2), .y = lua.toF32(L, 3) }, .{
+        .x = lua.toF32(L, 4),
+        .y = lua.toF32(L, 5),
+    });
+    return 0;
+}
+
+fn lua_actor_apply_torque(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const e = entityOf(L, 1) orelse return 0;
+    const sys = ctx.physics orelse return 0;
+    sys.pendingTorque(e, lua.toF32(L, 2));
+    return 0;
+}
+
+fn lua_actor_get_angular_velocity(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const e = entityOf(L, 1) orelse return 0;
+    const sys = ctx.physics orelse return 0;
+    lua.pushF32(L, sys.angularVelocity(ctx.world, e) orelse return 0);
+    return 1;
+}
+
+fn lua_actor_set_angular_velocity(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const e = entityOf(L, 1) orelse return 0;
+    const sys = ctx.physics orelse return 0;
+    sys.setAngularVelocity(ctx.world, e, lua.toF32(L, 2));
+    return 0;
+}
+
+fn lua_actor_get_gravity_scale(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const e = entityOf(L, 1) orelse return 0;
+    const sys = ctx.physics orelse return 0;
+    lua.pushF32(L, sys.gravityScale(ctx.world, e) orelse return 0);
+    return 1;
+}
+
+fn lua_actor_get_mass(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const e = entityOf(L, 1) orelse return 0;
+    const sys = ctx.physics orelse return 0;
+    lua.pushF32(L, sys.mass(ctx.world, e) orelse return 0);
+    return 1;
+}
+
 /// `actor.is_awake() -> boolean`
 ///
 /// Exposed because "my actor is not moving and I do not know why" is a real
@@ -1576,6 +1799,77 @@ fn lua_actor_is_awake(L: ?*lua_State) callconv(.c) c_int {
     const still = v.x == 0.0 and v.y == 0.0 and rb.angular_velocity == 0.0;
     lua.lua_pushboolean(L, @intFromBool(!still));
     return 1;
+}
+
+/// `actor.get_physics(self) -> gravity, lin_damp, ang_damp, fixed, bullet`
+///
+/// One read for every option a designer tunes, so the inspector and a debug
+/// overlay do not need five Lua→C calls per actor per frame.
+fn lua_actor_get_physics(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const e = entityOf(L, 1) orelse return 0;
+    const rb = ctx.world.get(e, RigidBody2D) orelse return 0;
+    lua.pushF32(L, rb.gravity_scale);
+    lua.pushF32(L, rb.linear_damping);
+    lua.pushF32(L, rb.angular_damping);
+    lua.lua_pushboolean(L, @intFromBool(rb.fixed_rotation));
+    lua.lua_pushboolean(L, @intFromBool(rb.is_bullet));
+    return 5;
+}
+
+/// `actor.set_gravity_scale(self, scale)` — 0 lets an actor float, 2 makes it
+/// fall twice as fast. Written to the COMPONENT: `System.pushDown` re-asserts
+/// it on the solver every step, and only calls Box2D when the value changed, so
+/// changing gravity does not accidentally keep a sleeping pile awake.
+fn lua_actor_set_gravity_scale(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const e = entityOf(L, 1) orelse return 0;
+    const rb = ctx.world.get(e, RigidBody2D) orelse return 0;
+    rb.gravity_scale = @max(0.0, @min(10.0, lua.toF32(L, 2)));
+    return 0;
+}
+
+/// `actor.set_damping(self, linear, angular)` — air/water drag and spin drag.
+/// Damping used to be a creation-time-only field, so a script that changed it
+/// on a live actor did nothing. The solver now syncs it from the component.
+fn lua_actor_set_damping(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const e = entityOf(L, 1) orelse return 0;
+    const rb = ctx.world.get(e, RigidBody2D) orelse return 0;
+    rb.linear_damping = @max(0.0, @min(100.0, lua.toF32(L, 2)));
+    rb.angular_damping = @max(0.0, @min(100.0, lua.toF32(L, 3)));
+    return 0;
+}
+
+/// `actor.set_fixed_rotation(self, enabled)` — stop a character tipping over.
+fn lua_actor_set_fixed_rotation(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const e = entityOf(L, 1) orelse return 0;
+    const rb = ctx.world.get(e, RigidBody2D) orelse return 0;
+    rb.fixed_rotation = lua.toBool(L, 2);
+    return 0;
+}
+
+/// `actor.set_bullet(self, enabled)` — continuous collision for fast actors.
+fn lua_actor_set_bullet(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const e = entityOf(L, 1) orelse return 0;
+    const rb = ctx.world.get(e, RigidBody2D) orelse return 0;
+    rb.is_bullet = lua.toBool(L, 2);
+    return 0;
+}
+
+/// `actor.set_awake(self, awake)` — put a sleeping body to sleep or wake it.
+/// Unlike the four options above this has no component field: sleep state is
+/// owned by the solver, so it goes straight to the backend through the body
+/// handle the physics system already keeps for lookups.
+fn lua_actor_set_awake(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const e = entityOf(L, 1) orelse return 0;
+    const sys: *physics_mod.System = ctx.physics orelse return 0;
+    const id = sys.bodyFor(ctx.world, e) orelse return 0;
+    sys.world.setAwake(id, lua.toBool(L, 2));
+    return 0;
 }
 
 /// The `physics` table: world-level queries about the simulation.
@@ -1831,6 +2125,40 @@ fn lua_physics_overlap_rect(L: ?*lua_State) callconv(.c) c_int {
     }
     // The count goes LAST, which is why it is moved to the top: a caller reads
     // `local n, a, b = ...` and wants the count first.
+    lua.lua_pushinteger(L, @intCast(unique));
+    lua.lua_insert(L, -@as(c_int, @intCast(unique + 1)));
+    return @intCast(unique + 1);
+}
+
+/// `physics.overlap_circle(cx, cy, radius, layer_mask?) -> count, [actors...]`
+///
+/// The exact version of `overlap_rect`: a shape proxy against the solver, so
+/// a small area/pickup radius cannot miss a thin shape the way the ray grid
+/// can. De-duplication and the varargs shape are the same as `overlap_rect`.
+fn lua_physics_overlap_circle(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const sys = ctx.physics orelse return 0;
+    const cx = lua.toF32(L, 1);
+    const cy = lua.toF32(L, 2);
+    const radius = @abs(lua.toF32(L, 3));
+    const mask: u64 = if (lua.getTop(L) >= 4) @bitCast(lua.toInteger(L, 4)) else 0;
+    const total = sys.overlapEntitiesCircle(ctx.world, .{ .x = cx, .y = cy }, radius, mask, &overlap_scratch);
+
+    var unique: usize = 0;
+    for (overlap_scratch[0..@min(total, overlap_capacity)]) |candidate| {
+        var dup = false;
+        for (overlap_scratch[0..unique]) |seen| {
+            if (seen.eql(candidate)) dup = true;
+        }
+        if (!dup) {
+            overlap_scratch[unique] = candidate;
+            unique += 1;
+        }
+    }
+    for (overlap_scratch[0..unique]) |ent| {
+        lua.lua_createtable(L, 0, 1);
+        stampEntity(L, ent);
+    }
     lua.lua_pushinteger(L, @intCast(unique));
     lua.lua_insert(L, -@as(c_int, @intCast(unique + 1)));
     return @intCast(unique + 1);
@@ -2450,6 +2778,28 @@ fn lua_sprite_set_shape(L: ?*lua_State) callconv(.c) c_int {
     const sprite = spriteOf(L) orelse return 0;
     sprite.shape = if (lua.toF32(L, 2) == 0) .quad else .circle;
     return 0;
+}
+
+/// `sprite.set_pivot(self, x, y)` — which point of the sprite sits on the
+/// entity's Transform. 0,0 is the top-left corner, 0.5,0.5 (the default) is the
+/// centre. Physics and occluders stay on the Transform: the pivot moves the
+/// picture, not the body, which is what makes a character's feet stay on the
+/// ground when its art is anchored at the bottom.
+fn lua_sprite_set_pivot(L: ?*lua_State) callconv(.c) c_int {
+    const sprite = spriteOf(L) orelse return 0;
+    sprite.pivot = .{
+        .x = @max(0.0, @min(1.0, lua.toF32(L, 2))),
+        .y = @max(0.0, @min(1.0, lua.toF32(L, 3))),
+    };
+    return 0;
+}
+
+/// `sprite.get_pivot(self) -> x, y` — the inverse of `sprite.set_pivot`.
+fn lua_sprite_get_pivot(L: ?*lua_State) callconv(.c) c_int {
+    const sprite = spriteOf(L) orelse return 0;
+    lua.pushF32(L, sprite.pivot.x);
+    lua.pushF32(L, sprite.pivot.y);
+    return 2;
 }
 
 /// `sprite.set_blend(self, kind)` — 0 solid, 1 alpha, 2 additive.
@@ -5116,6 +5466,8 @@ const sprite_regs = [_]luaL_Reg{
     .{ .name = "set_atlas", .func = lua_sprite_set_atlas },
     .{ .name = "set_image", .func = lua_sprite_set_image },
     .{ .name = "set_shape", .func = lua_sprite_set_shape },
+    .{ .name = "set_pivot", .func = lua_sprite_set_pivot },
+    .{ .name = "get_pivot", .func = lua_sprite_get_pivot },
     .{ .name = "set_blend", .func = lua_sprite_set_blend },
     .{ .name = "get_size", .func = lua_sprite_get_size },
     .{ .name = "get_tint", .func = lua_sprite_get_tint },
@@ -5124,6 +5476,7 @@ const sprite_regs = [_]luaL_Reg{
 
 const physics_regs = [_]luaL_Reg{
     .{ .name = "cast_ray", .func = lua_physics_cast_ray },
+    .{ .name = "cast_ray_all", .func = lua_physics_cast_ray_all },
     .{ .name = "line_of_sight", .func = lua_physics_line_of_sight },
     .{ .name = "stats", .func = lua_physics_stats },
     .{ .name = "set_view", .func = lua_physics_set_view },
@@ -5136,6 +5489,7 @@ const physics_regs = [_]luaL_Reg{
     .{ .name = "set_body_type", .func = lua_physics_set_body_type },
     .{ .name = "set_body_enabled", .func = lua_physics_set_body_enabled },
     .{ .name = "overlap_rect", .func = lua_physics_overlap_rect },
+    .{ .name = "overlap_circle", .func = lua_physics_overlap_circle },
     .{ .name = "contains_point", .func = lua_physics_contains_point },
     // The debug overlay: the only way to SEE what the solver did.
     .{ .name = "debug_draw", .func = lua_physics_debug_draw },
@@ -5216,6 +5570,9 @@ const rand_regs = [_]luaL_Reg{
     .{ .name = "gauss", .func = lua_rand_gauss },
     .{ .name = "choice", .func = lua_rand_choice },
     .{ .name = "shuffle", .func = lua_rand_shuffle },
+    .{ .name = "stream", .func = lua_rand_stream },
+    .{ .name = "stream_next", .func = lua_rand_stream_next },
+    .{ .name = "stream_int", .func = lua_rand_stream_int },
     .{ .name = null, .func = null },
 };
 
@@ -5228,6 +5585,12 @@ const noise_regs = [_]luaL_Reg{
     .{ .name = "simplex", .func = lua_noise_simplex },
     .{ .name = "fbm", .func = lua_noise_fbm },
     .{ .name = "ridged", .func = lua_noise_ridged },
+    .{ .name = "value_1d", .func = lua_noise_value_1d },
+    .{ .name = "cellular", .func = lua_noise_cellular },
+    .{ .name = "turbulence", .func = lua_noise_turbulence },
+    .{ .name = "domain_warp", .func = lua_noise_domain_warp },
+    .{ .name = "fbm_tuned", .func = lua_noise_fbm_tuned },
+    .{ .name = "range01", .func = scalar1(core_noise.range01) },
     .{ .name = null, .func = null },
 };
 
@@ -5258,14 +5621,26 @@ const math_regs = [_]luaL_Reg{
     .{ .name = "pow", .func = scalar2(m.pow) },
     .{ .name = "sin", .func = scalar1(m.sin) },
     .{ .name = "cos", .func = scalar1(m.cos) },
+    .{ .name = "tan", .func = scalar1(m.tan) },
+    .{ .name = "asin", .func = scalar1(m.asin) },
+    .{ .name = "acos", .func = scalar1(m.acos) },
+    .{ .name = "atan", .func = scalar1(m.atan) },
     .{ .name = "atan2", .func = lua_math_atan2 },
     .{ .name = "lerp", .func = scalar3(m.lerpF) },
     .{ .name = "inverse_lerp", .func = scalar3(m.inverseLerp) },
     .{ .name = "remap", .func = scalar5(m.remap) },
+    .{ .name = "remap_clamped", .func = scalar5(m.remapClamped) },
     .{ .name = "smoothstep", .func = scalar3(m.smoothstep) },
+    .{ .name = "inverse_smoothstep", .func = scalar3(m.inverseSmoothstep) },
     .{ .name = "step", .func = scalar2(m.step) },
     .{ .name = "move_toward", .func = scalar3(m.moveToward) },
     .{ .name = "damp", .func = scalar4(m.damp) },
+    .{ .name = "angle_delta", .func = scalar2(m.angleDelta) },
+    .{ .name = "lerp_angle", .func = scalar3(m.lerpAngle) },
+    .{ .name = "approach_angle", .func = scalar3(m.approachAngle) },
+    .{ .name = "snap", .func = scalar2(m.snap) },
+    .{ .name = "bezier3", .func = scalar5(m.bezier3) },
+    .{ .name = "catmull_rom", .func = scalar5(m.catmullRom) },
     .{ .name = "wrap", .func = scalar3(m.wrap) },
     .{ .name = "pingpong", .func = scalar2(m.pingpong) },
     .{ .name = "deg_to_rad", .func = scalar1(m.degToRad) },
@@ -5484,6 +5859,12 @@ const vec2_regs = [_]luaL_Reg{
     .{ .name = "from_angle", .func = lua_vec2_from_angle },
     .{ .name = "to_vec", .func = lua_vec2_to_vec },
     .{ .name = "clamped", .func = lua_vec2_clamped },
+    .{ .name = "move_toward", .func = lua_vec2_move_toward },
+    .{ .name = "damp", .func = lua_vec2_damp },
+    .{ .name = "project", .func = lua_vec2_project },
+    .{ .name = "reject", .func = lua_vec2_reject },
+    .{ .name = "snap", .func = lua_vec2_snap },
+    .{ .name = "closest_point_on_segment", .func = lua_vec2_closest_on_segment },
     .{ .name = null, .func = null },
 };
 
@@ -5541,6 +5922,17 @@ fn lua_vec2_dist(L: ?*lua_State) callconv(.c) c_int {
 fn readVec2Or2(L: ?*lua_State, idx: c_int) m.Vec2 {
     if (lua.lua_type(L, idx) == lua.TTABLE) return readVec2(L, idx);
     return .{ .x = lua.toF32(L, idx), .y = lua.toF32(L, idx + 1) };
+}
+
+/// Consumes one vector argument and advances the stack cursor. Accepting both
+/// `{x=, y=}` tables and pairs of numbers makes the new helpers behave like
+/// `vec2.dist`: `vec2.project(v, axis)` and `vec2.project(3, 4, 1, 0)` are the
+/// same call. A helper that mixed the two conventions would be a trap.
+fn nextVec2(L: ?*lua_State, cursor: *c_int) m.Vec2 {
+    const is_table = lua.lua_type(L, cursor.*) == lua.TTABLE;
+    const v = readVec2Or2(L, cursor.*);
+    cursor.* += if (is_table) 1 else 2;
+    return v;
 }
 
 fn lua_vec2_dist_sq(L: ?*lua_State) callconv(.c) c_int {
@@ -5671,6 +6063,58 @@ fn lua_vec2_to_vec(L: ?*lua_State) callconv(.c) c_int {
 /// cap the LENGTH (not the components) and keep the direction.
 fn lua_vec2_clamped(L: ?*lua_State) callconv(.c) c_int {
     return lua_vec2_clamp_length(L);
+}
+
+/// The vector helpers added for movement code: a distance-capped approach, a
+/// dt-independent approach, a projection pair, grid snapping and a segment
+/// query. All are plain wrappers over `core.math.Vec2` — no new semantics at
+/// the boundary, so the unit tests in `core/math.zig` are the real acceptance.
+fn lua_vec2_move_toward(L: ?*lua_State) callconv(.c) c_int {
+    var i: c_int = 1;
+    const from = nextVec2(L, &i);
+    const to = nextVec2(L, &i);
+    pushVec2(L, from.moveToward(to, lua.toF32(L, i)));
+    return 1;
+}
+
+fn lua_vec2_damp(L: ?*lua_State) callconv(.c) c_int {
+    var i: c_int = 1;
+    const from = nextVec2(L, &i);
+    const to = nextVec2(L, &i);
+    pushVec2(L, from.damp(to, lua.toF32(L, i), lua.toF32(L, i + 1)));
+    return 1;
+}
+
+fn lua_vec2_project(L: ?*lua_State) callconv(.c) c_int {
+    var i: c_int = 1;
+    const v = nextVec2(L, &i);
+    const axis = nextVec2(L, &i);
+    pushVec2(L, v.project(axis));
+    return 1;
+}
+
+fn lua_vec2_reject(L: ?*lua_State) callconv(.c) c_int {
+    var i: c_int = 1;
+    const v = nextVec2(L, &i);
+    const axis = nextVec2(L, &i);
+    pushVec2(L, v.reject(axis));
+    return 1;
+}
+
+fn lua_vec2_snap(L: ?*lua_State) callconv(.c) c_int {
+    var i: c_int = 1;
+    const v = nextVec2(L, &i);
+    pushVec2(L, v.snap(lua.toF32(L, i)));
+    return 1;
+}
+
+fn lua_vec2_closest_on_segment(L: ?*lua_State) callconv(.c) c_int {
+    var i: c_int = 1;
+    const p = nextVec2(L, &i);
+    const a = nextVec2(L, &i);
+    const b = nextVec2(L, &i);
+    pushVec2(L, p.closestPointOnSegment(a, b));
+    return 1;
 }
 
 
@@ -6635,10 +7079,16 @@ pub const registered_names = [_][]const u8{
     "math.fract",                "math.sqrt",
     "math.pow",                  "math.sin",
     "math.cos",                  "math.atan2",
+    "math.tan",                  "math.asin",
+    "math.acos",                 "math.atan",
     "math.lerp",                 "math.inverse_lerp",
-    "math.remap",                "math.smoothstep",
+    "math.remap",                "math.remap_clamped",
+    "math.smoothstep",           "math.inverse_smoothstep",
     "math.step",                 "math.move_toward",
-    "math.damp",                 "math.wrap",
+    "math.damp",                 "math.angle_delta",
+    "math.lerp_angle",           "math.approach_angle",
+    "math.snap",                 "math.bezier3",
+    "math.catmull_rom",          "math.wrap",
     "math.pingpong",             "math.deg_to_rad",
     "math.rad_to_deg",           "math.is_close",
     "math.ease",                 "math.easings",
@@ -6652,7 +7102,10 @@ pub const registered_names = [_][]const u8{
     "vec2.angle_between",        "vec2.rotate",
     "vec2.perpendicular",        "vec2.clamp_length",
     "vec2.clamped",              "vec2.reflect",
-    "vec2.from_angle",
+    "vec2.from_angle",           "vec2.move_toward",
+    "vec2.damp",                 "vec2.project",
+    "vec2.reject",               "vec2.snap",
+    "vec2.closest_point_on_segment",
     // input / log
               "input.is_action_pressed",
     "input.is_action_down",      "input.get_axis",
@@ -6665,10 +7118,15 @@ pub const registered_names = [_][]const u8{
     "rand.range",                "rand.int",
     "rand.chance",               "rand.sign",
     "rand.gauss",                "rand.choice",
-    "rand.shuffle",              "noise.seed",
+    "rand.shuffle",              "rand.stream",
+    "rand.stream_next",          "rand.stream_int",
+    "noise.seed",
     "noise.value",               "noise.perlin",
     "noise.simplex",             "noise.fbm",
-    "noise.ridged",
+    "noise.ridged",              "noise.value_1d",
+    "noise.cellular",            "noise.turbulence",
+    "noise.domain_warp",         "noise.fbm_tuned",
+    "noise.range01",
     // state machines (M4.5)
                  "sm.add_state",
     "sm.add_transition",         "sm.set_initial",
@@ -6679,7 +7137,7 @@ pub const registered_names = [_][]const u8{
     // world (M4.5)
     "world.nearby",
     // physics (M4)
-                 "physics.cast_ray",
+                 "physics.cast_ray",   "physics.cast_ray_all",
     "physics.line_of_sight",
     "physics.stats",
     // The physics debug overlay: the only way to SEE what the solver did.
@@ -6823,6 +7281,8 @@ pub const registered_names = [_][]const u8{
     "sprite.set_image",
     "sprite.set_atlas",
     "sprite.set_shape",
+    "sprite.set_pivot",
+    "sprite.get_pivot",
     "sprite.set_blend",
     "sprite.get_size",
     "sprite.get_tint",
@@ -6841,7 +7301,7 @@ pub const registered_names = [_][]const u8{
     "physics.set_layers",
     "physics.set_body_type",
     "physics.set_body_enabled",
-    "physics.overlap_rect",
+    "physics.overlap_rect",          "physics.overlap_circle",
     "physics.contains_point",
     // Debug
     // PARKED: physics debug bindings are unfinished.
@@ -6850,7 +7310,14 @@ pub const registered_names = [_][]const u8{
     // "physics.debug_colors",
     "actor.set_linear_velocity",
     "actor.get_linear_velocity", "actor.apply_impulse",
+    "actor.apply_impulse_at",          "actor.apply_force",
+    "actor.apply_force_at",            "actor.apply_torque",
+    "actor.get_angular_velocity",      "actor.set_angular_velocity",
+    "actor.get_gravity_scale",         "actor.get_mass",
     "actor.is_awake",
+    "actor.get_physics",
+    "actor.set_gravity_scale", "actor.set_damping", "actor.set_fixed_rotation",
+    "actor.set_bullet", "actor.set_awake",
     // M4.5 — every one of these needs a `metadata.bindings` entry or
     // `assertAllDocumented` above fails to compile, which is the gate that keeps
     // the stubs, the help panel and the API from drifting apart.
@@ -6965,6 +7432,38 @@ pub const registered_names = [_][]const u8{
     "ui.font_load",
 };
 
+/// Module constants are FIELDS, not C functions: no upvalue, no call. The
+/// value comes from metadata (one source of truth), the two names here only
+/// locate the module table and the field inside it.
+const constant_regs = [_]struct {
+    name: [*:0]const u8,
+    module: [*:0]const u8,
+    field: [*:0]const u8,
+}{
+    .{ .name = "math.pi", .module = "math", .field = "pi" },
+    .{ .name = "math.tau", .module = "math", .field = "tau" },
+};
+
+/// Installs every documented numeric constant into its module table.
+/// Called from `registerAll` AFTER the modules exist; the field is a plain
+/// Lua number, so scripts can pass it straight to a binding without a call.
+pub fn installConstants(L: ?*lua_State) void {
+    const names = comptime blk: {
+        var arr: [constant_regs.len][]const u8 = undefined;
+        for (constant_regs, &arr) |r, *n| n.* = std.mem.span(r.name);
+        break :blk arr;
+    };
+    comptime metadata.assertConstantsRegistered(&names);
+
+    for (constant_regs) |r| {
+        const c = metadata.findConstant(std.mem.span(r.name)) orelse continue;
+        lua.getGlobal(L, r.module); // [table]
+        lua.pushF32(L, @floatCast(c.value)); // [table, value]
+        lua.setField(L, -2, r.field); // [table]
+        lua.pop(L, 1); // []
+    }
+}
+
 pub fn registerAll(L: ?*lua_State, ctx: *Context) void {
     // The comptime gate, BOTH directions: every name below must have a
     // `metadata.bindings` entry, and every metadata entry must name one of these
@@ -6973,6 +7472,7 @@ pub fn registerAll(L: ?*lua_State, ctx: *Context) void {
 
     installModule(L, ctx, "actor", &actor_regs);
     installModule(L, ctx, "math", &math_regs);
+    installConstants(L);
     installModule(L, ctx, "audio", &audio_regs);
     installModule(L, ctx, "vec2", &vec2_regs);
     installModule(L, ctx, "input", &input_regs);
@@ -7114,8 +7614,9 @@ test "every binding in a module table is in the registry" {
             "distance_to", "distance_to_point", "distance_squared_to",
             "is_within_radius", "is_within_radius_of_point", "direction_to",
             "angle_to", "get_half_size", "set_linear_velocity", "get_linear_velocity",
-            "apply_impulse", "is_awake", "add_component", "has_component",
-            "remove_component",
+            "apply_impulse", "is_awake", "get_physics", "set_gravity_scale", "set_damping",
+            "set_fixed_rotation", "set_bullet", "set_awake", "add_component",
+            "has_component", "remove_component",
         } },
         .{ .module = "render", .names = &.{ "set_view", "stats", "set_resident", "all_resident" } },
         .{ .module = "lighting", .names = &.{ "quality", "set_quality", "stats" } },

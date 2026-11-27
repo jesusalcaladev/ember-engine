@@ -28,7 +28,7 @@ pub const max_name_len = 24;
 
 /// One action's name and its per-frame state. Plain data, no allocation.
 const Action = struct {
-    name_buf: [max_name_len]u8 = [_]u8{0} ** max_name_len,
+    name_buf: [max_name_len]u8 = @as([max_name_len]u8, @splat(0)),
     name_len: u8 = 0,
     down: bool = false,
     /// True only on the frame the action went down (edge, no auto-repeat).
@@ -43,7 +43,7 @@ const Action = struct {
 /// query it. This is `Input` in the roadmap sense — never the raw key array,
 /// which stays inside the platform layer (spec §7: nothing leaks into gameplay).
 pub const Input = struct {
-    actions: [max_actions]Action = [_]Action{Action{}} ** max_actions,
+    actions: [max_actions]Action = @as([max_actions]Action, @splat(Action{})),
     count: u8 = 0,
     /// True while the pointer is over an interactive game-UI widget this frame.
     /// Filled by the runtime from `ecs.ui_system` and read by gameplay so a click

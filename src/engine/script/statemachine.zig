@@ -27,6 +27,7 @@
 const std = @import("std");
 const lua = @import("luajit.zig");
 const vm_mod = @import("vm.zig");
+const Entity = @import("ecs").Entity;
 
 /// Ref value meaning "no callback" (mirrors `behavior.zig`'s `no_ref`).
 pub const no_ref: i32 = -1;
@@ -50,7 +51,7 @@ pub const max_bindings = 1024;
 /// A bounded, inline string. Fixed capacity keeps `State`/`Transition` plain
 /// data with no pointers, which is what lets them live in a stable pool.
 const Inline = struct {
-    bytes: [max_name_len]u8 = [_]u8{0} ** max_name_len,
+    bytes: [max_name_len]u8 = @as([max_name_len]u8, @splat(0)),
     len: u8 = 0,
 
     fn set(self: *Inline, text: []const u8) void {
@@ -394,7 +395,7 @@ pub const Registry = struct {
         if (biased == 0) return null; // the bias guarantees non-null, so 0 means absent
         const bits = biased - 1;
         // Entity is a packed struct; only `index` is needed here.
-        const entity: @import("ecs").Entity = @bitCast(bits);
+        const entity = Entity.fromBits(bits);
         return entity.index;
     }
 

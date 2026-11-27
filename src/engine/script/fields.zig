@@ -41,6 +41,7 @@ const lua = @import("luajit.zig");
 const ecs = @import("ecs");
 const core = @import("core");
 
+const type_info = @import("type_info");
 const components = ecs.components;
 const core_math = core.math;
 const core_log = core.log.scoped("lua");
@@ -79,10 +80,10 @@ pub fn applyFields(comptime T: type, dst: *T, L: ?*lua.lua_State, idx: c_int) vo
 
 /// Sets the field of that name, if the component has one.
 fn setFieldByName(comptime T: type, dst: *T, key: []const u8, L: ?*lua.lua_State, idx: c_int) bool {
-    inline for (@typeInfo(T).@"struct".fields) |f| {
+    inline for (type_info.fields(T)) |f| {
         if (std.mem.eql(u8, f.name, key)) {
             const slot = &@field(dst, f.name);
-            setValue(f.type, slot, L, idx);
+            setValue(f.@"type", slot, L, idx);
             return true;
         }
     }
@@ -217,7 +218,7 @@ fn setColour(dst: *[4]f32, L: ?*lua.lua_State, idx: c_int) void {
 
 /// Sets an enum from the NAME of one of its values.
 fn setEnumByName(comptime E: type, dst: *E, name: []const u8) bool {
-    inline for (@typeInfo(E).@"enum".fields) |f| {
+    inline for (type_info.enumFields(E)) |f| {
         if (std.mem.eql(u8, f.name, name)) {
             dst.* = @enumFromInt(f.value);
             return true;

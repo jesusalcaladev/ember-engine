@@ -890,6 +890,8 @@ end
 | `ended` | `boolean` | The contact ended (a foot leaving the ground) |
 | `approach_speed` | `number` | The impact speed, so a tap can be told from a crash |
 | `other_is_sensor` | `boolean` | **The other side is a trigger, not a wall.** A sensor reports its overlaps through the same contact queue as a solid body, so this is the only way to tell an area from a wall |
+| `point_x`, `point_y` | `number` | Impact point of a HIT event; zero for begin/end transitions |
+| `normal_x`, `normal_y` | `number` | Normal **from the listening actor toward the other body** on a HIT event; zero for begin/end transitions |
 | `self` | `number` | The handle of the actor the event is about (`actor.entity_bits`) |
 | `other` | `number` | The handle of the OTHER actor (`actor.from_entity` turns it into an actor) |
 
@@ -1480,6 +1482,30 @@ local p = math.ease("out_back", 0.5)   -- past the halfway mark
 for _, name in ipairs(math.easings()) do print(name) end
 ```
 
+### Constants and angle/curve additions
+
+The engine's `math` table shadows Lua's own, so `math.pi` is provided explicitly
+(as is `math.tau`). The rest are thin wrappers over `core.math`.
+
+| Binding | Signature | Description |
+|---|---|---|
+| `math.pi` / `math.tau` | `number` | π and one full turn (2π). |
+| `math.tan` | `math.tan(radians) -> number` | Tangent. |
+| `math.asin` / `math.acos` / `math.atan` | `(v) -> number` | Inverse trig; `asin`/`acos` clamp the input to `[-1, 1]` so float drift cannot yield NaN. |
+| `math.angle_delta` | `math.angle_delta(from, to) -> number` | Signed shortest turn in `[-π, π)`. |
+| `math.lerp_angle` | `math.lerp_angle(from, to, t) -> number` | Interpolates along the short arc, normalised to `[-π, π)`. |
+| `math.approach_angle` | `math.approach_angle(from, to, max_delta) -> number` | Moves an angle by at most `max_delta` radians. |
+| `math.snap` | `math.snap(v, step) -> number` | Nearest multiple of `step`; a non-positive step is a no-op. |
+| `math.inverse_smoothstep` | `math.inverse_smoothstep(edge0, edge1, v) -> number` | The `t` that produced an eased value. |
+| `math.remap_clamped` | `math.remap_clamped(v, in_lo, in_hi, out_lo, out_hi) -> number` | `remap` clamped to the output range. |
+| `math.bezier3` | `math.bezier3(p0, p1, p2, p3, t) -> number` | Cubic Bézier in one dimension. |
+| `math.catmull_rom` | `math.catmull_rom(p0, p1, p2, p3, t) -> number` | Catmull-Rom spline through `p1`/`p2`. |
+
+```lua
+local turn = math.angle_delta(actor.get_rotation(self), target)
+actor.set_rotation(self, math.approach_angle(actor.get_rotation(self), target, 4 * dt))
+```
+
 ---
 
 ## `vec2`
@@ -1753,6 +1779,24 @@ self.vel = vec2.reflect(self.vel, vec2.new(1, 0))
 local muzzle = vec2.from_angle(actor.get_rotation(self))
 ```
 
+### Movement helpers
+
+| Binding | Signature | Description |
+|---|---|---|
+| `vec2.move_toward` | `vec2.move_toward(from, to, max_delta) -> Vec2` | Distance-capped approach; never moves diagonally faster than `max_delta`. |
+| `vec2.damp` | `vec2.damp(from, to, rate, dt) -> Vec2` | Frame-rate independent exponential approach. |
+| `vec2.project` | `vec2.project(v, axis) -> Vec2` | Component of `v` along `axis`. |
+| `vec2.reject` | `vec2.reject(v, axis) -> Vec2` | Component of `v` perpendicular to `axis`. |
+| `vec2.snap` | `vec2.snap(v, step) -> Vec2` | Both components snapped to a grid. |
+| `vec2.closest_point_on_segment` | `vec2.closest_point_on_segment(p, a, b) -> Vec2` | Closest point on a segment, endpoints included. |
+
+All six accept Vec2 tables or pairs of numbers, like the rest of the module.
+
+```lua
+local ground = vec2.project(self.velocity, vec2.new(1, 0))
+local target = vec2.closest_point_on_segment(player, ledge_a, ledge_b)
+```
+
 ---
 
 ## `rand`
@@ -1888,6 +1932,19 @@ local deck = rand.shuffle({ 1, 2, 3, 4, 5 })
 local top = deck[1]
 ```
 
+### Independent streams
+
+| Binding | Signature | Description |
+|---|---|---|
+| `rand.stream` | `rand.stream(seed) -> integer` | Creates an independent seeded PRNG (handle `1..16`); the global `rand.*` sequence is untouched. |
+| `rand.stream_next` | `rand.stream_next(stream) -> number` | Next float in `[0, 1)` from that stream; `0` for an invalid handle. |
+| `rand.stream_int` | `rand.stream_int(stream, lo, hi) -> integer` | Inclusive integer from that stream. |
+
+```lua
+self.loot_rng = rand.stream(1234)
+local roll = rand.stream_next(self.loot_rng)   -- weather rolls did not move
+```
+
 ---
 
 ## `noise`
@@ -1979,6 +2036,26 @@ local h = noise.fbm(px * 0.01, py * 0.01, 5)
 ```lua
 -- mountain silhouettes instead of rolling noise
 local ridge = noise.ridged(px * 0.01, py * 0.01, 6)
+```
+
+### Extended toolkit
+
+| Binding | Signature | Description |
+|---|---|---|
+| `noise.value_1d` | `noise.value_1d(x, seed?) -> number` | 1D value noise in `[-1, 1]`. |
+| `noise.cellular` | `noise.cellular(x, y, seed?) -> number` | Worley distance in `[0, 1]`; `1 - it` gives cell cracks. |
+| `noise.turbulence` | `noise.turbulence(x, y, octaves, basis, seed?) -> number` | Folded absolute octaves, in `[-1, 1]`. |
+| `noise.domain_warp` | `noise.domain_warp(x, y, strength, basis, seed?) -> number` | Samples a base noise after displacing the position by another field. |
+| `noise.fbm_tuned` | `noise.fbm_tuned(x, y, octaves, basis, lacunarity, gain, seed?) -> number` | `fbm` with explicit multipliers (clamped). |
+| `noise.range01` | `noise.range01(v) -> number` | Maps `[-1, 1]` to `[0, 1]`. |
+
+`basis` is `"value"`, `"perlin"` or `"simplex"`. Every function is a pure
+function of `(seed, x, y)` and an optional trailing per-call seed, so a level
+regenerates identically.
+
+```lua
+local river = noise.domain_warp(px * 0.01, py * 0.01, 3, "simplex")
+local cracked = 1 - noise.cellular(px * 0.05, py * 0.05)
 ```
 
 ---
@@ -2429,6 +2506,86 @@ if input.is_action_pressed("jump") and not actor.is_awake(self) then
   actor.apply_impulse(self, 0, -self.jump_impulse)
 end
 ```
+
+### Force, torque and query additions
+
+| Binding | Signature | Description |
+|---|---|---|
+| `actor.apply_impulse_at` | `actor.apply_impulse_at(self, ix, iy, px, py)` | Impulse at a world point; can spin the actor. |
+| `actor.apply_force` | `actor.apply_force(self, fx, fy)` | Force at the centre for ONE step; call each update for thrust. |
+| `actor.apply_force_at` | `actor.apply_force_at(self, fx, fy, px, py)` | Force at a world point; off-centre forces produce torque. |
+| `actor.apply_torque` | `actor.apply_torque(self, torque)` | Torque for ONE step; positive is clockwise on screen. |
+| `actor.get/set_angular_velocity` | `(self) -> number` / `(self, radians)` | Angular velocity, read from / written through the component. |
+| `actor.get_gravity_scale` | `actor.get_gravity_scale(self) -> number` | The counterpart of `set_gravity_scale`. |
+| `actor.get_mass` | `actor.get_mass(self) -> number` | Solver mass, for scaling a force by the body pushed. |
+| `physics.cast_ray_all` | `(x1, y1, x2, y2) -> count, hit...` | Every hit on a segment as `{t, x, y, nx, ny}`; capped at 64 and allocates one table per hit. Use `cast_ray` in a frame loop. |
+| `physics.overlap_circle` | `(cx, cy, radius, mask?) -> count, actor...` | Exact circular overlap, unlike the ray-grid `overlap_rect`. |
+
+All actor force calls are QUEUED: `System.pushDown` writes the component's
+velocity first, then applies them, so an immediate solver call would be erased
+before the next fixed step.
+
+The `collision` signal also carries `point_x`, `point_y`, `normal_x` and
+`normal_y` for hit events. The normal points **from the listening actor toward
+the other body** on either side of the pair; begin/end transitions carry zeros
+because Box2D does not publish geometry for them.
+
+```lua
+local n, a = physics.overlap_circle(px, py, 48)
+local count, first = physics.cast_ray_all(px, py, tx, ty)
+actor.apply_force(self, 0, -actor.get_mass(self) * 1200)
+```
+
+---
+
+### `actor.get_physics(self) -> number, number, number, boolean, boolean`
+
+| | |
+|---|---|
+| **Signature** | `actor.get_physics(self) -> g, linear_damping, angular_damping, fixed_rotation, bullet` |
+| **Parameters** | `self` — `Actor` |
+| **Returns** | The five live physics options of this actor |
+| **Description** | One read instead of five calls. The values are the component's, which `System.pushDown` syncs into the solver on the next step. |
+
+### `actor.set_gravity_scale(self, scale)`
+
+| | |
+|---|---|
+| **Signature** | `actor.set_gravity_scale(self, scale)` |
+| **Parameters** | `self` — `Actor`; `scale` — `number`, 0..10 |
+| **Description** | Per-actor gravity. 0 floats, 1 is the world default. Written only when changed, so a sleeping pile stays asleep. |
+
+### `actor.set_damping(self, linear, angular)`
+
+| | |
+|---|---|
+| **Signature** | `actor.set_damping(self, linear, angular)` |
+| **Parameters** | `self` — `Actor`; `linear`, `angular` — `number`, 0..100 |
+| **Description** | Air/water drag and spin drag. These used to be creation-time-only; they now reach a live body. |
+
+### `actor.set_fixed_rotation(self, enabled)`
+
+| | |
+|---|---|
+| **Signature** | `actor.set_fixed_rotation(self, enabled)` |
+| **Parameters** | `self` — `Actor`; `enabled` — `boolean` |
+| **Description** | Lock or unlock rotation at runtime — a character that must not tip over. |
+
+### `actor.set_bullet(self, enabled)`
+
+| | |
+|---|---|
+| **Signature** | `actor.set_bullet(self, enabled)` |
+| **Parameters** | `self` — `Actor`; `enabled` — `boolean` |
+| **Description** | Continuous collision for fast projectiles so they cannot tunnel through thin walls. |
+
+### `actor.set_awake(self, awake)`
+
+| | |
+|---|---|
+| **Signature** | `actor.set_awake(self, awake)` |
+| **Parameters** | `self` — `Actor`; `awake` — `boolean` |
+| **Description** | Wake or sleep a body. Sleep lives in the solver, so this one bypasses the component. |
 
 ---
 

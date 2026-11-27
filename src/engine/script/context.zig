@@ -248,6 +248,9 @@ pub const RenderStats = struct {
     hidden: u32 = 0,
 };
 
+/// How many independent `rand.stream` generators a VM can hold at once.
+pub const max_rand_streams: usize = 16;
+
 /// The shared engine state shared by all Lua bindings. One per runtime; tests build
 /// their own. It borrows `world` (does not own it): the runtime owns the World
 /// and the Vm, and this struct is the bridge between them for script calls.
@@ -259,6 +262,13 @@ pub const Context = struct {
     /// a test, say) never share a sequence, and so `save/load` has exactly one
     /// place to snapshot it for determinism (spec §6).
     rng: core_random.Rng,
+    /// Independent, explicitly seeded streams for subsystems that must not
+    /// disturb the global `rand.*` sequence (one actor's loot roll must not
+    /// change the weather's). Fixed size and no allocation: a script that asks
+    /// for a 17th stream overwrites the oldest one, which is reported by the
+    /// handle wrapping around rather than by a hidden allocation.
+    streams: [max_rand_streams]core_random.Rng = @splat(.{ .state = 0, .inc = 0 }),
+    next_stream: u8 = 0,
     /// The default seed for the `noise.*` functions. Per-call, not per-Context:
     /// two subsystems wanting different noise fields pass their own seed, so
     /// terrain height does not move when the cloud layer is re-seeded.

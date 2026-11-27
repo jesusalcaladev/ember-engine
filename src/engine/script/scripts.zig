@@ -124,9 +124,11 @@ pub const Scripts = struct {
     }
 
     /// Hot-reloads by name (what the editor's "reload script" action calls).
-    pub fn reload(self: *Scripts, name: []const u8, source: []const u8) Error!void {
-        const id = self.by_name.get(name) orelse return self.loadNew(name, source) catch return error.LoadFailed;
-        try self.reloadById(id, source);
+    pub fn reload(self: *Scripts, name: []const u8, source: []const u8) Error!ScriptId {
+        // Reload only a name that was actually mounted: creating a prototype
+        // for a typo here would leave a live script nobody can address.
+        const id = self.by_name.get(name) orelse return error.LoadFailed;
+        return self.reloadById(id, source);
     }
 
     /// Compiles `source` as a chunk, runs it, refs the returned prototype table

@@ -77,6 +77,23 @@ pub const Return = struct {
     doc: []const u8 = "",
 };
 
+/// A documented numeric constant exposed as a field of a module table.
+///
+/// Constants are NOT bindings: they have no C function, no context upvalue and
+/// no arguments. They need their own registry so the same mechanical gate that
+/// forbids an undocumented function also forbids a `math.pi` that exists in
+/// the stubs but not in the VM (or the other way round).
+pub const Constant = struct {
+    name: []const u8,
+    module: []const u8,
+    /// The exact Lua literal, written verbatim into the generated stubs.
+    literal: []const u8,
+    /// The value pushed into the module table at registration time.
+    value: f64,
+    summary: []const u8,
+    example: []const u8,
+};
+
 /// One documented binding. `name` is the fully-qualified Lua name
 /// (`"actor.get_position"`, `"math.clamp"`); `module` groups it for the stubs
 /// and the docs index.
@@ -575,6 +592,25 @@ pub const bindings = [_]Binding{
         },
         .example =
         \\local n, a, b = physics.overlap_rect(mx, my, 80, 80)
+        ,
+    },
+    .{
+        .name = "physics.overlap_circle",
+        .module = "physics",
+        .signature = "physics.overlap_circle(cx, cy, radius, mask?) -> integer, actor...",
+        .summary = "Every actor overlapping a circle. Exact (unlike the ray-grid `overlap_rect`): the right query for an explosion radius, a pickup area or a small click target. The optional fourth argument is a LAYER mask.",
+        .params = &.{
+            .{ .name = "cx", .kind = .number, .doc = "circle centre x" },
+            .{ .name = "cy", .kind = .number, .doc = "circle centre y" },
+            .{ .name = "radius", .kind = .number, .doc = "circle radius" },
+            .{ .name = "mask", .kind = .number, .doc = "optional: a layer mask" },
+        },
+        .returns = &.{
+            .{ .kind = .integer, .doc = "how many actors were found" },
+            .{ .kind = .actor, .doc = "each one, as varargs" },
+        },
+        .example =
+        \\local n, a, b = physics.overlap_circle(px, py, 48)
         ,
     },
     .{
@@ -1222,6 +1258,35 @@ pub const bindings = [_]Binding{
         },
         .example =
         \\\sprite.set_shape(self, 1)
+        ,
+    },
+    .{
+        .name = "sprite.set_pivot",
+        .module = "sprite",
+        .signature = "sprite.set_pivot(self, x, y)",
+        .summary = "Which point of the sprite sits on the entity's Transform: 0,0 top-left, 1,1 bottom-right, 0.5,0.5 centred. Physics and occluders stay on the Transform.",
+        .params = &.{
+            .{ .name = "self", .kind = .actor },
+            .{ .name = "x", .kind = .number, .doc = "0..1 across the sprite" },
+            .{ .name = "y", .kind = .number, .doc = "0..1 down the sprite" },
+        },
+        .returns = &.{},
+        .example =
+        \\sprite.set_pivot(self, 0.5, 1)  -- stand on the feet
+        ,
+    },
+    .{
+        .name = "sprite.get_pivot",
+        .module = "sprite",
+        .signature = "sprite.get_pivot(self) -> number, number",
+        .summary = "The pivot this sprite draws around, as `x, y` in 0..1.",
+        .params = &.{.{ .name = "self", .kind = .actor }},
+        .returns = &.{
+            .{ .kind = .number, .doc = "0..1 across the sprite" },
+            .{ .kind = .number, .doc = "0..1 down the sprite" },
+        },
+        .example =
+        \\local px, py = sprite.get_pivot(self)
         ,
     },
     .{
@@ -3664,6 +3729,94 @@ pub const bindings = [_]Binding{
         ,
     },
     .{
+        .name = "actor.get_physics",
+        .module = "actor",
+        .signature = "actor.get_physics(self) -> number, number, number, boolean, boolean",
+        .summary = "Every live physics option of this actor in one call: gravity scale, linear damping, angular damping, fixed rotation, bullet.",
+        .params = &.{.{ .name = "self", .kind = .actor }},
+        .returns = &.{
+            .{ .kind = .number, .doc = "gravity scale" },
+            .{ .kind = .number, .doc = "linear damping" },
+            .{ .kind = .number, .doc = "angular damping" },
+            .{ .kind = .boolean, .doc = "rotation locked" },
+            .{ .kind = .boolean, .doc = "continuous collision" },
+        },
+        .example =
+        \\local g, ld, ad, locked, bullet = actor.get_physics(self)
+        ,
+    },
+    .{
+        .name = "actor.set_gravity_scale",
+        .module = "actor",
+        .signature = "actor.set_gravity_scale(self, scale)",
+        .summary = "Per-actor gravity. 0 floats, 1 is the world default, 2 falls twice as fast. Synced to the solver only when it changes, so a sleeping pile stays asleep.",
+        .params = &.{
+            .{ .name = "self", .kind = .actor },
+            .{ .name = "scale", .kind = .number, .doc = "0..10" },
+        },
+        .returns = &.{},
+        .example =
+        \\actor.set_gravity_scale(self, 0.4)  -- slow, floaty jump
+        ,
+    },
+    .{
+        .name = "actor.set_damping",
+        .module = "actor",
+        .signature = "actor.set_damping(self, linear, angular)",
+        .summary = "Air/water drag and spin drag. Unlike creation-time-only fields, these reach a live body on the next physics sync.",
+        .params = &.{
+            .{ .name = "self", .kind = .actor },
+            .{ .name = "linear", .kind = .number, .doc = "0..100" },
+            .{ .name = "angular", .kind = .number, .doc = "0..100" },
+        },
+        .returns = &.{},
+        .example =
+        \\actor.set_damping(self, 2.5, 8)  -- underwater feel
+        ,
+    },
+    .{
+        .name = "actor.set_fixed_rotation",
+        .module = "actor",
+        .signature = "actor.set_fixed_rotation(self, enabled)",
+        .summary = "Lock or unlock this body's rotation at runtime — a character that must not tip over.",
+        .params = &.{
+            .{ .name = "self", .kind = .actor },
+            .{ .name = "enabled", .kind = .boolean },
+        },
+        .returns = &.{},
+        .example =
+        \\actor.set_fixed_rotation(self, true)
+        ,
+    },
+    .{
+        .name = "actor.set_bullet",
+        .module = "actor",
+        .signature = "actor.set_bullet(self, enabled)",
+        .summary = "Continuous collision for a fast actor, so it cannot tunnel through a thin wall.",
+        .params = &.{
+            .{ .name = "self", .kind = .actor },
+            .{ .name = "enabled", .kind = .boolean },
+        },
+        .returns = &.{},
+        .example =
+        \\actor.set_bullet(self, true)  -- a projectile
+        ,
+    },
+    .{
+        .name = "actor.set_awake",
+        .module = "actor",
+        .signature = "actor.set_awake(self, awake)",
+        .summary = "Wake or sleep a body. Sleep state lives in the solver, not in the component, so this is the one physics option that takes no component field.",
+        .params = &.{
+            .{ .name = "self", .kind = .actor },
+            .{ .name = "awake", .kind = .boolean },
+        },
+        .returns = &.{},
+        .example =
+        \\actor.set_awake(self, true)  -- a sleeping enemy heard the player
+        ,
+    },
+    .{
         .name = "actor.get_linear_velocity",
         .module = "actor",
         .signature = "actor.get_linear_velocity(self) -> number, number",
@@ -3693,6 +3846,119 @@ pub const bindings = [_]Binding{
         \\if input.is_action_pressed("jump") and self.on_floor then
         \\  actor.apply_impulse(self, 0, -self.jump_impulse)
         \\end
+        ,
+    },
+    .{
+        .name = "actor.apply_impulse_at",
+        .module = "actor",
+        .signature = "actor.apply_impulse_at(self, ix, iy, px, py)",
+        .summary = "An impulse at a world point: it can spin the actor as well as move it.",
+        .params = &.{
+            .{ .name = "self", .kind = .actor },
+            .{ .name = "ix", .kind = .number, .doc = "impulse x" },
+            .{ .name = "iy", .kind = .number, .doc = "impulse y" },
+            .{ .name = "px", .kind = .number, .doc = "world x of the point of application" },
+            .{ .name = "py", .kind = .number, .doc = "world y of the point of application" },
+        },
+        .returns = &.{},
+        .example =
+        \\local px, py = actor.get_position(self)
+        \\actor.apply_impulse_at(self, 0, -8, px + 4, py)
+        ,
+    },
+    .{
+        .name = "actor.apply_force",
+        .module = "actor",
+        .signature = "actor.apply_force(self, fx, fy)",
+        .summary = "A force at the centre of mass for ONE fixed step; call every update for sustained thrust.",
+        .params = &.{
+            .{ .name = "self", .kind = .actor },
+            .{ .name = "fx", .kind = .number, .doc = "force x" },
+            .{ .name = "fy", .kind = .number, .doc = "force y" },
+        },
+        .returns = &.{},
+        .example =
+        \\actor.apply_force(self, 0, -actor.get_mass(self) * 1200)
+        ,
+    },
+    .{
+        .name = "actor.apply_force_at",
+        .module = "actor",
+        .signature = "actor.apply_force_at(self, fx, fy, px, py)",
+        .summary = "A force at a world point for ONE fixed step; off-centre forces produce torque.",
+        .params = &.{
+            .{ .name = "self", .kind = .actor },
+            .{ .name = "fx", .kind = .number, .doc = "force x" },
+            .{ .name = "fy", .kind = .number, .doc = "force y" },
+            .{ .name = "px", .kind = .number, .doc = "world x of the application point" },
+            .{ .name = "py", .kind = .number, .doc = "world y of the application point" },
+        },
+        .returns = &.{},
+        .example =
+        \\local x, y = actor.get_position(self)
+        \\actor.apply_force_at(self, 200, 0, x, y + 8)
+        ,
+    },
+    .{
+        .name = "actor.apply_torque",
+        .module = "actor",
+        .signature = "actor.apply_torque(self, torque)",
+        .summary = "Applies torque for ONE fixed step; positive turns clockwise on screen.",
+        .params = &.{
+            .{ .name = "self", .kind = .actor },
+            .{ .name = "torque", .kind = .number, .doc = "torque about the centre of mass" },
+        },
+        .returns = &.{},
+        .example =
+        \\actor.apply_torque(self, self.spin * dt)
+        ,
+    },
+    .{
+        .name = "actor.get_angular_velocity",
+        .module = "actor",
+        .signature = "actor.get_angular_velocity(self) -> number",
+        .summary = "Angular velocity in radians per second, read from the solver after the last step.",
+        .params = &.{.{ .name = "self", .kind = .actor }},
+        .returns = &.{.{ .kind = .number, .doc = "radians per second" }},
+        .example =
+        \\if math.abs(actor.get_angular_velocity(self)) < 0.01 then self.spinning = false end
+        ,
+    },
+    .{
+        .name = "actor.set_angular_velocity",
+        .module = "actor",
+        .signature = "actor.set_angular_velocity(self, radians)",
+        .summary = "Sets angular velocity through the component, so the next step keeps it.",
+        .params = &.{
+            .{ .name = "self", .kind = .actor },
+            .{ .name = "radians", .kind = .number, .doc = "angular velocity in radians per second" },
+        },
+        .returns = &.{},
+        .example =
+        \\actor.set_angular_velocity(self, math.tau * 2)
+        ,
+    },
+    .{
+        .name = "actor.get_gravity_scale",
+        .module = "actor",
+        .signature = "actor.get_gravity_scale(self) -> number",
+        .summary = "Reads the actor's gravity scale (0 floats, 1 is normal).",
+        .params = &.{.{ .name = "self", .kind = .actor }},
+        .returns = &.{.{ .kind = .number, .doc = "gravity scale" }},
+        .example =
+        \\if actor.get_gravity_scale(self) == 0 then self.floating = true end
+        ,
+    },
+    .{
+        .name = "actor.get_mass",
+        .module = "actor",
+        .signature = "actor.get_mass(self) -> number",
+        .summary = "The solver's mass, so a script can scale a force by the body it pushes.",
+        .params = &.{.{ .name = "self", .kind = .actor }},
+        .returns = &.{.{ .kind = .number, .doc = "mass in engine units" }},
+        .example =
+        \\local push = actor.get_mass(self) * 20
+        \\actor.apply_force(self, push, 0)
         ,
     },
     .{
@@ -4051,6 +4317,175 @@ pub const bindings = [_]Binding{
         ,
     },
 
+    .{
+        .name = "math.tan",
+        .module = "math",
+        .signature = "math.tan(radians) -> number",
+        .summary = "Tangent of an angle in radians.",
+        .params = &.{.{ .name = "radians", .kind = .number, .doc = "angle in radians" }},
+        .returns = &.{.{ .kind = .number, .doc = "tan(radians)" }},
+        .example =
+        \\local slope = math.tan(actor.get_rotation(self))
+        ,
+    },
+    .{
+        .name = "math.asin",
+        .module = "math",
+        .signature = "math.asin(v) -> number",
+        .summary = "Inverse sine in radians. Input is clamped to [-1, 1], so float drift never yields NaN.",
+        .params = &.{.{ .name = "v", .kind = .number, .doc = "sine value, normally in [-1, 1]" }},
+        .returns = &.{.{ .kind = .number, .doc = "angle in [-π/2, π/2]" }},
+        .example =
+        \\local angle = math.asin(math.clamp(dot, -1, 1))
+        ,
+    },
+    .{
+        .name = "math.acos",
+        .module = "math",
+        .signature = "math.acos(v) -> number",
+        .summary = "Inverse cosine in radians. Input is clamped to [-1, 1].",
+        .params = &.{.{ .name = "v", .kind = .number, .doc = "cosine value, normally in [-1, 1]" }},
+        .returns = &.{.{ .kind = .number, .doc = "angle in [0, π]" }},
+        .example =
+        \\local angle = math.acos(vec2.dot(a, b) / (vec2.length(a) * vec2.length(b)))
+        ,
+    },
+    .{
+        .name = "math.atan",
+        .module = "math",
+        .signature = "math.atan(v) -> number",
+        .summary = "Inverse tangent in radians. For a direction use `math.atan2(y, x)` instead.",
+        .params = &.{.{ .name = "v", .kind = .number, .doc = "tangent value" }},
+        .returns = &.{.{ .kind = .number, .doc = "angle in [-π/2, π/2]" }},
+        .example =
+        \\local lean = math.atan(self.vx / self.speed)
+        ,
+    },
+    .{
+        .name = "math.angle_delta",
+        .module = "math",
+        .signature = "math.angle_delta(from, to) -> number",
+        .summary = "Signed shortest turn between two angles, in [-π, π). 359°→1° is +2°, not -358°.",
+        .params = &.{
+            .{ .name = "from", .kind = .number, .doc = "starting angle in radians" },
+            .{ .name = "to", .kind = .number, .doc = "target angle in radians" },
+        },
+        .returns = &.{.{ .kind = .number, .doc = "the shortest signed difference in radians" }},
+        .example =
+        \\local turn = math.angle_delta(actor.get_rotation(self), target_angle)
+        ,
+    },
+    .{
+        .name = "math.lerp_angle",
+        .module = "math",
+        .signature = "math.lerp_angle(from, to, t) -> number",
+        .summary = "Interpolates angles along the shortest arc, normalised to [-π, π).",
+        .params = &.{
+            .{ .name = "from", .kind = .number, .doc = "starting angle in radians" },
+            .{ .name = "to", .kind = .number, .doc = "target angle in radians" },
+            .{ .name = "t", .kind = .number, .doc = "0..1 progress" },
+        },
+        .returns = &.{.{ .kind = .number, .doc = "the interpolated angle" }},
+        .example =
+        \\actor.set_rotation(self, math.lerp_angle(actor.get_rotation(self), target, 0.1))
+        ,
+    },
+    .{
+        .name = "math.approach_angle",
+        .module = "math",
+        .signature = "math.approach_angle(from, to, max_delta) -> number",
+        .summary = "Moves an angle toward another by at most `max_delta` radians, the angular `move_toward`.",
+        .params = &.{
+            .{ .name = "from", .kind = .number, .doc = "current angle in radians" },
+            .{ .name = "to", .kind = .number, .doc = "target angle in radians" },
+            .{ .name = "max_delta", .kind = .number, .doc = "largest turn in radians this step" },
+        },
+        .returns = &.{.{ .kind = .number, .doc = "the new angle" }},
+        .example =
+        \\local r = math.approach_angle(actor.get_rotation(self), target, 4 * dt)
+        ,
+    },
+    .{
+        .name = "math.snap",
+        .module = "math",
+        .signature = "math.snap(v, step) -> number",
+        .summary = "Rounds to the nearest multiple of `step`. A non-positive step is a no-op.",
+        .params = &.{
+            .{ .name = "v", .kind = .number, .doc = "value to snap" },
+            .{ .name = "step", .kind = .number, .doc = "grid size" },
+        },
+        .returns = &.{.{ .kind = .number, .doc = "the snapped value" }},
+        .example =
+        \\local gx = math.snap(x, 16)
+        ,
+    },
+    .{
+        .name = "math.inverse_smoothstep",
+        .module = "math",
+        .signature = "math.inverse_smoothstep(edge0, edge1, v) -> number",
+        .summary = "Inverse of `smoothstep`: the `t` that produced an eased value.",
+        .params = &.{
+            .{ .name = "edge0", .kind = .number, .doc = "lower edge" },
+            .{ .name = "edge1", .kind = .number, .doc = "upper edge" },
+            .{ .name = "v", .kind = .number, .doc = "eased value in [0, 1]" },
+        },
+        .returns = &.{.{ .kind = .number, .doc = "the original progress in [0, 1]" }},
+        .example =
+        \\local t = math.inverse_smoothstep(0, 1, self.eased)
+        ,
+    },
+    .{
+        .name = "math.remap_clamped",
+        .module = "math",
+        .signature = "math.remap_clamped(v, in_lo, in_hi, out_lo, out_hi) -> number",
+        .summary = "`remap` with the result clamped to the output range — safe for bar fills and colour channels.",
+        .params = &.{
+            .{ .name = "v", .kind = .number, .doc = "value to map" },
+            .{ .name = "in_lo", .kind = .number, .doc = "lower input bound" },
+            .{ .name = "in_hi", .kind = .number, .doc = "upper input bound" },
+            .{ .name = "out_lo", .kind = .number, .doc = "lower output bound" },
+            .{ .name = "out_hi", .kind = .number, .doc = "upper output bound" },
+        },
+        .returns = &.{.{ .kind = .number, .doc = "the mapped, clamped value" }},
+        .example =
+        \\local fill = math.remap_clamped(hp, 0, 100, 0, 1)
+        ,
+    },
+    .{
+        .name = "math.bezier3",
+        .module = "math",
+        .signature = "math.bezier3(p0, p1, p2, p3, t) -> number",
+        .summary = "Cubic Bézier in one dimension, from p0 to p3 through control points p1 and p2.",
+        .params = &.{
+            .{ .name = "p0", .kind = .number, .doc = "start value" },
+            .{ .name = "p1", .kind = .number, .doc = "first control point" },
+            .{ .name = "p2", .kind = .number, .doc = "second control point" },
+            .{ .name = "p3", .kind = .number, .doc = "end value" },
+            .{ .name = "t", .kind = .number, .doc = "0..1 progress" },
+        },
+        .returns = &.{.{ .kind = .number, .doc = "the value on the curve" }},
+        .example =
+        \\local y = math.bezier3(0, 0, 100, 100, self.t)
+        ,
+    },
+    .{
+        .name = "math.catmull_rom",
+        .module = "math",
+        .signature = "math.catmull_rom(p0, p1, p2, p3, t) -> number",
+        .summary = "Catmull-Rom spline through p1 and p2, with p0/p3 supplying the tangents.",
+        .params = &.{
+            .{ .name = "p0", .kind = .number, .doc = "point before the segment" },
+            .{ .name = "p1", .kind = .number, .doc = "segment start" },
+            .{ .name = "p2", .kind = .number, .doc = "segment end" },
+            .{ .name = "p3", .kind = .number, .doc = "point after the segment" },
+            .{ .name = "t", .kind = .number, .doc = "0..1 progress between p1 and p2" },
+        },
+        .returns = &.{.{ .kind = .number, .doc = "the interpolated value" }},
+        .example =
+        \\local cam_y = math.catmull_rom(p0, p1, p2, p3, self.t)
+        ,
+    },
+
     // ── vec2: the spatial set ──────────────────────────────────────────────
     .{
         .name = "vec2.new",
@@ -4310,6 +4745,94 @@ pub const bindings = [_]Binding{
         \\local muzzle = vec2.from_angle(actor.get_rotation(self))
         ,
     },
+    .{
+        .name = "vec2.move_toward",
+        .module = "vec2",
+        .signature = "vec2.move_toward(from, to, max_delta) -> Vec2",
+        .summary = "Moves one point toward another by at most `max_delta` along the straight line.",
+        .params = &.{
+            .{ .name = "from", .kind = .vec2, .doc = "current point" },
+            .{ .name = "to", .kind = .vec2, .doc = "target point" },
+            .{ .name = "max_delta", .kind = .number, .doc = "maximum distance this step" },
+        },
+        .returns = &.{.{ .kind = .vec2, .doc = "the new point" }},
+        .example =
+        \\local p = vec2.move_toward(vec2.new(self.x, self.y), target, speed * dt)
+        ,
+    },
+    .{
+        .name = "vec2.damp",
+        .module = "vec2",
+        .signature = "vec2.damp(from, to, rate, dt) -> Vec2",
+        .summary = "Frame-rate independent exponential approach, component by component.",
+        .params = &.{
+            .{ .name = "from", .kind = .vec2, .doc = "current value" },
+            .{ .name = "to", .kind = .vec2, .doc = "target value" },
+            .{ .name = "rate", .kind = .number, .doc = "smoothing rate; larger is faster" },
+            .{ .name = "dt", .kind = .number, .doc = "delta time in seconds" },
+        },
+        .returns = &.{.{ .kind = .vec2, .doc = "the smoothed value" }},
+        .example =
+        \\self.pos = vec2.damp(self.pos, target, 8, dt)
+        ,
+    },
+    .{
+        .name = "vec2.project",
+        .module = "vec2",
+        .signature = "vec2.project(v, axis) -> Vec2",
+        .summary = "The part of `v` that lies along `axis`. A zero axis maps to the zero vector.",
+        .params = &.{
+            .{ .name = "v", .kind = .vec2, .doc = "vector to project" },
+            .{ .name = "axis", .kind = .vec2, .doc = "direction to project onto" },
+        },
+        .returns = &.{.{ .kind = .vec2, .doc = "the projected vector" }},
+        .example =
+        \\local ground_speed = vec2.project(self.vel, vec2.new(1, 0))
+        ,
+    },
+    .{
+        .name = "vec2.reject",
+        .module = "vec2",
+        .signature = "vec2.reject(v, axis) -> Vec2",
+        .summary = "The part of `v` perpendicular to `axis`: `v - vec2.project(v, axis)`.",
+        .params = &.{
+            .{ .name = "v", .kind = .vec2, .doc = "vector to split" },
+            .{ .name = "axis", .kind = .vec2, .doc = "direction to remove" },
+        },
+        .returns = &.{.{ .kind = .vec2, .doc = "the perpendicular component" }},
+        .example =
+        \\local sideways = vec2.reject(self.vel, wall_normal)
+        ,
+    },
+    .{
+        .name = "vec2.snap",
+        .module = "vec2",
+        .signature = "vec2.snap(v, step) -> Vec2",
+        .summary = "Snaps both components to the nearest multiple of `step`.",
+        .params = &.{
+            .{ .name = "v", .kind = .vec2, .doc = "point to snap" },
+            .{ .name = "step", .kind = .number, .doc = "grid size" },
+        },
+        .returns = &.{.{ .kind = .vec2, .doc = "the snapped point" }},
+        .example =
+        \\local cell = vec2.snap(actor.get_position(self), 16)
+        ,
+    },
+    .{
+        .name = "vec2.closest_point_on_segment",
+        .module = "vec2",
+        .signature = "vec2.closest_point_on_segment(p, a, b) -> Vec2",
+        .summary = "Closest point to `p` on the segment a→b, including its endpoints.",
+        .params = &.{
+            .{ .name = "p", .kind = .vec2, .doc = "query point" },
+            .{ .name = "a", .kind = .vec2, .doc = "segment start" },
+            .{ .name = "b", .kind = .vec2, .doc = "segment end" },
+        },
+        .returns = &.{.{ .kind = .vec2, .doc = "the closest point on the segment" }},
+        .example =
+        \\local foot = vec2.closest_point_on_segment(player, ledge_a, ledge_b)
+        ,
+    },
 
     // ── rand: deterministic randomness (M4.5) ─────────────────────────────
     // One sequence per runtime, restarted by `rand.seed`. Same seed, same draws,
@@ -4438,6 +4961,43 @@ pub const bindings = [_]Binding{
         \\local top = deck[1]
         ,
     },
+    .{
+        .name = "rand.stream",
+        .module = "rand",
+        .signature = "rand.stream(seed) -> integer",
+        .summary = "Creates an independent seeded PRNG and returns its handle (1..16). It does not touch the global `rand.*` sequence.",
+        .params = &.{.{ .name = "seed", .kind = .integer, .doc = "seed for this independent stream" }},
+        .returns = &.{.{ .kind = .integer, .doc = "stream handle, or 0 when none could be created" }},
+        .example =
+        \\self.loot_rng = rand.stream(1234)
+        ,
+    },
+    .{
+        .name = "rand.stream_next",
+        .module = "rand",
+        .signature = "rand.stream_next(stream) -> number",
+        .summary = "Draws the next float in [0, 1) from an independent stream.",
+        .params = &.{.{ .name = "stream", .kind = .integer, .doc = "handle returned by rand.stream" }},
+        .returns = &.{.{ .kind = .number, .doc = "a float in [0, 1); 0 for an invalid handle" }},
+        .example =
+        \\local roll = rand.stream_next(self.loot_rng)
+        ,
+    },
+    .{
+        .name = "rand.stream_int",
+        .module = "rand",
+        .signature = "rand.stream_int(stream, lo, hi) -> integer",
+        .summary = "Draws an inclusive integer from an independent stream.",
+        .params = &.{
+            .{ .name = "stream", .kind = .integer, .doc = "handle returned by rand.stream" },
+            .{ .name = "lo", .kind = .integer, .doc = "inclusive lower bound" },
+            .{ .name = "hi", .kind = .integer, .doc = "inclusive upper bound" },
+        },
+        .returns = &.{.{ .kind = .integer, .doc = "a uniformly drawn integer in [lo, hi]" }},
+        .example =
+        \\local damage = rand.stream_int(self.loot_rng, 5, 12)
+        ,
+    },
 
     // ── noise: procedural noise (M4.5) ────────────────────────────────────
     // Stateless per call: the seed is an argument, so terrain height and cloud
@@ -4528,6 +5088,99 @@ pub const bindings = [_]Binding{
         .example =
         \\-- mountain silhouettes instead of rolling noise
         \\local ridge = noise.ridged(px * 0.01, py * 0.01, 6)
+        ,
+    },
+    .{
+        .name = "noise.value_1d",
+        .module = "noise",
+        .signature = "noise.value_1d(x, seed?) -> number",
+        .summary = "1D value noise in [-1, 1], for a value that varies along one axis.",
+        .params = &.{
+            .{ .name = "x", .kind = .number, .doc = "sample position" },
+            .{ .name = "seed", .kind = .integer, .default = "nil", .doc = "optional per-call seed; defaults to the field's seed" },
+        },
+        .returns = &.{.{ .kind = .number, .doc = "noise in [-1, 1]" }},
+        .example =
+        \\local water = noise.value_1d(self.t * 0.5) * 8
+        ,
+    },
+    .{
+        .name = "noise.cellular",
+        .module = "noise",
+        .signature = "noise.cellular(x, y, seed?) -> number",
+        .summary = "Worley/cellular noise: normalised distance to the nearest feature point, in [0, 1].",
+        .params = &.{
+            .{ .name = "x", .kind = .number, .doc = "sample x" },
+            .{ .name = "y", .kind = .number, .doc = "sample y" },
+            .{ .name = "seed", .kind = .integer, .default = "nil", .doc = "optional per-call seed" },
+        },
+        .returns = &.{.{ .kind = .number, .doc = "distance in [0, 1]; 1 - it gives cracked-cell edges" }},
+        .example =
+        \\local cells = 1 - noise.cellular(px * 0.05, py * 0.05)
+        ,
+    },
+    .{
+        .name = "noise.turbulence",
+        .module = "noise",
+        .signature = "noise.turbulence(x, y, octaves, basis, seed?) -> number",
+        .summary = "Turbulence: folded absolute octaves, billowier than fbm, returned in [-1, 1].",
+        .params = &.{
+            .{ .name = "x", .kind = .number, .doc = "sample x" },
+            .{ .name = "y", .kind = .number, .doc = "sample y" },
+            .{ .name = "octaves", .kind = .integer, .default = "4", .doc = "how many layers; clamped to 12" },
+            .{ .name = "basis", .kind = .string, .default = "\"perlin\"", .doc = "\"value\", \"perlin\" or \"simplex\"" },
+            .{ .name = "seed", .kind = .integer, .default = "nil", .doc = "optional per-call seed" },
+        },
+        .returns = &.{.{ .kind = .number, .doc = "turbulence in [-1, 1]" }},
+        .example =
+        \\local smoke = noise.turbulence(px * 0.01, py * 0.01, 5, "simplex")
+        ,
+    },
+    .{
+        .name = "noise.domain_warp",
+        .module = "noise",
+        .signature = "noise.domain_warp(x, y, strength, basis, seed?) -> number",
+        .summary = "Samples `basis` after displacing the position by another noise field (domain warping).",
+        .params = &.{
+            .{ .name = "x", .kind = .number, .doc = "sample x" },
+            .{ .name = "y", .kind = .number, .doc = "sample y" },
+            .{ .name = "strength", .kind = .number, .doc = "how far the field bends the sample position" },
+            .{ .name = "basis", .kind = .string, .default = "\"perlin\"", .doc = "base noise to sample" },
+            .{ .name = "seed", .kind = .integer, .default = "nil", .doc = "optional per-call seed" },
+        },
+        .returns = &.{.{ .kind = .number, .doc = "warped noise in [-1, 1]" }},
+        .example =
+        \\local river = noise.domain_warp(px * 0.01, py * 0.01, 3.0, "simplex")
+        ,
+    },
+    .{
+        .name = "noise.fbm_tuned",
+        .module = "noise",
+        .signature = "noise.fbm_tuned(x, y, octaves, basis, lacunarity, gain, seed?) -> number",
+        .summary = "`fbm` with explicit lacunarity and gain; both are clamped to sane ranges.",
+        .params = &.{
+            .{ .name = "x", .kind = .number, .doc = "sample x" },
+            .{ .name = "y", .kind = .number, .doc = "sample y" },
+            .{ .name = "octaves", .kind = .integer, .default = "4", .doc = "layer count, clamped to 12" },
+            .{ .name = "basis", .kind = .string, .default = "\"perlin\"", .doc = "base noise" },
+            .{ .name = "lacunarity", .kind = .number, .default = "2.0", .doc = "frequency multiplier per octave, clamped to [1, 4]" },
+            .{ .name = "gain", .kind = .number, .default = "0.5", .doc = "amplitude multiplier per octave, clamped to [0, 1]" },
+            .{ .name = "seed", .kind = .integer, .default = "nil", .doc = "optional per-call seed" },
+        },
+        .returns = &.{.{ .kind = .number, .doc = "fbm in [-1, 1]" }},
+        .example =
+        \\local fine = noise.fbm_tuned(px * 0.01, py * 0.01, 6, "perlin", 2.4, 0.4)
+        ,
+    },
+    .{
+        .name = "noise.range01",
+        .module = "noise",
+        .signature = "noise.range01(v) -> number",
+        .summary = "Maps a noise sample from [-1, 1] to [0, 1] for a blend, height or colour channel.",
+        .params = &.{.{ .name = "v", .kind = .number, .doc = "noise sample" }},
+        .returns = &.{.{ .kind = .number, .doc = "value in [0, 1]" }},
+        .example =
+        \\local height01 = noise.range01(noise.fbm(x, y, 4))
         ,
     },
 
@@ -4695,6 +5348,26 @@ pub const bindings = [_]Binding{
         \\  effects.spawn("impact", px, py)
         \\  target.take_damage(10)
         \\end
+        ,
+    },
+    .{
+        .name = "physics.cast_ray_all",
+        .module = "physics",
+        .signature = "physics.cast_ray_all(x1, y1, x2, y2) -> integer, table...",
+        .summary = "Every shape along a segment, as `{t, x, y, nx, ny}` tables. Capped at 64 hits; the count says whether it was truncated. Allocates one table per hit — use `cast_ray` in a frame loop.",
+        .params = &.{
+            .{ .name = "x1", .kind = .number, .doc = "segment start x" },
+            .{ .name = "y1", .kind = .number, .doc = "segment start y" },
+            .{ .name = "x2", .kind = .number, .doc = "segment end x" },
+            .{ .name = "y2", .kind = .number, .doc = "segment end y" },
+        },
+        .returns = &.{
+            .{ .kind = .integer, .doc = "how many hits were returned" },
+            .{ .kind = .any, .doc = "one table per hit, with t, x, y, nx, ny fields" },
+        },
+        .example =
+        \\local n, first = physics.cast_ray_all(px, py, tx, ty)
+        \\if n > 0 then log.info("first hit at t=" .. first.t) end
         ,
     },
     .{
@@ -5377,6 +6050,38 @@ pub const bindings = [_]Binding{
     },
 };
 
+// ── Numeric constants ──────────────────────────────────────────────────────
+//
+// The engine's `math` table SHADOWS Lua's own `math`. Lua 5.1 does have
+// `math.pi`, but the shadow has no such field, so a script that asks for pi
+// gets `nil` and a silent NaN. These two are the constants every 2D game
+// needs; adding one means three things, just like a binding: the registry
+// entry, the field installed on the module table, and the generated stub.
+
+pub const constants = [_]Constant{
+    .{
+        .name = "math.pi",
+        .module = "math",
+        .literal = "3.141592653589793",
+        .value = std.math.pi,
+        .summary = "The circle constant (π). The engine's `math` table shadows Lua's, which has no pi of its own.",
+        .example =
+        \\local circumference = math.tau * radius
+        \\local half_turn = math.pi
+        ,
+    },
+    .{
+        .name = "math.tau",
+        .module = "math",
+        .literal = "6.283185307179586",
+        .value = std.math.tau,
+        .summary = "One full turn in radians (2π). Prefer it over `2 * math.pi` for angles.",
+        .example =
+        \\actor.set_rotation(self, math.tau * 0.25)
+        ,
+    },
+};
+
 // ── Lookup and the registration gate ────────────────────────────────────────
 
 /// Finds a binding's metadata by its fully-qualified Lua name, or null.
@@ -5390,6 +6095,38 @@ pub fn find(name: []const u8) ?Binding {
 /// True when `name` is documented (used by the stub generator's sanity check).
 pub fn isDocumented(name: []const u8) bool {
     return find(name) != null;
+}
+
+/// Finds a constant by its fully-qualified Lua name.
+pub fn findConstant(name: []const u8) ?Constant {
+    for (constants) |c| {
+        if (std.mem.eql(u8, c.name, name)) return c;
+    }
+    return null;
+}
+
+/// The constant counterpart of `assertAllDocumented`, in both directions:
+/// a field installed in Lua but not described here is an invisible API, and
+/// a described field that nobody installs teaches a `nil` to every script.
+pub fn assertConstantsRegistered(comptime registered: []const []const u8) void {
+    inline for (registered) |name| {
+        const c = comptime findConstant(name) orelse
+            @compileError("constant '" ++ name ++ "' is registered but has no metadata entry");
+        comptime {
+            if (c.summary.len == 0 or c.example.len == 0 or c.literal.len == 0)
+                @compileError("constant '" ++ name ++ "' has empty metadata");
+        }
+    }
+    inline for (constants) |c| {
+        const registered_c = comptime blk: {
+            for (registered) |name| {
+                if (std.mem.eql(u8, c.name, name)) break :blk true;
+            }
+            break :blk false;
+        };
+        if (!registered_c)
+            @compileError("constant '" ++ c.name ++ "' has metadata but is not installed in Lua");
+    }
 }
 
 /// The "no metadata → the binding does not merge" rule, mechanically.
@@ -5481,4 +6218,16 @@ test "assertAllDocumented accepts the exact registry" {
         break :blk arr;
     };
     assertAllDocumented(&names);
+}
+
+test "the math constants are documented with a literal and an example" {
+    try std.testing.expect(findConstant("math.pi") != null);
+    try std.testing.expect(findConstant("math.tau") != null);
+    try std.testing.expect(findConstant("math.e") == null);
+    const names = comptime blk: {
+        var arr: [constants.len][]const u8 = undefined;
+        for (constants, &arr) |c, *n| n.* = c.name;
+        break :blk arr;
+    };
+    assertConstantsRegistered(&names);
 }

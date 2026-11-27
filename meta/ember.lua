@@ -177,6 +177,41 @@ function Actor:destroy() end
 ---@param vy number velocity y in units/second
 function Actor:set_linear_velocity(vx, vy) end
 
+---Every live physics option of this actor in one call: gravity scale, linear damping, angular damping, fixed rotation, bullet.
+---@param self Actor
+---@return number gravity scale
+---@return number linear damping
+---@return number angular damping
+---@return boolean rotation locked
+---@return boolean continuous collision
+function Actor:get_physics() end
+
+---Per-actor gravity. 0 floats, 1 is the world default, 2 falls twice as fast. Synced to the solver only when it changes, so a sleeping pile stays asleep.
+---@param self Actor
+---@param scale number 0..10
+function Actor:set_gravity_scale(scale) end
+
+---Air/water drag and spin drag. Unlike creation-time-only fields, these reach a live body on the next physics sync.
+---@param self Actor
+---@param linear number 0..100
+---@param angular number 0..100
+function Actor:set_damping(linear, angular) end
+
+---Lock or unlock this body's rotation at runtime — a character that must not tip over.
+---@param self Actor
+---@param enabled boolean
+function Actor:set_fixed_rotation(enabled) end
+
+---Continuous collision for a fast actor, so it cannot tunnel through a thin wall.
+---@param self Actor
+---@param enabled boolean
+function Actor:set_bullet(enabled) end
+
+---Wake or sleep a body. Sleep state lives in the solver, not in the component, so this is the one physics option that takes no component field.
+---@param self Actor
+---@param awake boolean
+function Actor:set_awake(awake) end
+
 ---The velocity the solver has for this actor, as `vx, vy`.
 ---@param self Actor
 ---@return number velocity x in units/second
@@ -188,6 +223,53 @@ function Actor:get_linear_velocity() end
 ---@param ix number impulse x (mass * units/second)
 ---@param iy number impulse y (mass * units/second)
 function Actor:apply_impulse(ix, iy) end
+
+---An impulse at a world point: it can spin the actor as well as move it.
+---@param self Actor
+---@param ix number impulse x
+---@param iy number impulse y
+---@param px number world x of the point of application
+---@param py number world y of the point of application
+function Actor:apply_impulse_at(ix, iy, px, py) end
+
+---A force at the centre of mass for ONE fixed step; call every update for sustained thrust.
+---@param self Actor
+---@param fx number force x
+---@param fy number force y
+function Actor:apply_force(fx, fy) end
+
+---A force at a world point for ONE fixed step; off-centre forces produce torque.
+---@param self Actor
+---@param fx number force x
+---@param fy number force y
+---@param px number world x of the application point
+---@param py number world y of the application point
+function Actor:apply_force_at(fx, fy, px, py) end
+
+---Applies torque for ONE fixed step; positive turns clockwise on screen.
+---@param self Actor
+---@param torque number torque about the centre of mass
+function Actor:apply_torque(torque) end
+
+---Angular velocity in radians per second, read from the solver after the last step.
+---@param self Actor
+---@return number radians per second
+function Actor:get_angular_velocity() end
+
+---Sets angular velocity through the component, so the next step keeps it.
+---@param self Actor
+---@param radians number angular velocity in radians per second
+function Actor:set_angular_velocity(radians) end
+
+---Reads the actor's gravity scale (0 floats, 1 is normal).
+---@param self Actor
+---@return number gravity scale
+function Actor:get_gravity_scale() end
+
+---The solver's mass, so a script can scale a force by the body it pushes.
+---@param self Actor
+---@return number mass in engine units
+function Actor:get_mass() end
 
 ---False once the body has stopped moving and the solver may put it to sleep.
 ---@param self Actor
@@ -265,6 +347,15 @@ function physics.set_body_enabled(self, enabled) end
 ---@return Actor each one, as varargs
 function physics.overlap_rect(cx, cy, half_w, half_h, mask) end
 
+---Every actor overlapping a circle. Exact (unlike the ray-grid `overlap_rect`): the right query for an explosion radius, a pickup area or a small click target. The optional fourth argument is a LAYER mask.
+---@param cx number circle centre x
+---@param cy number circle centre y
+---@param radius number circle radius
+---@param mask number optional: a layer mask
+---@return integer how many actors were found
+---@return Actor each one, as varargs
+function physics.overlap_circle(cx, cy, radius, mask) end
+
 ---The actor under a point, for click-to-select.
 ---@param x number point x in world units
 ---@param y number point y in world units
@@ -303,6 +394,15 @@ function physics.debug_colors(table) end
 ---@return number surface normal x (points away from the surface)
 ---@return number surface normal y
 function physics.cast_ray(x1, y1, x2, y2) end
+
+---Every shape along a segment, as `{t, x, y, nx, ny}` tables. Capped at 64 hits; the count says whether it was truncated. Allocates one table per hit — use `cast_ray` in a frame loop.
+---@param x1 number segment start x
+---@param y1 number segment start y
+---@param x2 number segment end x
+---@param y2 number segment end y
+---@return integer how many hits were returned
+---@return any one table per hit, with t, x, y, nx, ny fields
+function physics.cast_ray_all(x1, y1, x2, y2) end
 
 ---True when nothing solid blocks the segment between the two points.
 ---@param x1 number segment start x
@@ -555,6 +655,18 @@ function sprite.set_atlas(self, slot) end
 ---@param self Actor
 ---@param kind integer 0 quad, 1 circle
 function sprite.set_shape(self, kind) end
+
+---Which point of the sprite sits on the entity's Transform: 0,0 top-left, 1,1 bottom-right, 0.5,0.5 centred. Physics and occluders stay on the Transform.
+---@param self Actor
+---@param x number 0..1 across the sprite
+---@param y number 0..1 down the sprite
+function sprite.set_pivot(self, x, y) end
+
+---The pivot this sprite draws around, as `x, y` in 0..1.
+---@param self Actor
+---@return number 0..1 across the sprite
+---@return number 0..1 down the sprite
+function sprite.get_pivot(self) end
 
 ---Blending mode: 0 solid, 1 alpha, 2 additive.
 ---@param self Actor
@@ -1129,6 +1241,14 @@ function time.is_paused() end
 
 
 -- ── math ──
+---The circle constant (π). The engine's `math` table shadows Lua's, which has no pi of its own.
+---@type number
+math.pi = 3.141592653589793
+
+---One full turn in radians (2π). Prefer it over `2 * math.pi` for angles.
+---@type number
+math.tau = 6.283185307179586
+
 ---An easing curve: the SHAPE of a movement over time. `t` goes from 0 to 1 and the result is how far along the movement is. The same curves the tween uses, so a value eased by hand and a value eased by a tween look the same.
 ---@param name string "linear", "in_quad", "out_cubic", "in_out_back", "out_elastic", "out_bounce"…
 ---@param t number 0 at the start, 1 at the end
@@ -1295,6 +1415,86 @@ function math.rad_to_deg(radians) end
 ---@param tolerance number maximum acceptable difference
 ---@return boolean true when |a-b| <= tolerance
 function math.is_close(a, b, tolerance) end
+
+---Tangent of an angle in radians.
+---@param radians number angle in radians
+---@return number tan(radians)
+function math.tan(radians) end
+
+---Inverse sine in radians. Input is clamped to [-1, 1], so float drift never yields NaN.
+---@param v number sine value, normally in [-1, 1]
+---@return number angle in [-π/2, π/2]
+function math.asin(v) end
+
+---Inverse cosine in radians. Input is clamped to [-1, 1].
+---@param v number cosine value, normally in [-1, 1]
+---@return number angle in [0, π]
+function math.acos(v) end
+
+---Inverse tangent in radians. For a direction use `math.atan2(y, x)` instead.
+---@param v number tangent value
+---@return number angle in [-π/2, π/2]
+function math.atan(v) end
+
+---Signed shortest turn between two angles, in [-π, π). 359°→1° is +2°, not -358°.
+---@param from number starting angle in radians
+---@param to number target angle in radians
+---@return number the shortest signed difference in radians
+function math.angle_delta(from, to) end
+
+---Interpolates angles along the shortest arc, normalised to [-π, π).
+---@param from number starting angle in radians
+---@param to number target angle in radians
+---@param t number 0..1 progress
+---@return number the interpolated angle
+function math.lerp_angle(from, to, t) end
+
+---Moves an angle toward another by at most `max_delta` radians, the angular `move_toward`.
+---@param from number current angle in radians
+---@param to number target angle in radians
+---@param max_delta number largest turn in radians this step
+---@return number the new angle
+function math.approach_angle(from, to, max_delta) end
+
+---Rounds to the nearest multiple of `step`. A non-positive step is a no-op.
+---@param v number value to snap
+---@param step number grid size
+---@return number the snapped value
+function math.snap(v, step) end
+
+---Inverse of `smoothstep`: the `t` that produced an eased value.
+---@param edge0 number lower edge
+---@param edge1 number upper edge
+---@param v number eased value in [0, 1]
+---@return number the original progress in [0, 1]
+function math.inverse_smoothstep(edge0, edge1, v) end
+
+---`remap` with the result clamped to the output range — safe for bar fills and colour channels.
+---@param v number value to map
+---@param in_lo number lower input bound
+---@param in_hi number upper input bound
+---@param out_lo number lower output bound
+---@param out_hi number upper output bound
+---@return number the mapped, clamped value
+function math.remap_clamped(v, in_lo, in_hi, out_lo, out_hi) end
+
+---Cubic Bézier in one dimension, from p0 to p3 through control points p1 and p2.
+---@param p0 number start value
+---@param p1 number first control point
+---@param p2 number second control point
+---@param p3 number end value
+---@param t number 0..1 progress
+---@return number the value on the curve
+function math.bezier3(p0, p1, p2, p3, t) end
+
+---Catmull-Rom spline through p1 and p2, with p0/p3 supplying the tangents.
+---@param p0 number point before the segment
+---@param p1 number segment start
+---@param p2 number segment end
+---@param p3 number point after the segment
+---@param t number 0..1 progress between p1 and p2
+---@return number the interpolated value
+function math.catmull_rom(p0, p1, p2, p3, t) end
 
 
 -- ── flow ──
@@ -1727,6 +1927,46 @@ function vec2.reflect(d, n) end
 ---@return Vec2 a unit vector pointing at the given angle
 function vec2.from_angle(radians) end
 
+---Moves one point toward another by at most `max_delta` along the straight line.
+---@param from Vec2 current point
+---@param to Vec2 target point
+---@param max_delta number maximum distance this step
+---@return Vec2 the new point
+function vec2.move_toward(from, to, max_delta) end
+
+---Frame-rate independent exponential approach, component by component.
+---@param from Vec2 current value
+---@param to Vec2 target value
+---@param rate number smoothing rate; larger is faster
+---@param dt number delta time in seconds
+---@return Vec2 the smoothed value
+function vec2.damp(from, to, rate, dt) end
+
+---The part of `v` that lies along `axis`. A zero axis maps to the zero vector.
+---@param v Vec2 vector to project
+---@param axis Vec2 direction to project onto
+---@return Vec2 the projected vector
+function vec2.project(v, axis) end
+
+---The part of `v` perpendicular to `axis`: `v - vec2.project(v, axis)`.
+---@param v Vec2 vector to split
+---@param axis Vec2 direction to remove
+---@return Vec2 the perpendicular component
+function vec2.reject(v, axis) end
+
+---Snaps both components to the nearest multiple of `step`.
+---@param v Vec2 point to snap
+---@param step number grid size
+---@return Vec2 the snapped point
+function vec2.snap(v, step) end
+
+---Closest point to `p` on the segment a→b, including its endpoints.
+---@param p Vec2 query point
+---@param a Vec2 segment start
+---@param b Vec2 segment end
+---@return Vec2 the closest point on the segment
+function vec2.closest_point_on_segment(p, a, b) end
+
 
 -- ── rand ──
 ---Restarts the random sequence so the same seed replays the same draws.
@@ -1776,6 +2016,23 @@ function rand.choice(table) end
 ---@return any the same table, shuffled
 function rand.shuffle(table) end
 
+---Creates an independent seeded PRNG and returns its handle (1..16). It does not touch the global `rand.*` sequence.
+---@param seed integer seed for this independent stream
+---@return integer stream handle, or 0 when none could be created
+function rand.stream(seed) end
+
+---Draws the next float in [0, 1) from an independent stream.
+---@param stream integer handle returned by rand.stream
+---@return number a float in [0, 1); 0 for an invalid handle
+function rand.stream_next(stream) end
+
+---Draws an inclusive integer from an independent stream.
+---@param stream integer handle returned by rand.stream
+---@param lo integer inclusive lower bound
+---@param hi integer inclusive upper bound
+---@return integer a uniformly drawn integer in [lo, hi]
+function rand.stream_int(stream, lo, hi) end
+
 
 -- ── noise ──
 ---Sets the default seed every later `noise.*` call uses.
@@ -1815,6 +2072,53 @@ function noise.fbm(x, y, octaves, basis) end
 ---@param basis string? #"perlin"# "value", "perlin" or "simplex"
 ---@return number ridge height in [0, 1]
 function noise.ridged(x, y, octaves, basis) end
+
+---1D value noise in [-1, 1], for a value that varies along one axis.
+---@param x number sample position
+---@param seed integer? #nil# optional per-call seed; defaults to the field's seed
+---@return number noise in [-1, 1]
+function noise.value_1d(x, seed) end
+
+---Worley/cellular noise: normalised distance to the nearest feature point, in [0, 1].
+---@param x number sample x
+---@param y number sample y
+---@param seed integer? #nil# optional per-call seed
+---@return number distance in [0, 1]; 1 - it gives cracked-cell edges
+function noise.cellular(x, y, seed) end
+
+---Turbulence: folded absolute octaves, billowier than fbm, returned in [-1, 1].
+---@param x number sample x
+---@param y number sample y
+---@param octaves integer? #4# how many layers; clamped to 12
+---@param basis string? #"perlin"# "value", "perlin" or "simplex"
+---@param seed integer? #nil# optional per-call seed
+---@return number turbulence in [-1, 1]
+function noise.turbulence(x, y, octaves, basis, seed) end
+
+---Samples `basis` after displacing the position by another noise field (domain warping).
+---@param x number sample x
+---@param y number sample y
+---@param strength number how far the field bends the sample position
+---@param basis string? #"perlin"# base noise to sample
+---@param seed integer? #nil# optional per-call seed
+---@return number warped noise in [-1, 1]
+function noise.domain_warp(x, y, strength, basis, seed) end
+
+---`fbm` with explicit lacunarity and gain; both are clamped to sane ranges.
+---@param x number sample x
+---@param y number sample y
+---@param octaves integer? #4# layer count, clamped to 12
+---@param basis string? #"perlin"# base noise
+---@param lacunarity number? #2.0# frequency multiplier per octave, clamped to [1, 4]
+---@param gain number? #0.5# amplitude multiplier per octave, clamped to [0, 1]
+---@param seed integer? #nil# optional per-call seed
+---@return number fbm in [-1, 1]
+function noise.fbm_tuned(x, y, octaves, basis, lacunarity, gain, seed) end
+
+---Maps a noise sample from [-1, 1] to [0, 1] for a blend, height or colour channel.
+---@param v number noise sample
+---@return number value in [0, 1]
+function noise.range01(v) end
 
 
 -- ── world ──
