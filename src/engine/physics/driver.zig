@@ -85,9 +85,23 @@ const testing = std.testing;
 /// A backend that does nothing, for testing the DRIVER's time handling without
 /// a solver. Mirrors `render/backend_null.zig`: the point is that the contract is
 /// exercisable headless.
-const null_backend = struct {
+/// Public so a System test can plug this world in and assert that a component
+/// change crossed the port boundary without linking a real solver.
+pub const null_backend = struct {
     var steps: u32 = 0;
     var last_dt: f32 = 0.0;
+
+    // The runtime body options, held as plain state. The getters report what the
+    // last setter wrote, which is what makes compare-before-set syncing testable:
+    // an unchanged component must not bump the counter on the next pushDown.
+    pub var linear_damping: f32 = 0.0;
+    pub var angular_damping: f32 = 0.0;
+    pub var fixed_rotation: bool = false;
+    pub var is_bullet: bool = false;
+    pub var linear_damping_sets: u32 = 0;
+    pub var angular_damping_sets: u32 = 0;
+    pub var fixed_rotation_sets: u32 = 0;
+    pub var bullet_sets: u32 = 0;
 
     fn createWorld(g: physics.Gravity) ?*anyopaque {
         _ = g;
@@ -180,6 +194,21 @@ const null_backend = struct {
         _ = filter;
         return null;
     }
+    fn nopRayAll(
+        ctx: *anyopaque,
+        p1: physics.Vec2,
+        p2: physics.Vec2,
+        filter: physics.Filter,
+        visit: *const fn (user: *anyopaque, hit: physics.RayHit) void,
+        user: *anyopaque,
+    ) void {
+        _ = ctx;
+        _ = p1;
+        _ = p2;
+        _ = filter;
+        _ = visit;
+        _ = user;
+    }
     fn nopStats(ctx: *anyopaque) physics.StepStats {
         _ = ctx;
         return .{};
@@ -195,6 +224,43 @@ const null_backend = struct {
         _ = impulse;
         _ = wake;
     }
+    fn nopImpulseAt(ctx: *anyopaque, body: physics.BodyId, impulse: physics.Vec2, point: physics.Vec2, wake: bool) void {
+        _ = ctx;
+        _ = body;
+        _ = impulse;
+        _ = point;
+        _ = wake;
+    }
+    fn nopForce(ctx: *anyopaque, body: physics.BodyId, force: physics.Vec2, wake: bool) void {
+        _ = ctx;
+        _ = body;
+        _ = force;
+        _ = wake;
+    }
+    fn nopForceAt(ctx: *anyopaque, body: physics.BodyId, force: physics.Vec2, point: physics.Vec2, wake: bool) void {
+        _ = ctx;
+        _ = body;
+        _ = force;
+        _ = point;
+        _ = wake;
+    }
+    fn nopTorque(ctx: *anyopaque, body: physics.BodyId, torque: f32, wake: bool) void {
+        _ = ctx;
+        _ = body;
+        _ = torque;
+        _ = wake;
+    }
+    fn nopAngularImpulse(ctx: *anyopaque, body: physics.BodyId, impulse: f32, wake: bool) void {
+        _ = ctx;
+        _ = body;
+        _ = impulse;
+        _ = wake;
+    }
+    fn nopMass(ctx: *anyopaque, body: physics.BodyId) f32 {
+        _ = ctx;
+        _ = body;
+        return 1.0;
+    }
     fn nopPollContacts(
         ctx: *anyopaque,
         visit: *const fn (user: *anyopaque, c: physics.Contact) void,
@@ -209,7 +275,51 @@ fn nopGetGravityScale(ctx: *anyopaque, body: physics.BodyId) f32 {
         _ = body;
         return 1.0;
     }
-fn nopSetEnabled(ctx: *anyopaque, body: physics.BodyId, enabled: bool) void {
+    fn nopSetLinearDamping(ctx: *anyopaque, body: physics.BodyId, damping: f32) void {
+        _ = ctx;
+        _ = body;
+        linear_damping = damping;
+        linear_damping_sets += 1;
+    }
+    fn nopGetLinearDamping(ctx: *anyopaque, body: physics.BodyId) f32 {
+        _ = ctx;
+        _ = body;
+        return linear_damping;
+    }
+    fn nopSetAngularDamping(ctx: *anyopaque, body: physics.BodyId, damping: f32) void {
+        _ = ctx;
+        _ = body;
+        angular_damping = damping;
+        angular_damping_sets += 1;
+    }
+    fn nopGetAngularDamping(ctx: *anyopaque, body: physics.BodyId) f32 {
+        _ = ctx;
+        _ = body;
+        return angular_damping;
+    }
+    fn nopSetFixedRotation(ctx: *anyopaque, body: physics.BodyId, fixed: bool) void {
+        _ = ctx;
+        _ = body;
+        fixed_rotation = fixed;
+        fixed_rotation_sets += 1;
+    }
+    fn nopIsFixedRotation(ctx: *anyopaque, body: physics.BodyId) bool {
+        _ = ctx;
+        _ = body;
+        return fixed_rotation;
+    }
+    fn nopSetBullet(ctx: *anyopaque, body: physics.BodyId, bullet: bool) void {
+        _ = ctx;
+        _ = body;
+        is_bullet = bullet;
+        bullet_sets += 1;
+    }
+    fn nopIsBullet(ctx: *anyopaque, body: physics.BodyId) bool {
+        _ = ctx;
+        _ = body;
+        return is_bullet;
+    }
+    fn nopSetEnabled(ctx: *anyopaque, body: physics.BodyId, enabled: bool) void {
         _ = ctx;
         _ = body;
         _ = enabled;
@@ -227,7 +337,23 @@ fn nopOverlapBox(
         _ = visit;
         _ = user;
     }
-    const vtable = physics.VTable{
+
+fn nopOverlapCircle(
+    ctx: *anyopaque,
+    centre: physics.Vec2,
+    radius: f32,
+    filter: physics.Filter,
+    visit: *const fn (user: *anyopaque, shape: physics.ShapeId) void,
+    user: *anyopaque,
+) void {
+    _ = ctx;
+    _ = centre;
+    _ = radius;
+    _ = filter;
+    _ = visit;
+    _ = user;
+}
+    pub const vtable = physics.VTable{
         .createWorld = createWorld,
         .destroyWorld = destroyWorld,
         .createBody = nopBody,
@@ -239,14 +365,30 @@ fn nopOverlapBox(
         .getVelocity = nopVel,
         .setGravityScale = nopScale,
         .getGravityScale = nopGetGravityScale,
+        .setLinearDamping = nopSetLinearDamping,
+        .getLinearDamping = nopGetLinearDamping,
+        .setAngularDamping = nopSetAngularDamping,
+        .getAngularDamping = nopGetAngularDamping,
+        .setFixedRotation = nopSetFixedRotation,
+        .isFixedRotation = nopIsFixedRotation,
+        .setBullet = nopSetBullet,
+        .isBullet = nopIsBullet,
         .setAwake = nopAwake,
         .setEnabled = nopSetEnabled,
         .applyImpulse = nopImpulse,
+        .applyImpulseAt = nopImpulseAt,
+        .applyForce = nopForce,
+        .applyForceAt = nopForceAt,
+        .applyTorque = nopTorque,
+        .applyAngularImpulse = nopAngularImpulse,
+        .getMass = nopMass,
         .createShape = nopShape,
         .destroyShape = nopShapeId,
         .step = noopStep,
         .castRay = nopRay,
+        .castRayAll = nopRayAll,
         .overlapBox = nopOverlapBox,
+        .overlapCircle = nopOverlapCircle,
         .stats = nopStats,
         .pollContacts = nopPollContacts,
     };

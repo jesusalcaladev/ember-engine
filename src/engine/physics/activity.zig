@@ -170,7 +170,7 @@ pub const Config = struct {
 
 /// Counters, for the thing that has to be watched in a real game.
 pub const Stats = struct {
-    by_tier: [tier_count]u32 = .{0} ** tier_count,
+    by_tier: [tier_count]u32 = @splat(0),
     /// Bodies whose tier changed on the last retune. Sustained non-zero churn
     /// means the radii or the hysteresis are wrong.
     transitions: u32 = 0,

@@ -287,6 +287,14 @@ pub const Contact = struct {
     /// Closing speed in units/second at the moment of the transition, so a
     /// landing can be told from a brush against a wall.
     approach_speed: f32,
+    /// World-space impact point and the normal pointing from body `a` to
+    /// body `b`. Box2D only publishes these on HIT events; begin/end events
+    /// carry shape ids alone, so a transition reports (0, 0) and gameplay
+    /// that needs the geometry asks `physics.contact_geometry` instead.
+    point_x: f32 = 0,
+    point_y: f32 = 0,
+    normal_x: f32 = 0,
+    normal_y: f32 = 0,
 };
 
 /// An axis-aligned box in world units, for volume queries.
@@ -316,6 +324,19 @@ pub const VTable = struct {
     getVelocity: *const fn (ctx: *anyopaque, body: BodyId) Velocity,
     setGravityScale: *const fn (ctx: *anyopaque, body: BodyId, scale: f32) void,
     getGravityScale: *const fn (ctx: *anyopaque, body: BodyId) f32,
+    // Body options that gameplay/editor can change AFTER creation. Each has a
+    // getter because the sync compares before writing: these setters must not
+    // be called blindly on a sleeping body, or nothing in the world is ever
+    // allowed to stay asleep. A backend that cannot change one still has to
+    // fill the slot (no-ops and defaults are fine) so the port stays whole.
+    setLinearDamping: *const fn (ctx: *anyopaque, body: BodyId, damping: f32) void,
+    getLinearDamping: *const fn (ctx: *anyopaque, body: BodyId) f32,
+    setAngularDamping: *const fn (ctx: *anyopaque, body: BodyId, damping: f32) void,
+    getAngularDamping: *const fn (ctx: *anyopaque, body: BodyId) f32,
+    setFixedRotation: *const fn (ctx: *anyopaque, body: BodyId, fixed: bool) void,
+    isFixedRotation: *const fn (ctx: *anyopaque, body: BodyId) bool,
+    setBullet: *const fn (ctx: *anyopaque, body: BodyId, bullet: bool) void,
+    isBullet: *const fn (ctx: *anyopaque, body: BodyId) bool,
     setAwake: *const fn (ctx: *anyopaque, body: BodyId, awake: bool) void,
     /// Takes a body out of the simulation AND out of every spatial query.
     ///
@@ -330,6 +351,19 @@ pub const VTable = struct {
     /// primitive, and a point impulse belongs in a separate call because the two
     /// answer different questions and conflating them makes jumps unpredictable.
     applyImpulse: *const fn (ctx: *anyopaque, body: BodyId, impulse: Vec2, wake: bool) void,
+    /// The same impulse away from the centre, so it can spin the body.
+    applyImpulseAt: *const fn (ctx: *anyopaque, body: BodyId, impulse: Vec2, point: Vec2, wake: bool) void,
+    /// A force applied at the centre of mass, for ONE step. Box2D clears
+    /// forces after each step, so a script that wants sustained thrust must
+    /// call this every update — the same contract as Godot's `apply_force`.
+    applyForce: *const fn (ctx: *anyopaque, body: BodyId, force: Vec2, wake: bool) void,
+    /// A force at a world point: the same force can spin the body when it is
+    /// applied away from the centre of mass.
+    applyForceAt: *const fn (ctx: *anyopaque, body: BodyId, force: Vec2, point: Vec2, wake: bool) void,
+    applyTorque: *const fn (ctx: *anyopaque, body: BodyId, torque: f32, wake: bool) void,
+    applyAngularImpulse: *const fn (ctx: *anyopaque, body: BodyId, impulse: f32, wake: bool) void,
+    /// Inertia-aware conversion from a desired velocity change to an impulse.
+    getMass: *const fn (ctx: *anyopaque, body: BodyId) f32,
 
     createShape: *const fn (ctx: *anyopaque, body: BodyId, shape: Shape, mat: Material) ?ShapeId,
     destroyShape: *const fn (ctx: *anyopaque, shape: ShapeId) void,
@@ -339,6 +373,17 @@ pub const VTable = struct {
     step: *const fn (ctx: *anyopaque, dt: f32) void,
 
     castRay: *const fn (ctx: *anyopaque, p1: Vec2, p2: Vec2, filter: Filter) ?RayHit,
+
+    /// Every shape along the segment, in solver order. A visitor so the
+    /// caller can bound the result list without the solver allocating.
+    castRayAll: *const fn (
+        ctx: *anyopaque,
+        p1: Vec2,
+        p2: Vec2,
+        filter: Filter,
+        visit: *const fn (user: *anyopaque, hit: RayHit) void,
+        user: *anyopaque,
+    ) void,
 
     /// Every shape whose bounds overlap `box`, under the same filter rules a
     /// contact would obey.
@@ -353,6 +398,17 @@ pub const VTable = struct {
     overlapBox: *const fn (
         ctx: *anyopaque,
         box: Aabb,
+        filter: Filter,
+        visit: *const fn (user: *anyopaque, shape: ShapeId) void,
+        user: *anyopaque,
+    ) void,
+
+    /// Exact circle overlap through the solver's shape proxy. Unlike the
+    /// ray-grid `overlapBox`, a small circle cannot miss a shape between rays.
+    overlapCircle: *const fn (
+        ctx: *anyopaque,
+        centre: Vec2,
+        radius: f32,
         filter: Filter,
         visit: *const fn (user: *anyopaque, shape: ShapeId) void,
         user: *anyopaque,
@@ -400,6 +456,17 @@ pub const World = struct {
     pub fn castRay(self: World, p1: Vec2, p2: Vec2, filter: Filter) ?RayHit {
         return self.vtable.castRay(self.ctx, p1, p2, filter);
     }
+
+    pub fn castRayAll(
+        self: World,
+        p1: Vec2,
+        p2: Vec2,
+        filter: Filter,
+        visit: *const fn (user: *anyopaque, hit: RayHit) void,
+        user: *anyopaque,
+    ) void {
+        self.vtable.castRayAll(self.ctx, p1, p2, filter, visit, user);
+    }
     pub fn createBody(self: World, desc: BodyDesc) ?BodyId {
         return self.vtable.createBody(self.ctx, desc);
     }
@@ -427,6 +494,32 @@ pub const World = struct {
     pub fn getGravityScale(self: World, body: BodyId) f32 {
         return self.vtable.getGravityScale(self.ctx, body);
     }
+    /// Runtime body options. Routed through the port like every other solver
+    /// capability so nothing above this file has to know which backend is live.
+    pub fn setLinearDamping(self: World, body: BodyId, damping: f32) void {
+        self.vtable.setLinearDamping(self.ctx, body, damping);
+    }
+    pub fn getLinearDamping(self: World, body: BodyId) f32 {
+        return self.vtable.getLinearDamping(self.ctx, body);
+    }
+    pub fn setAngularDamping(self: World, body: BodyId, damping: f32) void {
+        self.vtable.setAngularDamping(self.ctx, body, damping);
+    }
+    pub fn getAngularDamping(self: World, body: BodyId) f32 {
+        return self.vtable.getAngularDamping(self.ctx, body);
+    }
+    pub fn setFixedRotation(self: World, body: BodyId, fixed: bool) void {
+        self.vtable.setFixedRotation(self.ctx, body, fixed);
+    }
+    pub fn isFixedRotation(self: World, body: BodyId) bool {
+        return self.vtable.isFixedRotation(self.ctx, body);
+    }
+    pub fn setBullet(self: World, body: BodyId, bullet: bool) void {
+        self.vtable.setBullet(self.ctx, body, bullet);
+    }
+    pub fn isBullet(self: World, body: BodyId) bool {
+        return self.vtable.isBullet(self.ctx, body);
+    }
     pub fn setAwake(self: World, body: BodyId, awake: bool) void {
         self.vtable.setAwake(self.ctx, body, awake);
     }
@@ -441,6 +534,30 @@ pub const World = struct {
     pub fn applyImpulse(self: World, body: BodyId, impulse: Vec2, wake: bool) void {
         self.vtable.applyImpulse(self.ctx, body, impulse, wake);
     }
+
+    pub fn applyImpulseAt(self: World, body: BodyId, impulse: Vec2, point: Vec2, wake: bool) void {
+        self.vtable.applyImpulseAt(self.ctx, body, impulse, point, wake);
+    }
+
+    pub fn applyForce(self: World, body: BodyId, force: Vec2, wake: bool) void {
+        self.vtable.applyForce(self.ctx, body, force, wake);
+    }
+
+    pub fn applyForceAt(self: World, body: BodyId, force: Vec2, point: Vec2, wake: bool) void {
+        self.vtable.applyForceAt(self.ctx, body, force, point, wake);
+    }
+
+    pub fn applyTorque(self: World, body: BodyId, torque: f32, wake: bool) void {
+        self.vtable.applyTorque(self.ctx, body, torque, wake);
+    }
+
+    pub fn applyAngularImpulse(self: World, body: BodyId, impulse: f32, wake: bool) void {
+        self.vtable.applyAngularImpulse(self.ctx, body, impulse, wake);
+    }
+
+    pub fn getMass(self: World, body: BodyId) f32 {
+        return self.vtable.getMass(self.ctx, body);
+    }
     /// Every shape overlapping `box`. The editor's selection primitive.
     pub fn overlapBox(
         self: World,
@@ -450,6 +567,17 @@ pub const World = struct {
         user: *anyopaque,
     ) void {
         self.vtable.overlapBox(self.ctx, box, filter, visit, user);
+    }
+
+    pub fn overlapCircle(
+        self: World,
+        centre: Vec2,
+        radius: f32,
+        filter: Filter,
+        visit: *const fn (user: *anyopaque, shape: ShapeId) void,
+        user: *anyopaque,
+    ) void {
+        self.vtable.overlapCircle(self.ctx, centre, radius, filter, visit, user);
     }
 
     /// Drains the contacts queued by the last `step`.

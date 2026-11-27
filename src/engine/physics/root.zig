@@ -70,8 +70,6 @@ pub const DebugQuad = debug.DebugQuad;
 
 /// M15: the tilemap's colliders — the tiles a level stands on ✓.
 pub const tilemap = @import("tilemap.zig");
-// pub const tilemap = @import("tilemap.zig");
-// pub const TileMapPhysicsSystem = tilemap.TileMapPhysicsSystem;
 
 /// Creates a world on the chosen backend.
 ///
@@ -103,8 +101,15 @@ test {
     // it is tested as such: hysteresis bugs are invisible in a benchmark,
     // because a thrashing body costs only slightly more than a still one.
     _ = @import("activity.zig");
-    // M15: TileMap physics system tests.
-    // _ = @import("tilemap.zig");
+    // M15: TileMap physics system tests. This line was commented out while
+    // `pub const tilemap` above still pulled the file in, so the tests did run
+    // — but only by accident of `refAllDecls`, which is exactly the dependency
+    // a future refactor can silently break. Naming it here makes collection
+    // local to the test root and independent of the public export surface.
+    _ = @import("tilemap.zig");
+    // The sector grid is reached through `system`, but its boundary tests are
+    // collected only when this root names the file itself.
+    _ = @import("sectors.zig");
     // Debug renderer tests.
     _ = @import("debug.zig");
 }

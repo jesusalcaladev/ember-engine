@@ -410,12 +410,100 @@ fn getGravityScale(ctx: *anyopaque, body: physics.BodyId) f32 {
     return b2.b2Body_GetGravityScale(b2id);
 }
 
+// Runtime body options. These mirror the fields of `b2BodyDef` that were first
+// applied in `createBody`; the sync writes them again only when the component
+// changes. The getters read the SOLVER's value (not a cached copy on our side)
+// so a body edited through another path is still detected as different.
+fn setLinearDamping(ctx: *anyopaque, body: physics.BodyId, damping: f32) void {
+    const w: *WorldCtx = @ptrCast(@alignCast(ctx));
+    const b2id = validBodyId(w, body) orelse return;
+    b2.b2Body_SetLinearDamping(b2id, damping);
+}
+
+fn getLinearDamping(ctx: *anyopaque, body: physics.BodyId) f32 {
+    const w: *WorldCtx = @ptrCast(@alignCast(ctx));
+    const b2id = validBodyId(w, body) orelse return 0.0;
+    return b2.b2Body_GetLinearDamping(b2id);
+}
+
+fn setAngularDamping(ctx: *anyopaque, body: physics.BodyId, damping: f32) void {
+    const w: *WorldCtx = @ptrCast(@alignCast(ctx));
+    const b2id = validBodyId(w, body) orelse return;
+    b2.b2Body_SetAngularDamping(b2id, damping);
+}
+
+fn getAngularDamping(ctx: *anyopaque, body: physics.BodyId) f32 {
+    const w: *WorldCtx = @ptrCast(@alignCast(ctx));
+    const b2id = validBodyId(w, body) orelse return 0.0;
+    return b2.b2Body_GetAngularDamping(b2id);
+}
+
+fn setFixedRotation(ctx: *anyopaque, body: physics.BodyId, fixed: bool) void {
+    const w: *WorldCtx = @ptrCast(@alignCast(ctx));
+    const b2id = validBodyId(w, body) orelse return;
+    b2.b2Body_SetFixedRotation(b2id, fixed);
+}
+
+fn isFixedRotation(ctx: *anyopaque, body: physics.BodyId) bool {
+    const w: *WorldCtx = @ptrCast(@alignCast(ctx));
+    const b2id = validBodyId(w, body) orelse return false;
+    return b2.b2Body_IsFixedRotation(b2id) != false;
+}
+
+fn setBullet(ctx: *anyopaque, body: physics.BodyId, bullet: bool) void {
+    const w: *WorldCtx = @ptrCast(@alignCast(ctx));
+    const b2id = validBodyId(w, body) orelse return;
+    b2.b2Body_SetBullet(b2id, bullet);
+}
+
+fn isBullet(ctx: *anyopaque, body: physics.BodyId) bool {
+    const w: *WorldCtx = @ptrCast(@alignCast(ctx));
+    const b2id = validBodyId(w, body) orelse return false;
+    return b2.b2Body_IsBullet(b2id) != false;
+}
+
 fn applyImpulse(ctx: *anyopaque, body: physics.BodyId, impulse: physics.Vec2, wake: bool) void {
     const w: *WorldCtx = @ptrCast(@alignCast(ctx));
     const b2id = validBodyId(w, body) orelse return;
     // `ToCenter` rather than `At`: an impulse aimed at the centre of mass cannot
     // spin the body, which is what makes "jump" reproducible.
     b2.b2Body_ApplyLinearImpulseToCenter(b2id, toB2Vec(impulse), wake);
+}
+
+fn applyImpulseAt(ctx: *anyopaque, body: physics.BodyId, impulse: physics.Vec2, point: physics.Vec2, wake: bool) void {
+    const w: *WorldCtx = @ptrCast(@alignCast(ctx));
+    const b2id = validBodyId(w, body) orelse return;
+    b2.b2Body_ApplyLinearImpulse(b2id, toB2Vec(impulse), toB2Vec(point), wake);
+}
+
+fn applyForce(ctx: *anyopaque, body: physics.BodyId, force: physics.Vec2, wake: bool) void {
+    const w: *WorldCtx = @ptrCast(@alignCast(ctx));
+    const b2id = validBodyId(w, body) orelse return;
+    b2.b2Body_ApplyForceToCenter(b2id, toB2Vec(force), wake);
+}
+
+fn applyForceAt(ctx: *anyopaque, body: physics.BodyId, force: physics.Vec2, point: physics.Vec2, wake: bool) void {
+    const w: *WorldCtx = @ptrCast(@alignCast(ctx));
+    const b2id = validBodyId(w, body) orelse return;
+    b2.b2Body_ApplyForce(b2id, toB2Vec(force), toB2Vec(point), wake);
+}
+
+fn applyTorque(ctx: *anyopaque, body: physics.BodyId, torque: f32, wake: bool) void {
+    const w: *WorldCtx = @ptrCast(@alignCast(ctx));
+    const b2id = validBodyId(w, body) orelse return;
+    b2.b2Body_ApplyTorque(b2id, torque, wake);
+}
+
+fn applyAngularImpulse(ctx: *anyopaque, body: physics.BodyId, impulse: f32, wake: bool) void {
+    const w: *WorldCtx = @ptrCast(@alignCast(ctx));
+    const b2id = validBodyId(w, body) orelse return;
+    b2.b2Body_ApplyAngularImpulse(b2id, impulse, wake);
+}
+
+fn getMass(ctx: *anyopaque, body: physics.BodyId) f32 {
+    const w: *WorldCtx = @ptrCast(@alignCast(ctx));
+    const b2id = validBodyId(w, body) orelse return 0;
+    return b2.b2Body_GetMass(b2id);
 }
 
 // ── Shapes ───────────────────────────────────────────────────────────────────
@@ -479,7 +567,9 @@ fn createShape(ctx: *anyopaque, body: physics.BodyId, shape: physics.Shape, mat:
             // hull is on the stack and bounded by the port's own constant, so
             // this cannot overflow it -- the port is what fixes the vertex count,
             // not a number typed in here that could drift out of range.
-            var hull = b2.b2Hull{ .count = @intCast(physics.cylinder_sides) };
+            // translate-c's extern struct has no default for `points`; the
+            // hull is filled below, but Zig 0.17 requires every field present.
+            var hull = b2.b2Hull{ .points = undefined, .count = @intCast(physics.cylinder_sides) };
             const ring = physics.cylinderHull(shape.half_extents.x, shape.half_extents.y);
             for (ring, hull.points[0..physics.cylinder_sides]) |src, *dst| dst.* = toB2Vec(src);
             const poly = b2.b2MakePolygon(&hull, polygon_skin);
@@ -503,7 +593,7 @@ fn createShape(ctx: *anyopaque, body: physics.BodyId, shape: physics.Shape, mat:
             // allocated — a stack array would be read after return.
             const n: usize = @min(shape.polygon_count, physics.max_polygon_vertices);
             if (n < 3) return null;
-            var hull = b2.b2Hull{ .count = @intCast(n) };
+            var hull = b2.b2Hull{ .points = undefined, .count = @intCast(n) };
             for (shape.polygon[0..n], hull.points[0..n]) |src, *dst| dst.* = toB2Vec(src);
             const poly = b2.b2MakePolygon(&hull, polygon_skin);
             break :blk b2.b2CreatePolygonShape(b2id, &sd, &poly);
@@ -592,6 +682,54 @@ fn castRay(ctx: *anyopaque, p1: Vec2, p2: Vec2, filter: physics.Filter) ?physics
     };
 }
 
+/// The all-hits variant of `castRay`. Returning -1 to Box2D means "ignore this
+/// shape and keep going", which is how a ray becomes a sequence of hits rather
+/// than a single closest one. The same reverse handle tables translate ids.
+const CastAllCtx = struct {
+    world: *WorldCtx,
+    visit: *const fn (user: *anyopaque, hit: physics.RayHit) void,
+    user: *anyopaque,
+};
+
+fn castAllCallback(
+    shape_id: b2.b2ShapeId,
+    point: b2.b2Vec2,
+    normal: b2.b2Vec2,
+    fraction: f32,
+    context: ?*anyopaque,
+) callconv(.c) f32 {
+    const ctx: *CastAllCtx = @ptrCast(@alignCast(context.?));
+    const b2_body = b2.b2Shape_GetBody(shape_id);
+    ctx.visit(ctx.user, .{
+        .fraction = fraction,
+        .point = fromB2Vec(point),
+        .normal = fromB2Vec(normal),
+        .shape = shapeHandleOf(ctx.world, shape_id) orelse .none,
+        .body = if (b2.b2Body_IsValid(b2_body) != false)
+            (bodyHandleOf(ctx.world, b2_body) orelse .none)
+        else
+            .none,
+    });
+    return -1;
+}
+
+fn castRayAll(
+    ctx: *anyopaque,
+    p1: Vec2,
+    p2: Vec2,
+    filter: physics.Filter,
+    visit: *const fn (user: *anyopaque, hit: physics.RayHit) void,
+    user: *anyopaque,
+) void {
+    const w: *WorldCtx = @ptrCast(@alignCast(ctx));
+    var qf = b2.b2DefaultQueryFilter();
+    qf.categoryBits = filter.category_bits;
+    qf.maskBits = filter.mask_bits;
+    const translation = b2.b2Vec2{ .x = p2.x - p1.x, .y = p2.y - p1.y };
+    var sink = CastAllCtx{ .world = w, .visit = visit, .user = user };
+    _ = b2.b2World_CastRay(w.world, toB2Vec(p1), translation, qf, castAllCallback, @ptrCast(&sink));
+}
+
 /// Box2D's raycast callback, in the C ABI's shape.
 ///
 /// `b2CastResultFcn` is the ONLY query callback in this version of Box2D that
@@ -656,6 +794,40 @@ fn overlapBoxImpl(
     }
 }
 
+/// `b2OverlapResultFcn` for the shape query. Returning true keeps the query
+/// going: an area query wants EVERY shape, not merely the first one.
+fn overlapShapeCallback(shape_id: b2.b2ShapeId, context: ?*anyopaque) callconv(.c) bool {
+    const box: *OverlapCtx = @ptrCast(@alignCast(context.?));
+    box.visit(box.user, .{ .index = @intCast(shape_id.index1 -| 1), .generation = @intCast(shape_id.generation) });
+    return true;
+}
+
+/// Exact circle overlap: a one-point shape proxy with a radius IS a circle in
+/// Box2D v3. The ray-grid approximation of `overlapBox` is fine for a drag
+/// selection but misses thin shapes inside a small query, which is wrong for
+/// an explosion radius or a pickup area.
+fn overlapCircleImpl(
+    ctx: *anyopaque,
+    centre: physics.Vec2,
+    radius: f32,
+    filter: physics.Filter,
+    visit: *const fn (user: *anyopaque, shape: physics.ShapeId) void,
+    user: *anyopaque,
+) void {
+    const w: *WorldCtx = @ptrCast(@alignCast(ctx));
+    var f = b2.b2DefaultQueryFilter();
+    f.categoryBits = filter.category_bits;
+    f.maskBits = filter.mask_bits;
+    var proxy = b2.b2ShapeProxy{
+        .points = @splat(.{ .x = 0, .y = 0 }),
+        .count = 1,
+        .radius = @abs(radius),
+    };
+    proxy.points[0] = toB2Vec(centre);
+    var box_ctx = OverlapCtx{ .visit = visit, .user = user };
+    _ = b2.b2World_OverlapShape(w.world, &proxy, f, overlapShapeCallback, @ptrCast(&box_ctx));
+}
+
 /// Drains Box2D's contact queue and translates it into the port's vocabulary.
 fn pollContacts(
     ctx: *anyopaque,
@@ -693,6 +865,12 @@ fn pollContacts(
             .began = false,
             .ended = false,
             .approach_speed = -e.approachSpeed,
+            // A hit carries the impact point and the normal from A to B;
+            // this is the only contact event where Box2D supplies geometry.
+            .point_x = e.point.x,
+            .point_y = e.point.y,
+            .normal_x = e.normal.x,
+            .normal_y = e.normal.y,
         });
     }
 
@@ -786,14 +964,30 @@ pub const vtable = physics.VTable{
     .getVelocity = getVelocity,
     .setGravityScale = setGravityScale,
     .getGravityScale = getGravityScale,
+    .setLinearDamping = setLinearDamping,
+    .getLinearDamping = getLinearDamping,
+    .setAngularDamping = setAngularDamping,
+    .getAngularDamping = getAngularDamping,
+    .setFixedRotation = setFixedRotation,
+    .isFixedRotation = isFixedRotation,
+    .setBullet = setBullet,
+    .isBullet = isBullet,
     .setAwake = setAwake,
     .setEnabled = setEnabled,
     .applyImpulse = applyImpulse,
+    .applyImpulseAt = applyImpulseAt,
+    .applyForce = applyForce,
+    .applyForceAt = applyForceAt,
+    .applyTorque = applyTorque,
+    .applyAngularImpulse = applyAngularImpulse,
+    .getMass = getMass,
     .createShape = createShape,
     .destroyShape = destroyShape,
     .step = step,
     .castRay = castRay,
+    .castRayAll = castRayAll,
     .overlapBox = overlapBoxImpl,
+    .overlapCircle = overlapCircleImpl,
     .stats = stats,
     .pollContacts = pollContacts,
 };

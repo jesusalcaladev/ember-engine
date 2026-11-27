@@ -83,6 +83,15 @@ pub const ContactEvent = extern struct {
     /// receives the contact and cannot ask this question can only implement a
     /// trigger by keeping its own list of what it thinks is a trigger.
     other_is_sensor: bool,
+    /// Impact point and normal for HIT events. The normal points from `self`
+    /// toward `other` when this is side A, and is negated for side B so a
+    /// listener can always read it in its own frame: a floor hit is +Y for
+    /// the actor standing on it, whichever body Box2D listed first.
+    /// Begin/end transitions have no geometry and report zeros.
+    point_x: f32 = 0,
+    point_y: f32 = 0,
+    normal_x: f32 = 0,
+    normal_y: f32 = 0,
 };
 
 pub const Error = error{WorldCreationFailed} || physics.Error;
@@ -112,6 +121,22 @@ pub fn bodyBits(id: physics.BodyId) u64 {
 const ActiveBody = struct {
     entity: Entity,
     body: physics.BodyId,
+};
+
+/// One frame's worth of forces/impulses for an entity. A struct with explicit
+/// flags rather than sentinel values: a zero impulse is a legitimate call and
+/// must not be mistaken for "nothing queued".
+pub const PendingApply = struct {
+    impulse: physics.Vec2 = .{},
+    force: physics.Vec2 = .{},
+    point: physics.Vec2 = .{},
+    torque: f32 = 0,
+    angular_impulse: f32 = 0,
+    has_impulse: bool = false,
+    has_force: bool = false,
+    has_point: bool = false,
+    has_torque: bool = false,
+    has_angular_impulse: bool = false,
 };
 
 /// Owns the physics world and keeps it in step with the ECS.
@@ -167,11 +192,10 @@ pub const System = struct {
     /// which actor was clicked.
     shape_index: std.AutoHashMapUnmanaged(u64, physics.BodyId) = .empty,
 
-    /// Impulses queued by gameplay for the next step, keyed by entity. Cleared
-    /// at the end of every `pushDown`, so an impulse lasts exactly one frame —
-    /// a queued impulse that survived would apply again every frame and turn a
-    /// jump into an elevator.
-    pending: std.AutoHashMapUnmanaged(Entity, physics.Vec2) = .empty,
+    /// Everything gameplay applies between steps, keyed by entity. Cleared at
+    /// the end of every `pushDown`, so a queued impulse lasts exactly one step
+    /// — a survivor would apply every frame and turn a jump into an elevator.
+    pending: std.AutoHashMapUnmanaged(Entity, PendingApply) = .empty,
 
     /// Contact events published since this System was created. A number a
     /// profiler can watch: a frame that quietly emits thousands of collisions
@@ -479,11 +503,46 @@ pub const System = struct {
                 self.world.setGravityScale(id, rb.gravity_scale);
             }
 
+            // These four are also applied ONLY at creation in `createFor`, so a
+            // script that changes one on a live body used to be ignored with no
+            // error anywhere. Box2D's setters for them do not wake a body by
+            // themselves — unlike a velocity write — so no `setAwake` belongs
+            // here. The compare still matters: a settled world pushes every
+            // frame, and an unconditional setter would touch every sleeping
+            // body's data each time, which is work with no observable effect.
+            // One read to avoid a pointless write, same as gravity above.
+            if (self.world.getLinearDamping(id) != rb.linear_damping) {
+                self.world.setLinearDamping(id, rb.linear_damping);
+            }
+            if (self.world.getAngularDamping(id) != rb.angular_damping) {
+                self.world.setAngularDamping(id, rb.angular_damping);
+            }
+            if (self.world.isFixedRotation(id) != rb.fixed_rotation) {
+                self.world.setFixedRotation(id, rb.fixed_rotation);
+            }
+            if (self.world.isBullet(id) != rb.is_bullet) {
+                self.world.setBullet(id, rb.is_bullet);
+            }
+
             // AFTER the velocity write, or it is cancelled by it. See the
             // section comment above: an impulse applied outside `step` has no
             // effect at all.
             if (self.pending.fetchRemove(entry.entity)) |kv| {
-                self.world.applyImpulse(id, kv.value, true);
+                const apply = kv.value;
+                if (apply.has_impulse) {
+                    if (apply.has_point)
+                        self.world.applyImpulseAt(id, apply.impulse, apply.point, true)
+                    else
+                        self.world.applyImpulse(id, apply.impulse, true);
+                }
+                if (apply.has_force) {
+                    if (apply.has_point)
+                        self.world.applyForceAt(id, apply.force, apply.point, true)
+                    else
+                        self.world.applyForce(id, apply.force, true);
+                }
+                if (apply.has_torque) self.world.applyTorque(id, apply.torque, true);
+                if (apply.has_angular_impulse) self.world.applyAngularImpulse(id, apply.angular_impulse, true);
             }
             simulated += 1;
         }
@@ -838,7 +897,74 @@ pub const System = struct {
     /// means "apply after this frame's velocity has been re-asserted from the
     /// component".
     pub fn pendingImpulse(self: *System, entity: Entity, impulse: physics.Vec2) void {
-        self.pending.put(self.allocator, @bitCast(entity), impulse) catch {};
+        const entry = self.pending.getOrPut(self.allocator, entity) catch return;
+        entry.value_ptr.impulse = impulse;
+        entry.value_ptr.has_impulse = true;
+    }
+
+    /// Queues one step's force at the centre of mass. Call every update for
+    /// sustained thrust — the solver clears forces after each step.
+    pub fn pendingForce(self: *System, entity: Entity, force: physics.Vec2) void {
+        const entry = self.pending.getOrPut(self.allocator, entity) catch return;
+        entry.value_ptr.force = force;
+        entry.value_ptr.has_force = true;
+    }
+
+    /// Queues a force at a world point. Applied at the next step so the
+    /// component's velocity write cannot cancel it.
+    pub fn pendingForceAt(self: *System, entity: Entity, force: physics.Vec2, point: physics.Vec2) void {
+        const entry = self.pending.getOrPut(self.allocator, entity) catch return;
+        entry.value_ptr.force = force;
+        entry.value_ptr.has_force = true;
+        entry.value_ptr.point = point;
+        entry.value_ptr.has_point = true;
+    }
+
+    /// Queues an impulse at a world point: a knockback that also spins.
+    pub fn pendingImpulseAt(self: *System, entity: Entity, impulse: physics.Vec2, point: physics.Vec2) void {
+        const entry = self.pending.getOrPut(self.allocator, entity) catch return;
+        entry.value_ptr.impulse = impulse;
+        entry.value_ptr.has_impulse = true;
+        entry.value_ptr.point = point;
+        entry.value_ptr.has_point = true;
+    }
+
+    /// Queues a torque (positive = clockwise on screen, where y grows down).
+    pub fn pendingTorque(self: *System, entity: Entity, torque: f32) void {
+        const entry = self.pending.getOrPut(self.allocator, entity) catch return;
+        entry.value_ptr.torque = torque;
+        entry.value_ptr.has_torque = true;
+    }
+
+    pub fn pendingAngularImpulse(self: *System, entity: Entity, impulse: f32) void {
+        const entry = self.pending.getOrPut(self.allocator, entity) catch return;
+        entry.value_ptr.angular_impulse = impulse;
+        entry.value_ptr.has_angular_impulse = true;
+    }
+
+    /// Angular velocity through the component: `pushDown` writes only the
+    /// linear velocity, but `pullUp` reads both, so a direct solver write here
+    /// would be overwritten by the component on the next pull-up.
+    pub fn setAngularVelocity(self: *System, world: *World, entity: Entity, angular: f32) void {
+        _ = self;
+        const rb = world.get(entity, RigidBody2D) orelse return;
+        if (!rb.isSimulated()) return;
+        rb.angular_velocity = angular;
+    }
+
+    pub fn angularVelocity(self: *const System, world: *World, entity: Entity) ?f32 {
+        const body = self.bodyFor(world, entity) orelse return null;
+        return self.world.getVelocity(body).angular;
+    }
+
+    pub fn gravityScale(self: *const System, world: *World, entity: Entity) ?f32 {
+        const body = self.bodyFor(world, entity) orelse return null;
+        return self.world.getGravityScale(body);
+    }
+
+    pub fn mass(self: *const System, world: *World, entity: Entity) ?f32 {
+        const body = self.bodyFor(world, entity) orelse return null;
+        return self.world.getMass(body);
     }
 
     /// Sets velocity through the component, which is what actually takes effect.
@@ -911,6 +1037,12 @@ pub const System = struct {
                 .began = c.began,
                 .ended = c.ended,
                 .other_is_sensor = other_is_sensor,
+                .point_x = c.point_x,
+                .point_y = c.point_y,
+                // Flip the normal for the B side of the pair so every listener
+                // reads it pointing FROM itself TOWARD the other body.
+                .normal_x = if (bodyBits(self_body) == bodyBits(c.a)) c.normal_x else -c.normal_x,
+                .normal_y = if (bodyBits(self_body) == bodyBits(c.a)) c.normal_y else -c.normal_y,
             });
             self.emitted += 1;
         }
@@ -1081,6 +1213,21 @@ pub const System = struct {
     pub fn overlapEntities(self: *const System, box: physics.Aabb, out: []Entity) usize {
         var sink = OverlapSink{ .system = self, .out = out, .count = 0 };
         self.world.overlapBox(box, .pass_all, visitOverlap, &sink);
+        return sink.count;
+    }
+
+    /// Exact circular overlap. The optional layer mask has the same meaning as
+    /// in `overlapEntitiesMasked`: zero means every layer.
+    pub fn overlapEntitiesCircle(
+        self: *const System,
+        world: *World,
+        centre: physics.Vec2,
+        radius: f32,
+        mask: u64,
+        out: []Entity,
+    ) usize {
+        var sink = OverlapSink{ .system = self, .out = out, .count = 0, .mask = mask, .world = world };
+        self.world.overlapCircle(centre, radius, .pass_all, visitOverlap, &sink);
         return sink.count;
     }
 
@@ -1364,4 +1511,60 @@ test "velocity equality is exact, so a nudged body is never treated as still" {
     // set a velocity and have it silently ignored.
     const nudged = physics.Vec2{ .x = 1.0 + @as(f32, 1e-7), .y = 2.0 };
     try testing.expect(!sameVelocity(base, nudged));
+}
+
+test "a live body's damping and fixed rotation reach the backend on the next pushDown" {
+    // Plug the null world into a real System so this exercises `pushDown`, not
+    // just the forwarding methods. The null backend stores what it is told and
+    // counts setter calls, so the test sees both the VALUE and the fact that a
+    // redundant push did not write again.
+    const null_world = @import("driver.zig").null_backend;
+    const allocator = testing.allocator;
+
+    var ecs_world = ecs.World.init(allocator);
+    defer ecs_world.deinit();
+    const e = try ecs_world.spawn(.{
+        Transform{},
+        RigidBody2D{ .body = 1, .generation = 1, .linear_damping = 0.25 },
+    });
+
+    const world = physics.World{
+        .vtable = &null_world.vtable,
+        .ctx = @ptrFromInt(1),
+        .name = "null",
+    };
+    var sys = System{
+        .backend = .box2d,
+        .world = world,
+        .driver = Driver.init(world),
+        .allocator = allocator,
+        .activity = try Activity.init(.{}),
+    };
+    defer sys.deinit();
+    try sys.active.append(allocator, .{
+        .entity = e,
+        .body = .{ .index = 1, .generation = 1 },
+    });
+
+    // First push: the component's starting values cross into the backend.
+    sys.pushDown(&ecs_world);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), null_world.linear_damping, 1e-9);
+    const damping_sets = null_world.linear_damping_sets;
+    const rotation_sets = null_world.fixed_rotation_sets;
+
+    // An unchanged push must not write again: this is what keeps a settled,
+    // sleeping world from being touched 60 times a second.
+    sys.pushDown(&ecs_world);
+    try testing.expectEqual(damping_sets, null_world.linear_damping_sets);
+    try testing.expectEqual(rotation_sets, null_world.fixed_rotation_sets);
+
+    // A gameplay edit of the component reaches the backend on the NEXT push.
+    const rb = ecs_world.get(e, RigidBody2D).?;
+    rb.linear_damping = 0.75;
+    rb.fixed_rotation = true;
+    sys.pushDown(&ecs_world);
+    try testing.expectApproxEqAbs(@as(f32, 0.75), null_world.linear_damping, 1e-9);
+    try testing.expect(null_world.fixed_rotation);
+    try testing.expectEqual(damping_sets + 1, null_world.linear_damping_sets);
+    try testing.expectEqual(rotation_sets + 1, null_world.fixed_rotation_sets);
 }
