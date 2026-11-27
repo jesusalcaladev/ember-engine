@@ -4,7 +4,8 @@ Native dependencies fetched by `libs/bootstrap.sh` and used by the build.
 
 | Dependency | Version | License | Use |
 |---|---|---|---|
-| Zig | 0.16.0 | MIT | compiler + std |
+| Zig | 0.17.0 | MIT | compiler + std |
+| translate-c | 2.0.2 | MIT | C headers → Zig at build time (replaces `@cImport`) |
 | GLFW | 3.4 (tag `3.4`) | zlib/libpng license | window + input (platform layer) |
 | Dawn (google/dawn) | `e5e4a685c9cc53473a458995c4ba5c8f68cec21a` (pinned in `libs/dawn.commit`) | BSD-3-Clause | WebGPU implementation (graphics backend) |
 | CMake / Ninja / Jinja2 | latest | BSD-3-Clause / Apache-2.0 | Dawn build tooling (dev-only, in `.tools/`) |

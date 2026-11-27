@@ -59,7 +59,7 @@ without blocking, every run emits a verdict against `spec.md`, and
 
 ## Stack
 
-- **Zig 0.16** — engine, tools, zero GC.
+- **Zig 0.17** — engine, tools, zero GC. `@cImport` was removed in 0.17; the two C headers (Box2D, miniaudio) are translated at build time by the pinned `translate-c` package in `build.zig.zon`.
 - **Dawn (WebGPU)** — graphics backend (pinned commit, wrapped in `render/`).
 - **GLFW 3.4** — window/input (platform layer).
 - **Box2D v3** + **LuaJIT** + **miniaudio** + **Dear ImGui/ImGuizmo** — planned

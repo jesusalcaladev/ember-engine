@@ -13,6 +13,7 @@
 //! (including a headless CI container) and it is unit-testable.
 
 const std = @import("std");
+const type_info = @import("type_info");
 const engine = @import("engine");
 const core = engine.core;
 
@@ -319,7 +320,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         };
         const baseline = Report{ .text = base_buf[0..base_len] };
         out("== regression gate (tolerance {d:.1}%) ==", .{args.tolerance * 100.0});
-        inline for (@typeInfo(Metric).@"enum".fields) |f| {
+        inline for (type_info.enumFields(Metric)) |f| {
             // `continue` on a runtime condition is not allowed inside an
             // inline for: use a bool guard instead.
             const metric: Metric = @enumFromInt(f.value);

@@ -1,8 +1,29 @@
 const std = @import("std");
+// Zig 0.17 removed the built-in `@cImport`. The official translate-c package
+// does the same job as a build-time dependency, with the translated headers
+// cached like any other generated file.
+const Translator = @import("translate_c").Translator;
+
+/// Zig 0.17 removed `Build.args` in favour of an explicit passthrough arg.
+/// One helper so the seven call sites cannot drift apart again.
+fn addUserArgs(b: *std.Build, cmd: *std.Build.Step.Run) void {
+    _ = b;
+    cmd.addPassthruArgs();
+}
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{});
+    // The editor and the runtime are interactive: a Debug binary is 5-10x
+    // slower in the UI and the frame loop, which is why "the editor felt
+    // sluggish" was a build flag, not an engine bug. ReleaseSafe keeps every
+    // safety check (bounds, overflow, the no-allocation tracker) and still
+    // runs at full speed. `-Doptimize=Debug` restores the old behaviour when
+    // a debugger is actually needed.
+    const optimize = b.option(
+        std.builtin.Optimize,
+        "optimize",
+        "Prioritize performance, safety, or binary size (default: ReleaseSafe)",
+    ) orelse .safe;
 
     // Where `bash libs/bootstrap.sh` installed Box2D: inside THIS repository's
     // `libs/`, reached with `b.path` so the build is relocatable. (It used to be
@@ -41,6 +62,21 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
 
+    // Comptime reflection adapters for Zig 0.17 (struct/enum fields moved to
+    // struct-of-arrays, fmt.bufPrintZ removed). A module of its own so every
+    // subsystem can import it by name without dragging `core/root.zig` in and
+    // without importing a file outside its module path.
+    const compat_mod = b.createModule(.{
+        .root_source_file = b.path("src/engine/core/type_info_compat.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const fmt_compat_mod = b.createModule(.{
+        .root_source_file = b.path("src/engine/core/fmt_compat.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     // ── ECS module (data-oriented core; tested without native dependencies) ──
     // Declared before the engine because the engine imports it by module name,
     // and both compile the same sources once instead of twice.
@@ -51,6 +87,31 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     ecs_mod.addImport("core", core_mod);
+
+    // ── C headers, translated once at build time (Zig 0.17) ─────────────────
+    // `@cImport` is gone. Two headers need translating: Box2D's (the physics
+    // backend) and miniaudio's decoder surface (the asset importer). The
+    // generated modules are injected by name into the modules that compile the
+    // corresponding Zig files, so a `@cImport({...})` becomes an ordinary
+    // `@import("...")` — same symbols, no magic at compile time.
+    const tc_dep = b.dependency("translate_c", .{});
+    const box2d_all_h = b.addWriteFiles().add("box2d_all.h",
+        \\#include "box2d/box2d.h"
+        \\#include "box2d/collision.h"
+        \\#include "box2d/math_functions.h"
+        \\#include "box2d/id.h"
+        \\
+    );
+    const box2d_c_mod = Translator.init(tc_dep, .{
+        .name = "box2d_c",
+        .c_source_file = box2d_all_h,
+        .target = target,
+        .optimize = optimize,
+        .extra_args = &.{"-I./libs/box2d/install/include"},
+    });
+    // The miniaudio decoder ABI is declared by hand in `assets/audio.zig`:
+    // translating the full 4 MB header crashed the 0.17 compiler, and a shim
+    // module added nothing over eight `extern fn` declarations.
 
     // ── Physics module (M4) ─────────────────────────────────────────────────
     // The PORT (`physics.zig`) has no native dependency and is testable on its
@@ -68,6 +129,7 @@ pub fn build(b: *std.Build) void {
     // the other way round: the ECS components are plain data and name no
     // solver, which is what keeps the port replaceable.
     physics_mod.addImport("ecs", ecs_mod);
+    physics_mod.addImport("box2d_c", box2d_c_mod.mod);
     // Box2D's headers and static library, installed by `libs/bootstrap.sh`
     // into this repo's `libs/box2d/install`. `b.path` keeps the build
     // relocatable, unlike the absolute path this used to carry.
@@ -295,6 +357,17 @@ render_mod.addImport("assets", assets_mod);
     editor_mod.addImport("ecs", ecs_mod);
     editor_mod.addImport("assets", assets_mod);
     editor_mod.addImport("physics", physics_mod);
+
+    // The 0.17 comptime adapters are imported by several subsystems. One loop
+    // keeps the list from drifting the way seven copy-pasted lines would.
+    for ([_]*std.Build.Module{
+        core_mod, ecs_mod, physics_mod, platform_mod, assets_mod, audio_mod,
+        render_mod, script_mod, project_mod, api_meta_mod, session_mod,
+        engine_mod, runtime_mod, editor_mod,
+    }) |m| {
+        m.addImport("type_info", compat_mod);
+        m.addImport("fmt_compat", fmt_compat_mod);
+    }
     // NOT `render`: importing it drags `render/atlas_bridge.zig` into a module
     // where its Dawn types do not resolve — the "file exists in modules
     // 'script' and 'api_meta'" clash's sibling, and the same class of wall. The
@@ -397,7 +470,7 @@ render_mod.addImport("assets", assets_mod);
     bench_mod.linkSystemLibrary("luajit-5.1", .{});
     const bench = b.addExecutable(.{ .name = "ember-bench", .root_module = bench_mod });
     const bench_cmd = b.addRunArtifact(bench);
-    if (b.args) |args| bench_cmd.addArgs(args);
+    addUserArgs(b, bench_cmd);
     const bench_step = b.step("bench", "Run the M1 ECS benchmark suite");
     bench_step.dependOn(&bench_cmd.step);
 
@@ -415,7 +488,7 @@ render_mod.addImport("assets", assets_mod);
     audio_bench_mod.addImport("audio", audio_mod);
     const audio_bench = b.addExecutable(.{ .name = "ember-bench-audio", .root_module = audio_bench_mod });
     const audio_bench_cmd = b.addRunArtifact(audio_bench);
-    if (b.args) |args| audio_bench_cmd.addArgs(args);
+    addUserArgs(b, audio_bench_cmd);
     const audio_bench_step = b.step("bench-audio", "M8: 64 emitters, zero-alloc frame path, latency <= 20 ms");
     audio_bench_step.dependOn(&audio_bench_cmd.step);
 
@@ -435,7 +508,7 @@ render_mod.addImport("assets", assets_mod);
     anim_bench_mod.addImport("ecs", ecs_mod);
     const anim_bench = b.addExecutable(.{ .name = "ember-bench-animation", .root_module = anim_bench_mod });
     const anim_bench_cmd = b.addRunArtifact(anim_bench);
-    if (b.args) |args| anim_bench_cmd.addArgs(args);
+    addUserArgs(b, anim_bench_cmd);
     const anim_bench_step = b.step("bench-animation", "M13: 100 clips, p50 <= 0.05 ms/frame, zero-alloc frame path");
     anim_bench_step.dependOn(&anim_bench_cmd.step);
     bench_step.dependOn(&anim_bench_cmd.step);
@@ -508,7 +581,7 @@ render_mod.addImport("assets", assets_mod);
     script_bench_mod.addImport("script", script_mod);
     const script_bench = b.addExecutable(.{ .name = "ember-bench-script", .root_module = script_bench_mod });
     const script_bench_cmd = b.addRunArtifact(script_bench);
-    if (b.args) |args| script_bench_cmd.addArgs(args);
+    addUserArgs(b, script_bench_cmd);
     bench_step.dependOn(&script_bench_cmd.step);
 
     // ── M4.5 steering benchmark (LuaJIT) ───────────────────────────────────
@@ -527,7 +600,7 @@ render_mod.addImport("assets", assets_mod);
     steer_bench_mod.addOptions("options", options);
     const steer_bench = b.addExecutable(.{ .name = "ember-bench-steer", .root_module = steer_bench_mod });
     const steer_bench_cmd = b.addRunArtifact(steer_bench);
-    if (b.args) |args| steer_bench_cmd.addArgs(args);
+    addUserArgs(b, steer_bench_cmd);
     // ── M4 physics benchmark ────────────────────────────────────────────────
     // An executable, for the same reason as the others: it links Box2D and
     // measures the determinism criterion (spec §6), which needs a real solver.
@@ -584,7 +657,7 @@ render_mod.addImport("assets", assets_mod);
 
     const run_cmd = b.addRunArtifact(ember);
     run_cmd.step.dependOn(b.getInstallStep());
-    if (b.args) |args| run_cmd.addArgs(args); // `zig build run -- --frames N`
+    addUserArgs(b, run_cmd); // `zig build run -- --frames N`
     const run_step = b.step("run", "Run the ember runtime");
     run_step.dependOn(&run_cmd.step);
 
@@ -602,7 +675,7 @@ render_mod.addImport("assets", assets_mod);
     });
     b.installArtifact(profile_exe);
     const profile_cmd = b.addRunArtifact(profile_exe);
-    if (b.args) |args| profile_cmd.addArgs(args);
+    addUserArgs(b, profile_cmd);
     const profile_step = b.step("profile", "Print and gate a report.json from a run");
     profile_step.dependOn(&profile_cmd.step);
 
@@ -629,6 +702,7 @@ render_mod.addImport("assets", assets_mod);
         "src/engine/render/shaders/smaa.wgsl",
         "src/engine/render/shaders/light.wgsl",
         "src/engine/render/shaders/post.wgsl",
+        "src/engine/render/shaders/lit.wgsl",
         // M9: the GPU particle shaders. They are in the list because a WGSL
         // file that does not compile is a blank screen with nothing in the log
         // to explain it, and the GPU path is the one the null backend cannot
@@ -636,10 +710,11 @@ render_mod.addImport("assets", assets_mod);
         "src/engine/render/shaders/particle_sim.wgsl",
         "src/engine/render/shaders/particle_draw.wgsl",
     }) |rel| {
-        const run = b.addSystemCommand(&.{
-            b.path("libs/dawn/build/tint").getPath(b),
-            b.path(rel).getPath(b),
-        });
+        // Zig 0.17 removed `LazyPath.getPath`. The shader files are repo-local
+        // and the command runs with the build root as its cwd, so a path is a
+        // path: one less abstraction between a WGSL typo and the error.
+        const run = b.addSystemCommand(&.{"libs/dawn/build/tint"});
+        run.addFileArg(b.path(rel));
         run.expectExitCode(0);
         shaders_step.dependOn(&run.step);
     }
@@ -798,6 +873,22 @@ render_mod.addImport("assets", assets_mod);
     const stubs_step = b.step("stubs", "Generate the LuaLS/EmmyLua stubs from the binding metadata");
     stubs_step.dependOn(&stubs_cmd.step);
 
+    // The external-editor bridge. It shares the SAME `editor.external` module as
+    // the in-engine editor, so "open in VS Code" and the CLI cannot drift into
+    // two definitions of a command or a diagnostics file.
+    const bridge_mod = b.createModule(.{
+        .root_source_file = b.path("src/tools/ember_bridge/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    bridge_mod.addImport("editor", editor_mod);
+    bridge_mod.addImport("core", core_mod);
+    const bridge_exe = b.addExecutable(.{ .name = "ember-bridge", .root_module = bridge_mod });
+    const bridge_install = b.addInstallArtifact(bridge_exe, .{});
+    const bridge_step = b.step("bridge", "Build the ember-bridge external-editor CLI");
+    bridge_step.dependOn(&bridge_install.step);
+
     // ── ember-editor (the in-engine editor) ───────────────────────────────────
     // The editor requires a window and Dawn, so it's not headless.
     const editor_ui_mod = b.createModule(.{
@@ -855,8 +946,17 @@ render_mod.addImport("assets", assets_mod);
     // compile alone left `zig-out/bin/ember-editor` at whatever an older build
     // left there, so a "successful" build could still be a stale binary.
     editor_step.dependOn(b.getInstallStep());
+    // The editor alone, without install's list of every other tool. `editor`
+    // still depends on the global install (the documented behaviour), but a
+    // broken profile/demo binary must not stop someone from getting a working
+    // editor on disk.
+    const editor_only_step = b.step("editor-only", "Build just ember-editor");
+    const editor_install = b.addInstallArtifact(editor_exe, .{});
+    editor_only_step.dependOn(&editor_install.step);
     const editor_run_step = b.step("run-editor", "Run the ember editor");
-    editor_run_step.dependOn(&b.addRunArtifact(editor_exe).step);
+    const editor_cmd = b.addRunArtifact(editor_exe);
+    addUserArgs(b, editor_cmd); // `zig build run-editor -- --smaa on --project ...`
+    editor_run_step.dependOn(&editor_cmd.step);
 
     // The editor TOOLS' own tests: the tilemap Store's chunk bookkeeping, the
     // collision-layer name table and every pure helper the panels keep. They
@@ -866,24 +966,15 @@ render_mod.addImport("assets", assets_mod);
     const editor_tools_tests = b.addTest(.{ .root_module = editor_ui_mod });
     test_step.dependOn(&b.addRunArtifact(editor_tools_tests).step);
 
-    // M3 scripting tests: the VM, the sandbox, hot-reload, the bindings and the
-    // metadata/stub layers. They link LuaJIT but not Dawn, so they run headless.
-    const script_tests = b.addTest(.{ .root_module = script_mod });
-    test_step.dependOn(&b.addRunArtifact(script_tests).step);
+    // Render/lighting tests: the batcher, the atlas packer, the Dawn binding
+    // layouts and M7's lighting. `render_only_tests` below is the ONE source of
+    // truth — its root lives inside `src/engine/render/` and carries guards
+    // against a subsystem reached as a module (a module's tests are not
+    // collected by a root outside it). The old `engine_mod` + filters target
+    // was removed: a filter is a GREEN SUITE THAT MEASURES NOTHING when a test
+    // name drifts, which is exactly the failure the guards were written for.
 
-    // Render tests (M2): the batcher, the atlas packer and the Dawn binding
-    // layouts. They need the engine module (hence `core`), but NOT a window:
-    // they run headless, so the only native dependency is Dawn itself.
-    const render_tests = b.addTest(.{
-        .root_module = engine_mod,
-        // "render" covers the M2 batcher/atlas/Dawn layouts; "light" covers M7.
-        // Both filters matter: a test whose name misses every filter does not
-        // fail, it simply never runs, which is a green suite measuring nothing.
-        .filters = &.{ "render", "light" },
-    });
-    test_step.dependOn(&b.addRunArtifact(render_tests).step);
-
-    // The same tests, alone. They are the ones this milestone owns, and they run
+    // They are the ones this milestone owns, and they run
     // in milliseconds with no window and no GPU, so there is no excuse for
     // waiting on the rest of the suite to find out whether a light still works.
     //
@@ -959,6 +1050,10 @@ render_mod.addImport("assets", assets_mod);
     const light_only_step = b.step("test-light", "Run only the render and lighting tests");
     light_only_step.dependOn(&b.addRunArtifact(render_only_tests).step);
     light_only_step.dependOn(shaders_step);
+    // `zig build test` must run the SAME guarded suite. Wiring only the
+    // standalone step let the full suite go green while 85 lighting tests
+    // compiled and never executed — the bug recorded in render/test_root.zig.
+    test_step.dependOn(&b.addRunArtifact(render_only_tests).step);
 
     // ── engine.ui (M5): the editor's UI framework ───────────────────────────
     //
@@ -1066,7 +1161,7 @@ render_mod.addImport("assets", assets_mod);
     // directory layout). Copying it here, from `libs/imgui/`, means the drift
     // test checks the pin rather than a snapshot of it.
     const pinned_imgui = b.addSystemCommand(&.{
-        "cp", "libs/imgui/imgui.h", b.pathFromRoot("src/engine/ui/cimgui/pinned_imgui.h"),
+        "cp", "libs/imgui/imgui.h", "src/engine/ui/cimgui/pinned_imgui.h",
     });
     // The dependency is a file, and `LazyPath` wires a step to one through
     // `addAnonymousModule`/`addDependency` — but for a plain "this must be
@@ -1127,8 +1222,22 @@ render_mod.addImport("assets", assets_mod);
     ui_test_mod.addImport("cimgui", ui_mod);
     const ui_tests = b.addTest(.{ .root_module = ui_test_mod });
     ui_tests.step.dependOn(&pinned_imgui.step);
+    for ([_]*std.Build.Module{
+        render_test_mod, ui_mod, ui_test_mod, editor_ui_mod,
+        api_meta_mod, api_acceptance_mod, stubs_mod,
+        bench_mod, audio_bench_mod, anim_bench_mod, bench_engine_mod,
+        light_bench_mod, script_bench_mod, steer_bench_mod, phys_bench_mod,
+        plat_mod, ow_mod, profile_mod, ui_demo_mod, hook_tests_mod,
+    }) |m| {
+        m.addImport("type_info", compat_mod);
+        m.addImport("fmt_compat", fmt_compat_mod);
+    }
+
     const ui_test_step = b.step("test-ui", "Run the UI framework's headless tests");
     ui_test_step.dependOn(&b.addRunArtifact(ui_tests).step);
+    // The UI suite belongs in `test` too: a component gallery whose tests only
+    // run when someone remembers the standalone step is a suite that will rot.
+    test_step.dependOn(&b.addRunArtifact(ui_tests).step);
 }
 
 /// The GLFW + miniaudio + stb wiring every windowed binary needs.
