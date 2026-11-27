@@ -28,6 +28,21 @@ pub const Entity = extern struct {
         return self.index == invalid.index;
     }
 
+    /// The two u32s as one u64, low half = index. Zig 0.17 no longer allows
+    /// `@bitCast` on an extern struct, so the conversion is spelled out here
+    /// once instead of at a dozen call sites (and the bit layout is pinned by
+    /// a test below).
+    pub fn toBits(self: Entity) u64 {
+        return @as(u64, self.index) | (@as(u64, self.generation) << 32);
+    }
+
+    pub fn fromBits(value: u64) Entity {
+        return .{
+            .index = @truncate(value),
+            .generation = @truncate(value >> 32),
+        };
+    }
+
     pub fn eql(self: Entity, other: Entity) bool {
         return self.index == other.index and self.generation == other.generation;
     }
@@ -60,7 +75,7 @@ test "invalid sentinel and equality" {
 }
 
 test "hash bucket spread for sequential handles" {
-    var buckets = [_]u8{0} ** 8;
+    var buckets = @as([8]u8, @splat(0));
     var i: u32 = 0;
     while (i < 32) : (i += 1) {
         const e = Entity{ .index = i, .generation = 1 };

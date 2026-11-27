@@ -5,7 +5,7 @@ const std = @import("std");
 /// Inline name: identity for humans, and the key `.zson` overrides match by.
 /// Fixed size keeps it POD (no allocation, no lifetime, byte-copyable).
 pub const Name = struct {
-    bytes: [32]u8 = [_]u8{0} ** 32,
+    bytes: [32]u8 = @as([32]u8, @splat(0)),
     len: u8 = 0,
 
     pub const max_len = 32;
@@ -38,9 +38,9 @@ const testing = std.testing;
 test "Name: init, set, truncation to max_len" {
     const short = Name.init("quad");
     try testing.expectEqualStrings("quad", short.slice());
-    const long = Name.init(&[_]u8{'a'} ** 64);
+    const long = Name.init(&@as([64]u8, @splat('a')));
     try testing.expectEqual(Name.max_len, long.len);
-    try testing.expect(long.eql(&[_]u8{'a'} ** 32));
+    try testing.expect(long.eql(&@as([32]u8, @splat('a'))));
 }
 
 test "Name is 33 bytes: 32 inline plus the length" {

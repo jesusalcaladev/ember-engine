@@ -179,6 +179,30 @@ pub fn UndoStack(comptime Ctx: type) type {
             return act.label;
         }
 
+        /// Undo repeatedly until `at` reaches `target`. A history panel needs
+        /// "revert to here", and looping `undo` is the only honest way to do
+        /// it: every intermediate revert runs, so the world ends in exactly
+        /// the state that point describes (not a recreated approximation).
+        /// Returns how many acts were reversed; a failed revert stops there.
+        pub fn undoTo(self: *Self, target: usize) usize {
+            var n: usize = 0;
+            while (self.at > @min(target, self.acts.items.len)) : (n += 1) {
+                if (self.undo() == null) break;
+            }
+            return n;
+        }
+
+        /// Re-apply acts until the cursor reaches `target`. The History panel
+        /// offers both directions; without this, clicking an undone row was a
+        /// silent no-op because `undoTo` only walks backwards.
+        pub fn redoTo(self: *Self, target: usize) usize {
+            var n: usize = 0;
+            while (self.at < @min(target, self.acts.items.len)) : (n += 1) {
+                if (self.redo() == null) break;
+            }
+            return n;
+        }
+
         /// Re-applies the act after the one last undone.
         pub fn redo(self: *Self) ?[]const u8 {
             if (!self.canRedo()) return null;

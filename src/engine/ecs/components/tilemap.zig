@@ -131,7 +131,7 @@ pub const TileSet = struct {
 /// is DUPLICATED ✓ and the two copies agree by convention ✓ — and this
 /// comment is that convention ✓.
 pub const InlinePath = struct {
-    bytes: [max_len]u8 = [_]u8{0} ** max_len,
+    bytes: [max_len]u8 = @as([max_len]u8, @splat(0)),
     len: u8 = 0,
 
     pub const max_len = 128;

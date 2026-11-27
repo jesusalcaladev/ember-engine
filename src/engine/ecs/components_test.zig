@@ -45,9 +45,9 @@ test "the existing component sizes are unchanged" {
     try testing.expectEqual(@as(usize, 40), @sizeOf(c.Transform));
     try testing.expectEqual(@as(usize, 8), @sizeOf(c.Parent));
     try testing.expectEqual(@as(usize, 12), @sizeOf(c.Velocity));
-    // 56: M7's `coverage_index` (an i32) is part of the Sprite now. See the
-    // matching note in `components/sprite.zig`.
-    try testing.expectEqual(@as(usize, 56), @sizeOf(c.Sprite));
+    // 60: M7's `coverage_index` (i32) and `normal_strength` (f32) are both part
+    // of the Sprite now. See the matching note in `components/sprite.zig`.
+    try testing.expectEqual(@as(usize, 68), @sizeOf(c.Sprite));
     try testing.expectEqual(@as(usize, 4), @sizeOf(c.Script));
     try testing.expectEqual(@as(usize, 8), @sizeOf(c.StateMachine));
     // M8: 8 (tick) + 8 (VoiceRef, two u32) + 4 f32 + u16 + 2 bools, padded to

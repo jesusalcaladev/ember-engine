@@ -13,6 +13,7 @@
 //!   (spec §3.1: the frame allocates nothing but the frame arena).
 //! - Structural changes never scan: swap-remove + O(1) slot fix-up.
 
+const type_info = @import("type_info");
 const std = @import("std");
 const components = @import("components.zig");
 const archetype_mod = @import("archetype.zig");
@@ -611,7 +612,7 @@ fn keyOfTypes(comptime types: []const type) KeyOf(types.len) {
     var ids: [types.len]ComponentId = undefined;
     inline for (types, &ids) |T, *slot| slot.* = components.componentId(T);
     std.mem.sort(ComponentId, &ids, {}, std.sort.asc(ComponentId));
-    var mask = Mask.initEmpty();
+    var mask = Mask.empty;
     for (ids) |id| mask.set(id);
     return .{ .mask = mask, .ids = ids };
 }
@@ -621,14 +622,14 @@ fn KeyOf(comptime n: usize) type {
 }
 
 fn fieldCount(comptime Tuple: type) usize {
-    return @typeInfo(Tuple).@"struct".fields.len;
+    return type_info.fields(Tuple).len;
 }
 
 /// Component types of a *comptime* tuple whose items are the types themselves
 /// (`.{ Transform, Velocity }`), which is what `reserve` takes.
 fn typesOfTuple(comptime tuple: anytype) []const type {
     comptime {
-        const len = @typeInfo(@TypeOf(tuple)).@"struct".fields.len;
+        const len = type_info.fields(@TypeOf(tuple)).len;
         var types: [len]type = undefined;
         for (tuple, &types) |item, *slot| {
             slot.* = if (@TypeOf(item) == type) item else @TypeOf(item);
@@ -641,16 +642,16 @@ fn typesOfTuple(comptime tuple: anytype) []const type {
 /// Component types of a tuple struct, i.e. `struct { Transform, Name }`.
 fn typesOfFields(comptime Tuple: type) []const type {
     comptime {
-        const info = @typeInfo(Tuple).@"struct";
-        var types: [info.fields.len]type = undefined;
-        for (info.fields, &types) |field, *slot| slot.* = field.type;
+        const fields = type_info.fields(Tuple);
+        var types: [fields.len]type = undefined;
+        for (fields, &types) |field, *slot| slot.* = field.@"type";
         const final = types;
         return &final;
     }
 }
 
 fn single(id: ComponentId) Mask {
-    var mask = Mask.initEmpty();
+    var mask = Mask.empty;
     mask.set(id);
     return mask;
 }

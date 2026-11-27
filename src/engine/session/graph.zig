@@ -295,8 +295,8 @@ pub const Graph = struct {
     /// stack and a seen list, bounded: a graph is allowed to have a cycle, and a
     /// cycle through a recursive walk is a stack overflow.
     pub fn reachable(self: *const Graph, from: NodeId, target: NodeId) bool {
-        var stack = [_]NodeId{0} ** max_walk;
-        var seen = [_]NodeId{0} ** max_walk;
+        var stack = @as([max_walk]NodeId, @splat(0));
+        var seen = @as([max_walk]NodeId, @splat(0));
         var depth: usize = 0;
         var counted: usize = 0;
         stack[depth] = from;

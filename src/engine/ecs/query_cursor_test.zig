@@ -59,7 +59,7 @@ test "a query visits every matching row exactly once, across archetypes" {
     }
 
     const expected: usize = 9;
-    var seen = [_]bool{false} ** 16;
+    var seen = @as([16]bool, @splat(false));
     var count: usize = 0;
 
     var q = world.query(.{Transform});

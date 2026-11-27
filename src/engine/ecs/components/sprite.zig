@@ -45,6 +45,12 @@ pub const Sprite = struct {
     layer: u16 = 0,
     /// Size in world units (the Transform's scale multiplies this).
     size: Vec2 = unit,
+    /// The point of the sprite that sits on the Transform's position, in
+    /// normalized sprite units: (0,0) is the top-left corner, (1,1) the bottom-right,
+    /// and (0.5,0.5) is centred — the legacy behaviour, which is why the default
+    /// leaves every existing scene unchanged. This only shifts the drawn quad;
+    /// physics, colliders and occluders keep the Transform as the object's origin.
+    pivot: Vec2 = .{ .x = 0.5, .y = 0.5 },
     /// How the quad is masked. `quad` is the default so an existing sprite is
     /// unchanged, and so a prototype drawn with `sprite.circle` and then given
     /// real art is one line, not a rewrite.
@@ -89,6 +95,12 @@ pub const Sprite = struct {
     /// then it is -1 and automatic occluders fall back to their rectangle — the
     /// current behaviour, unchanged, and the reason -1 is not a regression.
     coverage_index: i32 = -1,
+    /// Strength of normal-map lighting on this sprite. Full strength by
+    /// default: it matches `lighting.normal_strength`, and the normal is
+    /// derived from the sprite's own alpha at draw time, so an unauthored
+    /// sprite already has relief and there is no map to author. 0 is the
+    /// explicit flat/legacy opt-out; up to 2 is stylized exaggeration.
+    normal_strength: f32 = 1.0,
 };
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -101,17 +113,19 @@ test "Sprite is POD with sane defaults (the .zson baseline)" {
     try testing.expectEqual(@as(u8, 0), s.atlas);
     try testing.expectEqual(@as(u16, 0), s.layer);
     try testing.expectEqual(@as(f32, 1), s.size.x);
+    try testing.expectEqual(@as(f32, 0.5), s.pivot.x);
+    try testing.expectEqual(@as(f32, 0.5), s.pivot.y);
     try testing.expectEqual(@as(f32, 1), s.uv[2]);
     try testing.expectEqual(Blend.alpha, s.blend);
     try testing.expect(s.visible);
+    try testing.expectEqual(@as(f32, 1), s.normal_strength);
     // Kept small on purpose: the 50k canonical scene multiplies this by 50000,
-    // so 56 B/sprite is 2.8 MB of column data (spec §5 allows it, but it is
+    // so 68 B/sprite is 3.4 MB of column data (spec §5 allows it, but it is
     // pure cache pressure in the render walk).
     //
-    // 56 and not the 52 this used to pin: M7 added `coverage_index` (an i32
-    // index into the lighting coverage store), and the pinned size was not
-    // updated with it. The field is real data, so the number moves and the
-    // comment follows it rather than the field being packed away to keep a
-    // stale constant.
-    try testing.expectEqual(@as(usize, 56), @sizeOf(Sprite));
+    // 68 and not the 60 this used to pin: `pivot` is another Vec2 of real
+    // per-sprite data, so the number moves and the comment follows it rather
+    // than a field being packed away to keep a stale constant. The 60 before
+    // it was itself late to follow M7's `coverage_index` and `normal_strength`.
+    try testing.expectEqual(@as(usize, 68), @sizeOf(Sprite));
 }

@@ -152,11 +152,12 @@ pub const Rendering = struct {
     max_sprites: i32 = 50_000,
 };
 
-/// How the 2D lighting system resolves shadows.
+/// How the 2D lighting system resolves shadows and shades sprites.
 ///
-/// Separate from `rendering` because these are the numbers that decide what a
-/// frame COSTS, and a developer tuning a game on a laptop wants them somewhere
-/// they can find them rather than inferred from a draw-call budget.
+/// Separate from `rendering` because the shadow numbers decide what a frame
+/// COSTS, and a developer tuning a game on a laptop wants them somewhere they
+/// can find them rather than inferred from a draw-call budget. The look dials
+/// live here too: they are scene-wide, unlike a sprite's own override.
 
 pub const Lighting = struct {
     /// Shadow-map resolution, in cells along the longest side of the view. This is
@@ -178,6 +179,19 @@ pub const Lighting = struct {
     /// screen pixels. It stays a dial: a project that wants crisper contact
     /// shadows sets it back, and pays 2.8x for them.
     shadow_resolution: i32 = 1024,
+    /// Normal strength for sprites that do not override it on the component.
+    /// 1 is full strength; the default keeps every existing scene lit while
+    /// giving a project one dial for the whole look.
+    normal_strength: f32 = 1.0,
+    /// Fake bounce light: a cheap lift on surfaces facing other lit surfaces,
+    /// standing in for a global-illumination pass. 0 turns it off.
+    bounce_intensity: f32 = 0.25,
+    /// How far light wraps around a caster's edge. A little bleed keeps contact
+    /// shadows from reading as hard cut-outs.
+    bleed: f32 = 0.35,
+    /// Contact darkening where geometry meets a surface. Keeps props from
+    /// looking like they float above the ground.
+    ao_strength: f32 = 0.6,
 };
 
 pub const Physics = struct {

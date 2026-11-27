@@ -16,6 +16,7 @@
 //! structural work first, or buffer the handles in the frame arena and apply
 //! them after the loop.
 
+const type_info = @import("type_info");
 const std = @import("std");
 const components = @import("components.zig");
 const archetype_mod = @import("archetype.zig");
@@ -129,7 +130,7 @@ pub fn Query(comptime WorldT: type, comptime with: anytype, comptime without: an
 }
 
 fn countOf(comptime tuple: anytype) usize {
-    return @typeInfo(@TypeOf(tuple)).@"struct".fields.len;
+    return type_info.fields(@TypeOf(tuple)).len;
 }
 
 /// Comptime tuple -> slice of the types it contains (values are accepted too,
@@ -149,7 +150,7 @@ fn TypesOf(comptime tuple: anytype) []const type {
 
 fn maskOfTypes(comptime tuple: anytype) Mask {
     const types = TypesOf(tuple);
-    var mask = Mask.initEmpty();
+    var mask = Mask.empty;
     inline for (types) |T| mask.set(components.componentId(T));
     return mask;
 }

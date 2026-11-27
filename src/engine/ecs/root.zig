@@ -55,4 +55,10 @@ test {
     _ = @import("camera.zig");
     _ = @import("animation.zig");
     _ = @import("ui_system.zig");
+    // M15: the tile store's own file and the pure-data tile component file
+    // both carry tests. The component file is normally reached through the
+    // `components` facade, but naming it here keeps the collection point of
+    // this module's tests in this root rather than in a façade's test block.
+    _ = @import("tilemap.zig");
+    _ = @import("components/tilemap.zig");
 }

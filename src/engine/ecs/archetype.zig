@@ -49,7 +49,7 @@ pub const Archetype = struct {
     pub fn init(allocator: std.mem.Allocator, ids: []const ComponentId) !Archetype {
         const owned_ids = try allocator.alloc(ComponentId, ids.len);
         @memcpy(owned_ids, ids);
-        var mask = Mask.initEmpty();
+        var mask = Mask.empty;
         for (owned_ids) |id| mask.set(id);
 
         const columns = try allocator.alloc(Column, ids.len);
@@ -239,18 +239,18 @@ test "archetype: mask matching with exclusions" {
     var arch = try Archetype.init(alloc, &.{ 0, 1 }); // Name + Transform
     defer arch.deinit(alloc);
 
-    var required = Mask.initEmpty();
+    var required = Mask.empty;
     required.set(0);
     // Contains Name: matches.
-    try std.testing.expect(arch.matches(required, Mask.initEmpty()));
+    try std.testing.expect(arch.matches(required, Mask.empty));
     // An empty requirement matches every archetype ("all entities").
-    try std.testing.expect(arch.matches(Mask.initEmpty(), Mask.initEmpty()));
+    try std.testing.expect(arch.matches(Mask.empty, Mask.empty));
     // A required id that is absent: no match.
-    var parent_required = Mask.initEmpty();
+    var parent_required = Mask.empty;
     parent_required.set(2);
-    try std.testing.expect(!arch.matches(parent_required, Mask.initEmpty()));
+    try std.testing.expect(!arch.matches(parent_required, Mask.empty));
     // An excluded id that is present: no match.
-    var transform_excluded = Mask.initEmpty();
+    var transform_excluded = Mask.empty;
     transform_excluded.set(1);
     try std.testing.expect(!arch.matches(required, transform_excluded));
 }

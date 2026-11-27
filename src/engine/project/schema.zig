@@ -156,9 +156,13 @@ pub const sections: []const Section = &.{
     },
     .{
         .name = "lighting",
-        .tooltip = "2D lighting budgets: what shadows are allowed to cost.",
+        .tooltip = "2D lighting: the shadow cost budget and the scene-wide look dials.",
         .fields = &.{
             .{ .name = "shadow_resolution", .type = .int, .default = "1024", .min = 256, .max = 8192, .tooltip = "Shadow map resolution, longest side in cells. This is the shadow quality dial AND the per-frame cost dial, because the mask raster and the angular sweep run every time an occluder moves and both are linear in area. Measured: 2048 costs 26.6 ms/frame of lighting on a moving-occluder frame against 9.5 ms here, and over a 1920-wide view 1024 is already one texel per ~2x2 screen pixels." },
+            .{ .name = "normal_strength", .type = .float, .default = "1", .min = 0, .max = 2, .tooltip = "Normal strength for sprites that do not override it. 0 is flat/legacy, 1 is full strength, 2 is stylized exaggeration; the normal comes from the sprite's alpha, so there is no map to author." },
+            .{ .name = "bounce_intensity", .type = .float, .default = "0.25", .min = 0, .max = 2, .tooltip = "Fake bounce light, a cheap stand-in for global illumination on surfaces facing other lit surfaces. 0 turns it off." },
+            .{ .name = "bleed", .type = .float, .default = "0.35", .min = 0, .max = 1, .tooltip = "How far light wraps around a caster's edge. A little bleed keeps contact shadows from looking like hard cut-outs." },
+            .{ .name = "ao_strength", .type = .float, .default = "0.6", .min = 0, .max = 1, .tooltip = "Contact darkening where geometry meets a surface. Keeps props from looking like they float." },
         },
     },
     .{

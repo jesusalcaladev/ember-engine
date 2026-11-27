@@ -93,7 +93,7 @@ pub const Pair = struct {
 /// 16-entry table of short strings is not where memory should go, and the
 /// settings outlive every body that refers to one.
 pub const Registry = struct {
-    names: [layer_count]?[]const u8 = [_]?[]const u8{null} ** layer_count,
+    names: [layer_count]?[]const u8 = @as([layer_count]?[]const u8, @splat(null)),
 
     /// `true` when every name is empty, which is the "layers off" case. Kept
     /// rather than inferred at every call site so the fast path is one bool

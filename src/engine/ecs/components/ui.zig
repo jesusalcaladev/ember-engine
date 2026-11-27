@@ -34,7 +34,7 @@ pub const Rect2 = core_math.Rect2;
 /// registry forbids, and an allocation would be frame-loop work. Truncation at
 /// `max_len` is silent and documented (the same contract `Name` has).
 pub const InlineText = struct {
-    bytes: [max_len]u8 = [_]u8{0} ** max_len,
+    bytes: [max_len]u8 = @as([max_len]u8, @splat(0)),
     len: u8 = 0,
 
     pub const max_len = 128;
@@ -201,7 +201,7 @@ test "InlineText sets, slices and truncates at max_len" {
     try testing.expect(t.eql("Hello"));
     try testing.expect(!t.eql("Hell"));
 
-    const long = [_]u8{'a'} ** (InlineText.max_len + 40);
+    const long = @as([(InlineText.max_len + 40)]u8, @splat('a'));
     t.set(&long);
     try testing.expectEqual(@as(u8, InlineText.max_len), t.len);
     try testing.expectEqual(InlineText.max_len, t.slice().len);

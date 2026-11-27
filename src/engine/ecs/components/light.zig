@@ -68,7 +68,7 @@ pub const ShadowFilter = enum(u8) {
 /// load for the same reason the collision shape's is.
 pub const OccluderPolygon = struct {
     /// Vertices, x/y pairs. Ignored past `count`.
-    points: [max_occluder_points * 2]f32 = [_]f32{0} ** (max_occluder_points * 2),
+    points: [max_occluder_points * 2]f32 = @as([(max_occluder_points * 2)]f32, @splat(0)),
     /// How many vertices are real.
     count: u8 = 0,
     /// A closed polygon casts a shadow and contains; an open one (a fence, a
@@ -430,6 +430,15 @@ pub const Environment = struct {
     /// the world rather than of any one light.
     fog: [2]f32 = .{ 0, 0 },
     fog_color: [4]f32 = .{ 0.5, 0.5, 0.55, 1 },
+
+    /// Cinematic grade, all opt-in and zero-cost when left at 0.
+    /// Vignette darkens the corners; grain adds a fine, stable luminance noise;
+    /// chromatic splits the red and blue channels radially towards the edges.
+    /// They live on Environment for the same reason fog and bloom do: they are
+    /// per-frame values the composite pass reads, not per-object materials.
+    vignette: f32 = 0,
+    grain: f32 = 0,
+    chromatic: f32 = 0,
 
     /// Whether fog reaches the given distance.
     pub fn foggy(self: Environment) bool {

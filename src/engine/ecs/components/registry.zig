@@ -18,6 +18,7 @@
 //! adding one line to `component_list` below — and APPENDING, never inserting:
 //! dense ids are part of the `.zson` contract.
 
+const type_info = @import("type_info");
 const std = @import("std");
 
 const name_mod = @import("name.zig");
@@ -223,14 +224,14 @@ fn assertPlainData(comptime T: type, comptime origin: type) void {
         .@"enum" => {},
         .optional => |o| assertPlainData(o.child, origin),
         .array => |a| assertPlainData(a.child, origin),
-        .@"struct" => |s| inline for (s.fields) |f| assertPlainData(f.type, origin),
+        .@"struct" => inline for (type_info.fields(T)) |f| assertPlainData(f.type, origin),
         else => @compileError("component " ++ @typeName(origin) ++ ": field type " ++ @typeName(T) ++ " is not plain data (no pointers, slices or unions allowed)"),
     }
 }
 
 fn assertDefaultable(comptime T: type) void {
     switch (@typeInfo(T)) {
-        .@"struct" => |s| inline for (s.fields) |f| {
+        .@"struct" => inline for (type_info.fields(T)) |f| {
             if (f.default_value_ptr == null)
                 @compileError("component " ++ @typeName(T) ++ ": field '" ++ f.name ++ "' has no default; defaults are the .zson baseline");
             assertDefaultable(f.type);

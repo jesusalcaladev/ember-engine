@@ -45,6 +45,7 @@
 //! `schema.validate` does that, so the UI can load a config it disagrees with,
 //! show the problem and let the user fix it.
 
+const type_info = @import("type_info");
 const std = @import("std");
 const core = @import("core");
 const config = @import("config.zig");
@@ -304,8 +305,8 @@ const Parser = struct {
         if (!self.accept('{')) {
             return self.fail(error.Malformed, "expected '{{' after section '{s}'", .{section});
         }
-        const fields = @typeInfo(T).@"struct".fields;
-        var seen = [_]bool{false} ** fields.len;
+        const fields = type_info.fields(T);
+        var seen = @as([fields.len]bool, @splat(false));
         while (true) {
             self.skipTrivia();
             if (self.pos >= self.text.len) {
@@ -375,7 +376,7 @@ const Parser = struct {
             },
             .@"struct" => try self.parseSectionBody(T, name, out),
             .pointer => |ptr| {
-                if (ptr.size == .slice and ptr.is_const and ptr.child == []const u8) {
+                if (ptr.size == .slice and ptr.attrs.@"const" and ptr.child == []const u8) {
                     try self.parseStringList(out);
                 } else {
                     @compileError("project.config field '" ++ name ++ "': unsupported type " ++ @typeName(T));
@@ -476,7 +477,7 @@ fn parseFloatLoose(comptime T: type, tok: []const u8) !T {
 fn enumOptions(comptime T: type) []const u8 {
     comptime {
         var out: []const u8 = "";
-        for (@typeInfo(T).@"enum".fields, 0..) |f, i| {
+        for (type_info.enumFields(T), 0..) |f, i| {
             if (i != 0) out = out ++ ", ";
             out = out ++ "\"" ++ f.name ++ "\"";
         }
@@ -524,7 +525,7 @@ pub fn encodeToString(allocator: Allocator, cfg: *const Config) ![]u8 {
 /// reuse this at indent + 2.
 fn encodeSectionBody(comptime section: []const u8, value: anytype, w: *Writer, indent: usize) !void {
     try w.writeAll("{\n");
-    inline for (@typeInfo(@TypeOf(value.*)).@"struct".fields) |f| {
+    inline for (type_info.fields(@TypeOf(value.*))) |f| {
         try writeIndent(w, indent + 2);
         try w.writeAll(f.name);
         try w.writeAll(" ");
