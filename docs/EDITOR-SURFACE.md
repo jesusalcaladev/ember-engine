@@ -158,10 +158,10 @@ occluder.get_polygon(actor) -> table -- an editor that drags vertices reads this
 environment.new(actor)                        -- without this the rest is unreachable
 environment.set_ambient(actor, r, g, b, a)
 environment.set_clear(actor, r, g, b, a)
-environment.set_sky(actor, r, g, b)
 environment.set_bloom(actor, intensity, threshold)
 environment.set_tonemap(actor, on)
 environment.set_fog(actor, near, far)
+environment.set_grade(actor, vignette, grain, chromatic) -- cinematic post grade, 0 = off
 ```
 
 **The system itself**, not an actor — for a quality dropdown and a perf panel:
@@ -214,7 +214,9 @@ Build against this list as things to request, not things to use.
 - **`actor.remove_component` refuses `Transform`.** An actor with no transform
   has no position, and everything else assumes it exists.
 - **LuaJIT has no `for` as a variable name** and the engine's `math` global
-  shadows the stdlib one (and has no `pi`). Both have already cost time.
+  shadows the stdlib one. The constants that matter (`math.pi`, `math.tau`) are
+  now installed explicitly; the rest of the stdlib's `math` is still absent by
+  design, so use the engine's wrappers. Both have already cost time.
 - **Anything called per frame must not allocate** (spec §3.1). The overlap query
   uses a fixed scratch buffer for this reason and can return more results than
   fit — check the count, grow, re-query.

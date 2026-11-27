@@ -23,9 +23,11 @@
 
 ---
 
-## Parked: `TileMapLayer`
+## See also: `TileMapLayer`
 
-The type exists (`components/tilemap.zig`) but is **not registered**: the registry entry and the Lua module are both commented out ("M15 PARKED"). The editor's tilemap workspace can still use the type.
+`TileMapLayer` is registered (id 28) and wired through the renderer, the tile
+colliders and the `tilemap.*` Lua module. It is a *level* component, not a UI
+one — see [TileMapLayer](TileMapLayer.md) and [the tilemap guide](../tilemap.md).
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|

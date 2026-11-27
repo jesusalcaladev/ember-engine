@@ -40,7 +40,7 @@ This is the engine's own reference. If you are looking for how to *build* someth
 | 25 | [`UiButton`](UiButton.md) | A clickable box | `ui.zig` |
 | 26 | [`UiPanel`](UiPanel.md) | A filled box | `ui.zig` |
 | 27 | [`UiProgressBar`](UiProgressBar.md) | A 0..1 bar | `ui.zig` |
-| — | [`TileMapLayer`](TileMapLayer.md) | **Parked**: not registered | `tilemap.zig` |
+| 28 | [`TileMapLayer`](TileMapLayer.md) | A chunked grid of tiles — the level itself | `tilemap.zig` |
 | — | [`LightBase`](LightBase.md) | A shared struct, not a component | `light.zig` |
 
 > **The dense id is the on-disk format.** A `.zson` file stores `Timer { ... }`, and the id is what the decoder looks up. Adding a component means APPENDING a line to the registry — never inserting, which would renumber every committed scene.
@@ -116,7 +116,7 @@ The order inside the fixed step is a **contract**, not an accident: a script tha
 9. `SoundEmitter2D.autoplay` is **never acted on**.
 10. `Velocity` is **not integrated** by any engine system.
 11. The hierarchy resolver is not called by the shipped frame loops.
-12. The runtime has **no physics system**: every `physics.*` binding is inert there (the editor has one).
+12. The runtime **does** have a physics system (`src/runtime/main.zig`: `physics.System` is created, stepped in the fixed window and focus-tied to the camera), so `physics.*` bindings work in a shipped game. An editor build that does not create one still makes them inert.
 13. `Collider2D` without a `RigidBody2D` is **inert**.
 14. `LightOccluder2D` in `auto_sdf` **skips the entity** without a `Sprite`.
 15. `sprite.layer` is clamped to a byte in the GPU instance.

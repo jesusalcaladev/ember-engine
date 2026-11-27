@@ -22,8 +22,7 @@
 - [x] **Carga de escena en runtime** - `--scene game.zson` + `scripts { behavior "..." }` (el ORDEN es el id) → el actor con `Script {script: N}` ejecuta ese behaviour
 - [x] **Steering** - Seek, flee, arrive, pursue, evade, wander, flock, obstacle avoidance
       - ⚠️ **escrito y probado, pero detrás de `-Dsteering` (off)**: `world.nearby` mide ~16 µs por llamada
-- [ ] **Pathfinding** - **NO EXISTE.** No hay A*, ni navmesh, ni navegación. `line_of_sight` sí (`physics.line_of_sight`).
-      - La versión anterior de este doc lo marcaba como hecho: mentía.
+- [x] **Pathfinding** - A* real sobre rejilla (`src/engine/script/nav.zig`: min-heap, heurística, suavizado por línea de visión y ruta parcial), expuesto a Lua como `ai.*` y conectado al runtime (`runtime/main.zig:1128-1133`). No hay aún navmesh para niveles no-grid.
 - [x] **Input System** - Keyboard, mouse, gamepad, action mapping, action buffer
 - [x] **UI System** - El del editor (ImGui) **y** el de juego (M14: Label, Button, Panel, ProgressBar, fuentes TTF)
 
@@ -429,8 +428,7 @@ recolectaban nunca (el mismo fallo, en pequeño):
 ---
 
 ## 🟡 M9 FX / PARTÍCULAS - PARCIAL
-- [ ] **GPU Particles** - Compute shader, 100k particles ≤ 1ms GPU — **NO EXISTE.**
-      Las partículas actuales son de CPU (`ParticleEmitter2D` con backend `.cpu`).
+- [x] **GPU Particles** - compute + draw sobre storage buffer (`render/particles_gpu.zig`, shaders `particle_sim.wgsl`/`particle_draw.wgsl`), conectado al frame loop (`runtime/main.zig:1816,2016`). `particles.set_backend(self, "gpu")` elige el backend en runtime.
 - [x] **Soft Bloom** - For lights (`render/light.zig`, medido)
 - [x] **Scene Transitions** - Fades (`render/fade.zig` + `scene.fade_*`)
 - [x] **Fog / Tonemap** - En el pase de post (`render/shaders/post.wgsl`)
@@ -476,13 +474,15 @@ recolectaban nunca (el mismo fallo, en pequeño):
 
 ---
 
-## ❌ M15 TILEMAP - NO INICIADO (aparcado)
-- [ ] **TileSet** - Atlas regions, physics layers, autotiling (16/47-blob/Wang)
-- [ ] **TileMapLayer** - Chunked storage, dirty-chunk upload, viewport culling
-      - Los TIPOS existen (`components/tilemap.zig`, `render/tilemap.zig`, `physics/tilemap.zig`),
-        pero el componente **no está registrado** (`registry.zig`: "M15 PARKED") y el módulo
-        `tilemap.*` de Lua **no está instalado** (`bindings.zig`). Documentado pero inalcanzable.
-- [ ] **Tile Collision** - Per-tile collision, nav cost, triggers
+## ✅ M15 TILEMAP - HECHO Y CABLEADO
+- [x] **TileSet / TileMapLayer** - el componente está registrado (id 28), el store guarda chunks
+      16x16 con versiones y dirty bits, el renderer sube sólo los chunks visibles y el módulo Lua
+      `tilemap.*` está instalado. Los comentarios "M15 PARKED" que queden en el árbol son deuda
+      documental, no código desactivado.
+- [x] **Tile Collision** - un cuerpo estático por chunk y una caja por tile sólido
+      (`physics/tilemap.zig`), sincronizado en cada paso fijo (`runtime/main.zig:1823`).
+- [x] **Level file** - el scene apunta a un asset `.tilemap` y los tiles viajan con el nivel.
+      Ver `docs/reference/tilemap.md`.
 
 ---
 
@@ -503,7 +503,7 @@ recolectaban nunca (el mismo fallo, en pequeño):
 | Gap | Nota | Home propuesto |
 |---|---|---|
 | **Shaders / Material System** | M2 dice "simple materials"; no user shader path | M18 |
-| **Navmesh** | M4.5 **NO** trae grid A* (no existe A* todavía); el navmesh bake queda sin sitio | M18 |
+| **Navmesh** | M4.5 trae grid A* (`ai.*`); falta el bake para niveles no-grid | M18 |
 | **Skeletal Animation / IK** | M13 is sprite/transform only; 2D rig unplaced | M18/M19 |
 | **Save slots & settings** | Bit-exact serialize exists; no user-facing slots | M19 |
 | **Input remapping** | Action mapping in M3; rebinding at runtime unplaced | M19 |

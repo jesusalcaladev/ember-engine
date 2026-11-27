@@ -15,14 +15,17 @@
 | `tonemap` | `bool` | `false` | Screen-space tonemap |
 | `fog` | `[2]f32` | `{0,0}` | Fog near and far in world units. 0 disables it |
 | `fog_color` | `[4]f32` | `{0.5,0.5,0.55,1}` | The fog colour |
+| `vignette` | `f32` | `0` | Corner darkening, 0..1. Zero skips the effect |
+| `grain` | `f32` | `0` | Fine film grain, applied after tonemap. Zero skips it |
+| `chromatic` | `f32` | `0` | Radial red/blue split. Zero skips the two extra samples |
 
 **Driven by:** `render/lighting_driver.zig` — the **first** `Environment` in the world, read **every frame** (a script can change it mid-run).
 
-**Lua:** `environment.new(self)`, `environment.set_ambient(self, r, g, b, energy)`, `environment.set_clear`, `environment.set_bloom(self, intensity, threshold)`, `environment.set_tonemap`, `environment.set_fog(self, near, far)`, plus the getters.
+**Lua:** `environment.new(self)`, `environment.set_ambient(self, r, g, b, energy)`, `environment.set_clear`, `environment.set_bloom(self, intensity, threshold)`, `environment.set_tonemap`, `environment.set_fog(self, near, far)`, `environment.set_grade(self, vignette, grain, chromatic)`, plus the getters.
 
-**Connects to:** the lighting driver (ambient) and the post chain (bloom, tonemap, fog).
+**Connects to:** the lighting driver (ambient) and the post chain (bloom, tonemap, fog, vignette, grain, chromatic aberration).
 
-**Gotcha:** only `ambient` is mapped into the renderer's `SceneEnvironment` by `toScene`; the rest are read by the post pass.
+**Gotcha:** all nine dials are copied into the renderer's `SceneEnvironment` by `toScene` every frame. The post pass branches each one out at zero, so an ungraded scene pays nothing for them.
 
 ---
 

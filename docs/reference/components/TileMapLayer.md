@@ -1,8 +1,15 @@
-# TileMapLayer — PARKED, not registered
+# TileMapLayer — a chunked grid of tiles
 
-**Registry name:** `TileMapLayer` · **not registered** · `src/engine/ecs/components/tilemap.zig`
+**Registry name:** `TileMapLayer` · **id 28** · `src/engine/ecs/components/tilemap.zig`
 
-The type exists (`components/tilemap.zig`) but is **not registered**: the registry entry and the Lua module are both commented out ("M15 PARKED"). The editor's tilemap workspace can still use the type.
+The component is registered (append-only id 28) and wired end to end: the recipe lives
+here, the tiles live in `ecs.tilemap.Store`, `render/tilemap.zig` draws the visible
+chunks, `physics/tilemap.zig` builds one static body per solid tile, and the
+`tilemap.*` Lua module drives it. See [the tilemap guide](../tilemap.md).
+
+Older revisions of this page — and some comments still in the tree — called it
+"M15 PARKED". That is stale: the five M15 commits at HEAD registered the component
+and installed the module.
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|

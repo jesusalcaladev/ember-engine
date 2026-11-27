@@ -12,8 +12,8 @@
 | `body_type` | `u8` | `2` | 0 fixed, 1 kinematic, 2 dynamic |
 | `linear_velocity` | `Vec2` | `{0,0}` | Kept in the component as well as in the solver, so gameplay reads and writes it without a physics call |
 | `angular_velocity` | `f32` | `0.0` | Radians per second |
-| `linear_damping` | `f32` | `0.0` | Passed to the solver |
-| `angular_damping` | `f32` | `0.0` | Passed to the solver |
+| `linear_damping` | `f32` | `0.0` | Synced to the solver on the next `pushDown` when it changes |
+| `angular_damping` | `f32` | `0.0` | Synced to the solver on the next `pushDown` when it changes |
 | `gravity_scale` | `f32` | `1.0` | Gravity multiplier. 1.0 = normal gravity, not "no gravity" |
 | `fixed_rotation` | `bool` | `false` | Lock rotation |
 | `allow_sleep` | `bool` | `true` | Sleeping is allowed by default |
@@ -24,7 +24,7 @@
 
 **Driven by:** `physics/system.zig` — `step`, whose order *is* the contract: **pushDown** (ECS → solver: the transform is snapshotted into `prev_*`, velocity is written **only if it changed**, otherwise nothing ever sleeps) → **step** (fixed 60 Hz) → **pullUp** (the solver's authoritative position into `Transform`) → **publishContacts** (the `collision` signal, one event per side).
 
-**Lua:** `actor.set_linear_velocity(self, vx, vy)`, `actor.get_linear_velocity(self)`, `actor.apply_impulse(self, ix, iy)`, `actor.is_awake(self)`, `physics.set_body_type(self, kind)`, `physics.set_body_enabled(self, on)`, `physics.create_shape(self, kind, hw, hh)`, `physics.set_layers(self, layer, mask)`.
+**Lua:** `actor.set_linear_velocity(self, vx, vy)`, `actor.get_linear_velocity(self)`, `actor.apply_impulse(self, ix, iy)`, `actor.is_awake(self)`, `actor.get_physics(self)`, `actor.set_gravity_scale(self, scale)`, `actor.set_damping(self, linear, angular)`, `actor.set_fixed_rotation(self, on)`, `actor.set_bullet(self, on)`, `actor.set_awake(self, awake)`, `physics.set_body_type(self, kind)`, `physics.set_body_enabled(self, on)`, `physics.create_shape(self, kind, hw, hh)`, `physics.set_layers(self, layer, mask)`.
 
 **Connects to:** `Transform` (the solver writes it), `Collider2D` (the shape is created with the body), `CollisionLayers` (the body's filter).
 
@@ -32,6 +32,8 @@
 - The component is a **handle**: the solver's own state (mass, contacts, sleeping) lives on the physics side.
 - `pushDown` re-asserts the component's velocity every frame, so a velocity set directly on the solver between frames is discarded. That is why `actor.set_linear_velocity` goes through the component.
 - A body with no `Collider2D` still simulates (it falls, it is just not solid).
+- Gravity scale, damping, fixed rotation and bullet were creation-time-only until the live sync was added. All four now reach a live body; `pushDown` reads the solver first and writes only on change, so a sleeping pile stays asleep.
+- Sleep state is the exception: the solver owns it, so `actor.set_awake` goes straight to the backend instead of through a component field.
 
 ---
 
