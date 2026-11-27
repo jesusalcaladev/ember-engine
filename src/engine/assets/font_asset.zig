@@ -325,10 +325,17 @@ test "a truncated font is refused, not read past" {
 test "non-fonts and lies are refused" {
     try testing.expectError(error.NotAFont, validate("not a font at all"));
     // OTTO with a garbage table count: rejected as truncated, never walked.
-    try testing.expectError(error.Truncated, validate("OTTO" ++ "x" ** 40));
+    // Zig 0.17 removed string multiplication, so build the 44-byte lie once at
+    // comptime: the magic is real, everything after it is filler.
+    const bad_otto = comptime blk: {
+        var buf: [44]u8 = @splat('x');
+        @memcpy(buf[0..4], "OTTO");
+        break :blk buf;
+    };
+    try testing.expectError(error.Truncated, validate(&bad_otto));
 
     // An sfnt whose directory claims more tables than the file holds.
-    var big_dir: [64]u8 = [_]u8{0} ** 64;
+    var big_dir: [64]u8 = @as([64]u8, @splat(0));
     std.mem.writeInt(u32, big_dir[0..4], 0x00010000, .big);
     std.mem.writeInt(u16, big_dir[4..6], 100, .big);
     try testing.expectError(error.Truncated, validate(&big_dir));

@@ -18,8 +18,8 @@ const AssetHandle = @import("asset.zig").AssetHandle;
 const types = @import("asset_types.zig");
 const Image = types.Image;
 const AssetSlot = types.AssetSlot;
-// M15 PARKED: TileSet decode is disabled until the tilemap subsystem is finished.
-// const TileSet = types.TileSet;
+// TileSet decoding lives in `assets/tilemap_data.zig` (the .tilemap file),
+// not in `asset_types.zig`: a grid does not fit in a fixed-size payload.
 const tilemap_data = @import("tilemap_data.zig");
 const ImageDecode = @import("image.zig");
 
@@ -303,6 +303,6 @@ test "the LRU clock advances and a slot path round-trips" {
     slot.setPath("art/hero.png");
     try testing.expectEqualStrings("art/hero.png", slot.path());
     // Truncation is graceful, never a buffer overrun.
-    slot.setPath("x" ** 400);
+    slot.setPath(&@as([400]u8, @splat('x')));
     try testing.expect(slot.path().len <= types.max_path);
 }

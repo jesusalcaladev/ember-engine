@@ -304,7 +304,12 @@ test "a TTF magic on garbage bytes is refused rather than trusted" {
     // The magic is recognised as a font, so it is not UnknownFormat — it is the
     // validator that refuses it, which is exactly the point.
     try testing.expectEqual(Format.ttf, detect("x.ttf", "ttcf....").?);
-    try testing.expectError(error.Truncated, importOne(testing.allocator, "x.ttf", "OTTO" ++ "x" ** 40));
+    const bad_otto = comptime blk: {
+        var buf: [44]u8 = @splat('x');
+        @memcpy(buf[0..4], "OTTO");
+        break :blk buf;
+    };
+    try testing.expectError(error.Truncated, importOne(testing.allocator, "x.ttf", &bad_otto));
     try testing.expectError(error.UnknownFormat, importOne(testing.allocator, "x.ttf", "not a font"));
 }
 

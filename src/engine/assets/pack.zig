@@ -378,24 +378,36 @@ fn expectRoundTrip(sources: []const Source, options: WriteOptions) !void {
     }
 }
 
+const riff_data = blk: {
+    const part = "RIFFxxxx";
+    var buf: [part.len * 3]u8 = undefined;
+    for (0..3) |i| @memcpy(buf[i * part.len ..][0..part.len], part);
+    break :blk buf;
+};
+
 test "an uncompressed archive round-trips every entry" {
     const sources = [_]Source{
         .{ .path = "sprites/hero.png", .data = "PNG-ish bytes" },
         .{ .path = "a", .data = "" },
         .{ .path = "scripts/player.lua", .data = "function update() end" },
-        .{ .path = "audio/jump.wav", .data = "RIFFxxxx" ** 3 },
+        .{ .path = "audio/jump.wav", .data = &riff_data },
     };
     try expectRoundTrip(&sources, .{ .compression = .store });
 }
 
 test "a deflated archive round-trips, and only shrinks what it can" {
-    const repetitive = "tile tile tile tile " ** 50;
+    const repetitive = comptime blk: {
+        const part = "tile tile tile tile ";
+        var b: [part.len * 50]u8 = undefined;
+        for (0..50) |i| @memcpy(b[i * part.len ..][0..part.len], part);
+        break :blk b;
+    };
     const incompressible = "abcdefghijklmnopqrstuvwxyz0123456789"; // 36 bytes, no repeats
     const sources = [_]Source{
         // Incompressible FIRST, then compressible, then empty: the order that
         // broke an index-prefix cleanup and proves the free-by-method fix.
         .{ .path = "rand.bin", .data = incompressible },
-        .{ .path = "big.txt", .data = repetitive },
+        .{ .path = "big.txt", .data = &repetitive },
         .{ .path = "empty", .data = "" },
     };
     try expectRoundTrip(&sources, .{ .compression = .deflate });

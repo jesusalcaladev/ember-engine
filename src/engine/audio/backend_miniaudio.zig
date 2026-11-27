@@ -400,7 +400,7 @@ test "decode tells a missing file apart from a file that is not audio" {
 }
 
 test "a path too long for the stack buffer is refused, not truncated" {
-    const long = "x" ** (max_path_bytes + 1);
+    const long = &@as([max_path_bytes + 1]u8, @splat('x'));
     var pcm = audio.Pcm{};
     try testing.expectError(error.FileNotFound, decode(testing.allocator, long, &pcm));
 }

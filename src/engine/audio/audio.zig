@@ -306,12 +306,12 @@ test "a default device description is stereo at 48 kHz inside the latency budget
 
 test "Pcm is empty exactly when it has nothing to mix" {
     try testing.expect((Pcm{}).isEmpty());
-    const silence = [_]f32{0} ** 8;
+    const silence = @as([8]f32, @splat(0));
     try testing.expect(!(Pcm{ .frames = 4, .channels = 2, .samples = &silence }).isEmpty());
 }
 
 test "a resident Pcm window covers the whole sound; a stream window does not" {
-    const data = [_]f32{0} ** 8;
+    const data = @as([8]f32, @splat(0));
     const resident = Pcm{ .frames = 4, .channels = 2, .samples = &data };
     try testing.expectEqual(@as(u32, 4), resident.windowFrames());
     try testing.expect(!resident.streaming);

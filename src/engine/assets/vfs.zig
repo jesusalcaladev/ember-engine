@@ -184,6 +184,13 @@ test "the filesystem backend reads, sizes and finds a file" {
     try testing.expect(vfs.fileSize("/tmp/opencode/definitely-not-here-12345") == null);
 }
 
+const hero_pak_data = blk: {
+    const part = "HERO";
+    var buf: [part.len * 32]u8 = undefined;
+    for (0..32) |i| @memcpy(buf[i * part.len ..][0..part.len], part);
+    break :blk buf;
+};
+
 test "a mounted pak serves entries and shadows the filesystem" {
     const io = testIo();
     var path_buf: [128]u8 = undefined;
@@ -191,7 +198,7 @@ test "a mounted pak serves entries and shadows the filesystem" {
     defer std.Io.Dir.cwd().deleteFile(io, pak_path) catch {};
 
     const sources = [_]pack.Source{
-        .{ .path = "sprites/hero.dat", .data = "HERO" ** 32 },
+        .{ .path = "sprites/hero.dat", .data = &hero_pak_data },
         .{ .path = "config.json", .data = "{\"v\":1}" },
     };
     _ = try pack.writeFile(io, testing.allocator, pak_path, &sources, .{ .compression = .deflate });
@@ -202,7 +209,13 @@ test "a mounted pak serves entries and shadows the filesystem" {
 
     const hero = try vfs.readFileAlloc(testing.allocator, "sprites/hero.dat");
     defer testing.allocator.free(hero);
-    try testing.expectEqualStrings("HERO" ** 32, hero);
+    const expected_hero = comptime blk: {
+        const part = "HERO";
+        var b: [part.len * 32]u8 = undefined;
+        for (0..32) |i| @memcpy(b[i * part.len ..][0..part.len], part);
+        break :blk b;
+    };
+    try testing.expectEqualStrings(&expected_hero, hero);
     try testing.expect(vfs.exists("config.json"));
     try testing.expectEqual(@as(usize, 7), vfs.fileSize("config.json").?);
 

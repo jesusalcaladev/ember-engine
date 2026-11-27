@@ -114,10 +114,15 @@ test "deflate round-trips arbitrary bytes at every level" {
     // compress; a repetitive one proves it actually shrinks.
     var entropy: [4096]u8 = undefined;
     rand.bytes(&entropy);
-    const repetitive = "the quick brown fox jumps over the lazy dog\n" ** 64;
+    const repetitive = comptime blk: {
+        const part = "the quick brown fox jumps over the lazy dog\n";
+        var buf: [part.len * 64]u8 = undefined;
+        for (0..64) |i| @memcpy(buf[i * part.len ..][0..part.len], part);
+        break :blk buf;
+    };
 
     for ([_]Level{ .fastest, .default, .best }) |level| {
-        for ([_][]const u8{ &entropy, repetitive }) |source| {
+        for ([_][]const u8{ &entropy, &repetitive }) |source| {
             const compressed = try deflateAlloc(testing.allocator, source, level);
             defer testing.allocator.free(compressed);
 
@@ -129,8 +134,12 @@ test "deflate round-trips arbitrary bytes at every level" {
 }
 
 test "deflate shrinks repetitive data and empty input stays empty" {
-    const repetitive = "ab" ** 512;
-    const compressed = try deflateAlloc(testing.allocator, repetitive, .default);
+    const repetitive = comptime blk: {
+        var b: [1024]u8 = undefined;
+        for (0..512) |i| { b[i * 2] = 'a'; b[i * 2 + 1] = 'b'; }
+        break :blk b;
+    };
+    const compressed = try deflateAlloc(testing.allocator, &repetitive, .default);
     defer testing.allocator.free(compressed);
     try testing.expect(compressed.len < repetitive.len);
 
@@ -144,8 +153,13 @@ test "deflate shrinks repetitive data and empty input stays empty" {
 }
 
 test "inflate of a truncated stream is an error, not a short buffer" {
-    const source = "0123456789" ** 100;
-    const compressed = try deflateAlloc(testing.allocator, source, .default);
+    const source = comptime blk: {
+        const part = "0123456789";
+        var b: [part.len * 100]u8 = undefined;
+        for (0..100) |i| @memcpy(b[i * part.len ..][0..part.len], part);
+        break :blk b;
+    };
+    const compressed = try deflateAlloc(testing.allocator, &source, .default);
     defer testing.allocator.free(compressed);
     // Asking for the right size against half a stream must fail rather than
     // hand back a buffer with uninitialised tail bytes.

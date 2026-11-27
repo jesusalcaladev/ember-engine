@@ -47,15 +47,20 @@ extern fn stbi_image_free(data: ?*anyopaque) void;
 pub fn decode(allocator: std.mem.Allocator, path: []const u8) !Image {
     // stbi_load takes a C string; a Zig slice is not NUL-terminated and reading
     // past it is undefined behaviour, not a failed load.
-    const path_z = try allocator.dupeZ(u8, path);
+    // Zig 0.17 removed `Allocator.dupeZ`: allocate the sentinel byte explicitly
+    // and hand stbi a genuinely NUL-terminated pointer.
+    const path_z = try allocator.alloc(u8, path.len + 1);
     defer allocator.free(path_z);
+    @memcpy(path_z[0..path.len], path);
+    path_z[path.len] = 0;
+    const path_z_ptr: [*:0]const u8 = @ptrCast(path_z.ptr);
 
     var w: c_int = 0;
     var h: c_int = 0;
     var comp_in_file: c_int = 0;
     const channels_requested: c_int = 4; // RGBA, the one format the renderer wants
 
-    const src = stbi_load(path_z.ptr, &w, &h, &comp_in_file, channels_requested);
+    const src = stbi_load(path_z_ptr, &w, &h, &comp_in_file, channels_requested);
     if (src == null) return error.FileNotFound;
     defer stbi_image_free(@ptrCast(src));
 

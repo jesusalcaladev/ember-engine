@@ -74,7 +74,7 @@ pub const AssetSlot = struct {
     /// null = the slot is free. This is the emptiness test; there is no
     /// separate `occupied` flag to fall out of sync with it.
     kind: ?AssetKind = null,
-    path_buf: [max_path]u8 = [_]u8{0} ** max_path,
+    path_buf: [max_path]u8 = @as([max_path]u8, @splat(0)),
     path_len: u16 = 0,
     payload: ?*anyopaque = null,
     /// Cost of `payload` in bytes, for the budget and the memory report.

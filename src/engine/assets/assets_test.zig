@@ -11,7 +11,17 @@
 
 const std = @import("std");
 const testing = std.testing;
-const assets = @import("root.zig");
+// Import the pieces directly instead of `@import("root.zig")`: that module
+// imports THIS file for the end-to-end suite, and Zig 0.17's compiler segfaults
+// analysing the resulting import cycle. No behaviour changes, just a flatter
+// dependency graph.
+const assets = struct {
+    pub const import = @import("import.zig");
+    pub const VFS = @import("vfs.zig").VFS;
+    pub const AssetGUID = @import("registry.zig").AssetGUID;
+    pub const Format = @import("import.zig").Format;
+    pub const AssetManager = @import("asset_manager.zig").AssetManager;
+};
 
 fn testIo() std.Io {
     return std.Io.Threaded.global_single_threaded.io();

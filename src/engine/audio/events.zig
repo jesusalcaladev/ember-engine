@@ -12,6 +12,7 @@
 //! is dropped is one that fired while the main thread was not draining; the
 //! counter makes it visible instead of silent.
 
+const type_info = @import("type_info");
 const std = @import("std");
 const audio = @import("audio.zig");
 
@@ -161,7 +162,7 @@ test "a signal payload is plain data: no slices, and inside the bus's budget" {
     // 8 (tick) + 4 + 4 + 2, padded to the u64's alignment: 24 bytes. Pinned so a
     // field added carelessly is visible as a number, not just as a comment.
     try testing.expectEqual(@as(usize, 24), @sizeOf(SoundSignal));
-    inline for (@typeInfo(SoundSignal).@"struct".fields) |f| {
+    inline for (type_info.fields(SoundSignal)) |f| {
         switch (@typeInfo(f.type)) {
             .int => {},
             .pointer => @compileError("SoundSignal field '" ++ f.name ++ "' is a pointer: a signal payload must be POD"),
