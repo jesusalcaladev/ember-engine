@@ -28,6 +28,9 @@ const panel_meta = @import("ui/panel_registry.zig");
 const max_rows = 64;
 const max_tiles = 24;
 const max_logs = 24;
+/// Dashes that make the spot's rim an arc instead of a full ring. Matches the
+/// `gizmo_light_arc_*` elements in `editor.rml`.
+const light_arc_slices = 12;
 
 pub const LayoutPreset = enum { default, by2x3, split4, tall, wide, full };
 pub const Dock = enum { project, console, debug };
@@ -42,6 +45,7 @@ pub const ActionKind = enum {
     act_create, act_spawn_sprite, act_attach_script, act_set_parent, act_detach,
     act_add_rb, act_add_col, act_remove_rb,
     act_add_light_point, act_add_light_spot, act_add_light_dir,
+    act_light_torch, act_light_campfire, act_light_moon,
     act_toggle_hierarchy, act_toggle_inspector, act_toggle_project, act_toggle_console,
     act_save_layout, act_load_layout, act_reset_layout, act_about, act_clear_console,
     layout_default, layout_2by3, layout_4split, layout_tall, layout_wide, layout_full,
@@ -66,6 +70,7 @@ pub const action_ids = [_][:0]const u8{
     "act_create", "act_spawn_sprite", "act_attach_script", "act_set_parent", "act_detach",
     "act_add_rb", "act_add_col", "act_remove_rb",
     "act_add_light_point", "act_add_light_spot", "act_add_light_dir",
+    "act_light_torch", "act_light_campfire", "act_light_moon",
     "act_toggle_hierarchy", "act_toggle_inspector", "act_toggle_project", "act_toggle_console",
     "act_save_layout", "act_load_layout", "act_layout_default", "act_about", "console_clear",
     "layout_default", "layout_2by3", "layout_4split", "layout_tall", "layout_wide", "layout_full",
@@ -1046,6 +1051,18 @@ pub const UiDriver = struct {
             .act_add_light_point => ed.pending_add_component = @intCast(ecs.components.componentId(ecs.components.PointLight2D)),
             .act_add_light_spot => ed.pending_add_component = @intCast(ecs.components.componentId(ecs.components.SpotLight2D)),
             .act_add_light_dir => ed.pending_add_component = @intCast(ecs.components.componentId(ecs.components.DirectionalLight2D)),
+            .act_light_torch => {
+                ed.pending_add_component = @intCast(ecs.components.componentId(ecs.components.PointLight2D));
+                ed.pending_light_preset = .torch;
+            },
+            .act_light_campfire => {
+                ed.pending_add_component = @intCast(ecs.components.componentId(ecs.components.PointLight2D));
+                ed.pending_light_preset = .campfire;
+            },
+            .act_light_moon => {
+                ed.pending_add_component = @intCast(ecs.components.componentId(ecs.components.DirectionalLight2D));
+                ed.pending_light_preset = .moon;
+            },
             .act_remove_rb => ed.pending_remove_component = @intCast(ecs.components.componentId(ecs.components.RigidBody2D)),
             .act_toggle_hierarchy => ed.panels.hierarchy = !ed.panels.hierarchy,
             .act_toggle_inspector => ed.panels.inspector = !ed.panels.inspector,
@@ -1406,6 +1423,7 @@ pub const UiDriver = struct {
         ed.pending_save_layout = false;
         ed.pending_load_layout = false;
         ed.pending_add_component = null;
+        ed.pending_light_preset = .none;
         ed.pending_remove_component = null;
         self.local_space = true;
         self.dock = .debug;
@@ -2295,6 +2313,14 @@ pub const UiDriver = struct {
             tick_buf[tick_text.len] = 0;
             self.view.setVisible(&tick_buf, false);
         }
+        for (0..light_arc_slices) |i| {
+            var arc_buf: [24:0]u8 = undefined;
+            const arc_text = std.fmt.bufPrint(arc_buf[0 .. arc_buf.len - 1], "gizmo_light_arc_{d}", .{i}) catch continue;
+            arc_buf[arc_text.len] = 0;
+            self.view.setVisible(&arc_buf, false);
+            self.view.setClass(&arc_buf, "hot", false);
+            self.view.setClass(&arc_buf, "drag", false);
+        }
         if (self.ed.workspace != .scene) return;
         const overlay = self.ed.viewport.overlayGeometry(self.ed) orelse return;
         const ox = geom.center_x;
@@ -2346,19 +2372,24 @@ pub const UiDriver = struct {
                 viewport_mod.light_ring_radius
             else
                 @max(overlay.light_radius, 8.0);
-            self.view.setVisible("gizmo_light_ring_shadow", true);
-            self.px("gizmo_light_ring_shadow", "left", cx - ring_r - 3);
-            self.px("gizmo_light_ring_shadow", "top", cy - ring_r - 3);
-            self.px("gizmo_light_ring_shadow", "width", ring_r * 2 + 6);
-            self.px("gizmo_light_ring_shadow", "height", ring_r * 2 + 6);
-            self.px("gizmo_light_ring_shadow", "border-radius", ring_r + 3);
-            self.view.setVisible("gizmo_light_ring", true);
-            self.px("gizmo_light_ring", "left", cx - ring_r);
-            self.px("gizmo_light_ring", "top", cy - ring_r);
-            self.px("gizmo_light_ring", "width", ring_r * 2);
-            self.px("gizmo_light_ring", "height", ring_r * 2);
-            self.px("gizmo_light_ring", "border-radius", ring_r);
-            self.markGizmo("gizmo_light_ring", overlay, if (overlay.light == .directional) .light_dir else .light_radius);
+            // A spot's reach is an ARC, not a circle: a full ring says the
+            // light spills behind the lamp, which it does not. Point and
+            // directional lights keep the ring.
+            if (overlay.light != .spot) {
+                self.view.setVisible("gizmo_light_ring_shadow", true);
+                self.px("gizmo_light_ring_shadow", "left", cx - ring_r - 3);
+                self.px("gizmo_light_ring_shadow", "top", cy - ring_r - 3);
+                self.px("gizmo_light_ring_shadow", "width", ring_r * 2 + 6);
+                self.px("gizmo_light_ring_shadow", "height", ring_r * 2 + 6);
+                self.px("gizmo_light_ring_shadow", "border-radius", ring_r + 3);
+                self.view.setVisible("gizmo_light_ring", true);
+                self.px("gizmo_light_ring", "left", cx - ring_r);
+                self.px("gizmo_light_ring", "top", cy - ring_r);
+                self.px("gizmo_light_ring", "width", ring_r * 2);
+                self.px("gizmo_light_ring", "height", ring_r * 2);
+                self.px("gizmo_light_ring", "border-radius", ring_r);
+                self.markGizmo("gizmo_light_ring", overlay, if (overlay.light == .directional) .light_dir else .light_radius);
+            }
 
             // The hub is a two-ring dot: a light with no sprite still needs a
             // pivot you can see and grab.
@@ -2380,6 +2411,25 @@ pub const UiDriver = struct {
                     const half = overlay.light_cone * 0.5;
                     const a0 = a - half;
                     const a1 = a + half;
+                    const step = if (light_arc_slices > 1)
+                        overlay.light_cone / @as(f32, light_arc_slices - 1)
+                    else
+                        0.0;
+                    for (0..light_arc_slices) |i| {
+                        const aa = a0 + step * @as(f32, @floatFromInt(i));
+                        var arc_buf: [24:0]u8 = undefined;
+                        const arc_text = std.fmt.bufPrint(arc_buf[0 .. arc_buf.len - 1], "gizmo_light_arc_{d}", .{i}) catch continue;
+                        arc_buf[arc_text.len] = 0;
+                        const ax = cx + @cos(aa) * ring_r;
+                        const ay = cy + @sin(aa) * ring_r;
+                        self.view.setVisible(&arc_buf, true);
+                        self.view.setStyle(&arc_buf, "background-color", &self.light_css);
+                        self.px(&arc_buf, "left", ax - 4.5);
+                        self.px(&arc_buf, "top", ay - 1.5);
+                        self.setRotate(&arc_buf, aa * 180.0 / std.math.pi + 90.0);
+                        self.view.setClass(&arc_buf, "hot", overlay.hover == .light_cone);
+                        self.view.setClass(&arc_buf, "drag", overlay.held == .light_cone);
+                    }
                     self.view.setVisible("gizmo_light_line_a", true);
                     self.px("gizmo_light_line_a", "left", cx);
                     self.px("gizmo_light_line_a", "top", cy - 1);

@@ -398,6 +398,10 @@
                           border-color: #ffd166; border-radius: 60px; }
       .gizmo-light-ring.hot { border-color: #ffffff; border-width: 3px; }
       .gizmo-light-ring.drag { border-color: #ffd166; border-width: 3px; }
+      .gizmo-light-arc { display: none; position: absolute; width: 9px; height: 3px;
+                         border-radius: 2px; background-color: #ffd166; }
+      .gizmo-light-arc.hot { background-color: #ffffff; }
+      .gizmo-light-arc.drag { background-color: #ffd166; }
       .gizmo-light-line { display: none; position: absolute; height: 2px;
                           border-radius: 1px; background-color: #ffd166;
                           transform-origin-x: 0px; transform-origin-y: 50%; }
@@ -647,6 +651,10 @@
       <div id="dropdown_component" class="dropdown" style="left: 306px;">
         <button id="act_add_rb" class="dropdown-item">+ RigidBody2D</button>
         <button id="act_add_col" class="dropdown-item">+ Collider2D</button>
+        <div class="dropdown-sep"></div>
+        <button id="act_light_torch" class="dropdown-item">+ Torch Light (warm point)</button>
+        <button id="act_light_campfire" class="dropdown-item">+ Campfire (orange point)</button>
+        <button id="act_light_moon" class="dropdown-item">+ Moon (soft directional)</button>
         <div class="dropdown-sep"></div>
         <button id="act_remove_rb" class="dropdown-item">- RigidBody2D</button>
       </div>
@@ -1132,6 +1140,18 @@
         <div id="gizmo_glow" class="gizmo-glow"></div>
         <div id="gizmo_light_ring_shadow" class="gizmo-light-ring-shadow"></div>
         <div id="gizmo_light_ring" class="gizmo-light-ring"></div>
+        <div id="gizmo_light_arc_0" class="gizmo-light-arc"></div>
+        <div id="gizmo_light_arc_1" class="gizmo-light-arc"></div>
+        <div id="gizmo_light_arc_2" class="gizmo-light-arc"></div>
+        <div id="gizmo_light_arc_3" class="gizmo-light-arc"></div>
+        <div id="gizmo_light_arc_4" class="gizmo-light-arc"></div>
+        <div id="gizmo_light_arc_5" class="gizmo-light-arc"></div>
+        <div id="gizmo_light_arc_6" class="gizmo-light-arc"></div>
+        <div id="gizmo_light_arc_7" class="gizmo-light-arc"></div>
+        <div id="gizmo_light_arc_8" class="gizmo-light-arc"></div>
+        <div id="gizmo_light_arc_9" class="gizmo-light-arc"></div>
+        <div id="gizmo_light_arc_10" class="gizmo-light-arc"></div>
+        <div id="gizmo_light_arc_11" class="gizmo-light-arc"></div>
         <div id="gizmo_light_line_a" class="gizmo-light-line"></div>
         <div id="gizmo_light_line_b" class="gizmo-light-line"></div>
         <div id="gizmo_light_dir" class="gizmo-light-line"></div>

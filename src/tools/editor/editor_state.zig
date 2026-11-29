@@ -260,6 +260,11 @@ pub const Preset = enum {
     }
 };
 
+/// Ready-made light values the Component menu can add. They are the three
+/// lights most 2D scenes start from, so a new torch does not need five
+/// inspector edits before it looks like a torch.
+pub const LightPreset = enum { none, torch, campfire, moon };
+
 pub const Editor = struct {
     allocator: std.mem.Allocator,
     model: *Model,
@@ -566,6 +571,8 @@ pub const Editor = struct {
     marquee_len: usize = 0,
     marquee_pending: bool = false,
     pending_add_component: ?u16 = null,
+    /// Values for the component in `pending_add_component` when it is a light.
+    pending_light_preset: LightPreset = .none,
     /// Open the component picker modal.
     pending_add_component_list: bool = false,
     pending_remove_component: ?u16 = null,
@@ -1741,6 +1748,9 @@ pub const Editor = struct {
         if (self.pending_add_component) |id| {
             self.pending_add_component = null;
             if (self.selection) |e| self.addComponent(e, id);
+            // `addComponent` consumes the preset; this clears it when the add
+            // was skipped because nothing is selected.
+            self.pending_light_preset = .none;
         }
         if (self.pending_add_component_list) {
             self.pending_add_component_list = false;
@@ -1931,6 +1941,7 @@ pub const Editor = struct {
                 const T = entry.type;
                 var value: T = undefined;
                 ecs.components.writeDefault(id, std.mem.asBytes(&value));
+                self.applyLightPreset(T, &value);
                 self.model.add(e, value) catch |err| {
                     self.log(.err, "add {s}: {s}", .{ entry.name, @errorName(err) });
                     return;
@@ -1938,6 +1949,33 @@ pub const Editor = struct {
                 self.log(.info, "added {s}", .{entry.name});
                 self.dirty = true;
             }
+        }
+    }
+
+    /// Fold the queued preset into the value BEFORE it is added, so the undo
+    /// entry is one "add torch" act rather than an add plus a follow-up set.
+    fn applyLightPreset(self: *Editor, comptime T: type, value: *T) void {
+        const preset = self.pending_light_preset;
+        self.pending_light_preset = .none;
+        switch (preset) {
+            .none => {},
+            .torch => if (T == ecs.components.PointLight2D) {
+                value.base.color = .{ 1.0, 0.72, 0.35, 1 };
+                value.base.energy = 1.6;
+                value.radius = 220;
+            },
+            .campfire => if (T == ecs.components.PointLight2D) {
+                value.base.color = .{ 1.0, 0.45, 0.12, 1 };
+                value.base.energy = 2.2;
+                value.radius = 150;
+            },
+            .moon => if (T == ecs.components.DirectionalLight2D) {
+                value.base.color = .{ 0.55, 0.68, 1.0, 1 };
+                value.base.energy = 0.35;
+                value.base.cast_shadows = false;
+                value.angle = -0.7;
+                value.height = 0.75;
+            },
         }
     }
 
@@ -3201,6 +3239,42 @@ test "the selection is a SET, and the current object is one of them" {
     try testing.expectEqual(@as(usize, 0), ed.selectedCount());
     try testing.expect(ed.selection == null);
     try testing.expect(!ed.isSelected(a));
+}
+
+test "light presets seed the added component in one act" {
+    var model = try Model.init(testing.allocator, ecs.World.init(testing.allocator));
+    defer model.deinit();
+    var ed = Editor.init(testing.allocator, &model);
+    defer ed.deinit();
+
+    const torch = try ed.world().spawn(.{ecs.components.Transform{}});
+    ed.select(torch);
+    ed.preFrame();
+    ed.pending_add_component = @intCast(ecs.components.componentId(ecs.components.PointLight2D));
+    ed.pending_light_preset = .torch;
+    ed.preFrame();
+
+    const torch_light = ed.world().get(torch, ecs.components.PointLight2D) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectApproxEqAbs(@as(f32, 1.6), torch_light.base.energy, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 220), torch_light.radius, 0.001);
+    try testing.expect(torch_light.base.color[0] > torch_light.base.color[2]);
+
+    const moon = try ed.world().spawn(.{ecs.components.Transform{}});
+    ed.select(moon);
+    ed.preFrame();
+    ed.pending_add_component = @intCast(ecs.components.componentId(ecs.components.DirectionalLight2D));
+    ed.pending_light_preset = .moon;
+    ed.preFrame();
+
+    const moon_light = ed.world().get(moon, ecs.components.DirectionalLight2D) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectApproxEqAbs(@as(f32, 0.35), moon_light.base.energy, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, -0.7), moon_light.angle, 0.001);
+    try testing.expect(!moon_light.base.cast_shadows);
+
+    // The preset is consumed, so the next plain add is a default light.
+    try testing.expectEqual(LightPreset.none, ed.pending_light_preset);
 }
 
 test "describeMask: the three cases a mask can be in" {

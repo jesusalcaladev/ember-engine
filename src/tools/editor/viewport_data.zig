@@ -1994,3 +1994,61 @@ test "viewport: the marquee catches what it touches" {
     try testing.expectEqual(@as(usize, 1), far);
     try testing.expectEqual(a.index, out[0].index);
 }
+
+test "viewport: dragging a spot's radius and cone edits the component" {
+    var model = try ed_mod.Model.init(testing.allocator, ecs.World.init(testing.allocator));
+    defer model.deinit();
+    var ed = Editor.init(testing.allocator, &model);
+    defer ed.deinit();
+
+    const e = try ed.world().spawn(.{
+        ecs.components.Transform{ .position = .{ .x = 10, .y = 10 } },
+        ecs.components.SpotLight2D{ .radius = 100, .angle = 0, .cone_angle = 0.5 },
+    });
+    var vp = Viewport{};
+
+    // The radius follows the distance from the pivot, in world units.
+    vp.grabbed = .light_radius;
+    vp.dragLight(&ed, e, .{ .x = 190, .y = 10 }, false);
+    ed.preFrame();
+    const after_radius = ed.world().get(e, ecs.components.SpotLight2D) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectApproxEqAbs(@as(f32, 180), after_radius.radius, 0.01);
+
+    // Dragging an edge to 0.3 rad off-axis opens the cone around the fixed
+    // direction: the full opening is twice that offset.
+    const mx = 10 + @cos(0.3) * 100;
+    const my = 10 + @sin(0.3) * 100;
+    vp.grabbed = .light_cone;
+    vp.dragLight(&ed, e, .{ .x = mx, .y = my }, false);
+    ed.preFrame();
+    const after_cone = ed.world().get(e, ecs.components.SpotLight2D) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectApproxEqAbs(@as(f32, 0.6), after_cone.cone_angle, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 0), after_cone.angle, 0.001);
+}
+
+test "viewport: dragging a sun's direction steers the light, not the transform" {
+    var model = try ed_mod.Model.init(testing.allocator, ecs.World.init(testing.allocator));
+    defer model.deinit();
+    var ed = Editor.init(testing.allocator, &model);
+    defer ed.deinit();
+
+    const e = try ed.world().spawn(.{
+        ecs.components.Transform{ .position = .{ .x = 0, .y = 0 } },
+        ecs.components.DirectionalLight2D{ .angle = 0 },
+    });
+    var vp = Viewport{};
+    vp.grabbed = .light_dir;
+
+    // World y is up, so a pointer above the pivot is +90°.
+    vp.dragLight(&ed, e, .{ .x = 0, .y = 50 }, false);
+    ed.preFrame();
+    const light = ed.world().get(e, ecs.components.DirectionalLight2D) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectApproxEqAbs(std.math.pi * 0.5, light.angle, 0.001);
+
+    const t = ed.world().get(e, ecs.components.Transform) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectApproxEqAbs(@as(f32, 0), t.rotation, 0.001);
+}
