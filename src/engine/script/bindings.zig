@@ -36,6 +36,7 @@ const fields_mod = @import("fields.zig");
 const save_mod = @import("save.zig");
 const assets_mod = @import("assets");
 const ecs = @import("ecs");
+const rmlui_hooks = @import("rmlui_hooks.zig");
 
 const lua_State = lua.lua_State;
 const luaL_Reg = lua.luaL_Reg;
@@ -511,6 +512,83 @@ fn lua_get_axis(L: ?*lua_State) callconv(.c) c_int {
 fn lua_input_pointer_over_ui(L: ?*lua_State) callconv(.c) c_int {
     const ctx = ctxOf(L);
     return pushBool(L, ctx.input.pointerOverUi());
+}
+
+// ── ember.ui: the curated RmlUI GameContext surface ─────────────────────────
+// These are NATIVE Lua bindings, registered in the `ui` table like every
+// other engine call. They reach the document through late-bound hooks so the
+// script module keeps building without the C++ shim (headless CI).
+
+fn rmlString(L: ?*lua_State, index: c_int, buf: []u8) ?[*:0]const u8 {
+    return rmlui_hooks.sentinel(lua.toSlice(L, index) orelse return null, buf);
+}
+
+/// `ui.rml_load(path) -> boolean` — load and show an .rml document in the
+/// GameContext. The runtime prewarms its glyphs on the next safe frame.
+fn lua_ui_rml_load(L: ?*lua_State) callconv(.c) c_int {
+    var buf: [512]u8 = undefined;
+    const path = rmlString(L, 1, &buf) orelse return pushBool(L, false);
+    const hook = rmlui_hooks.hooks.load orelse return pushBool(L, false);
+    return pushBool(L, hook(path) != 0);
+}
+
+/// `ui.rml_text(id, text)` — replace an element's inner RML.
+fn lua_ui_rml_text(L: ?*lua_State) callconv(.c) c_int {
+    var id_buf: [128]u8 = undefined;
+    var text_buf: [4096]u8 = undefined;
+    const id = rmlString(L, 1, &id_buf) orelse return 0;
+    const text = rmlString(L, 2, &text_buf) orelse return 0;
+    if (rmlui_hooks.hooks.set_text) |hook| hook(id, text);
+    return 0;
+}
+
+/// `ui.rml_value(id, value)` — write a form control's value.
+fn lua_ui_rml_value(L: ?*lua_State) callconv(.c) c_int {
+    var id_buf: [128]u8 = undefined;
+    var value_buf: [1024]u8 = undefined;
+    const id = rmlString(L, 1, &id_buf) orelse return 0;
+    const value = rmlString(L, 2, &value_buf) orelse return 0;
+    if (rmlui_hooks.hooks.set_value) |hook| hook(id, value);
+    return 0;
+}
+
+/// `ui.rml_style(id, property, value)` — set one RCSS property.
+fn lua_ui_rml_style(L: ?*lua_State) callconv(.c) c_int {
+    var id_buf: [128]u8 = undefined;
+    var prop_buf: [128]u8 = undefined;
+    var value_buf: [256]u8 = undefined;
+    const id = rmlString(L, 1, &id_buf) orelse return 0;
+    const prop = rmlString(L, 2, &prop_buf) orelse return 0;
+    const value = rmlString(L, 3, &value_buf) orelse return 0;
+    if (rmlui_hooks.hooks.set_style) |hook| hook(id, prop, value);
+    return 0;
+}
+
+/// `ui.rml_class(id, class, on)` — set or clear a class on an element.
+fn lua_ui_rml_class(L: ?*lua_State) callconv(.c) c_int {
+    var id_buf: [128]u8 = undefined;
+    var class_buf: [128]u8 = undefined;
+    const id = rmlString(L, 1, &id_buf) orelse return 0;
+    const class = rmlString(L, 2, &class_buf) orelse return 0;
+    const on: c_int = if (lua.toBool(L, 3)) 1 else 0;
+    if (rmlui_hooks.hooks.set_class) |hook| hook(id, class, on);
+    return 0;
+}
+
+/// `ui.rml_click(id) -> boolean` — consume one click queued for this element.
+/// A queue (not a Lua callback) keeps the binding allocation-free in a frame.
+fn lua_ui_rml_click(L: ?*lua_State) callconv(.c) c_int {
+    var id_buf: [128]u8 = undefined;
+    const id = rmlString(L, 1, &id_buf) orelse return pushBool(L, false);
+    const hook = rmlui_hooks.hooks.poll_click orelse return pushBool(L, false);
+    return pushBool(L, hook(id) != 0);
+}
+
+/// `ui.rml_pointer() -> boolean` — is the pointer over an interactive HUD
+/// element this frame? Gameplay uses this to suppress world actions.
+fn lua_ui_rml_pointer(L: ?*lua_State) callconv(.c) c_int {
+    const hook = rmlui_hooks.hooks.pointer_over orelse return pushBool(L, false);
+    return pushBool(L, hook() != 0);
 }
 
 // ── Log bindings (the whitelisted sink) ──────────────────────────────────────
@@ -5555,6 +5633,13 @@ const ui_regs = [_]luaL_Reg{
     .{ .name = "hovered", .func = lua_ui_hovered },
     .{ .name = "pressed", .func = lua_ui_pressed },
     .{ .name = "font_load", .func = lua_ui_font_load },
+    .{ .name = "rml_load", .func = lua_ui_rml_load },
+    .{ .name = "rml_text", .func = lua_ui_rml_text },
+    .{ .name = "rml_value", .func = lua_ui_rml_value },
+    .{ .name = "rml_style", .func = lua_ui_rml_style },
+    .{ .name = "rml_class", .func = lua_ui_rml_class },
+    .{ .name = "rml_click", .func = lua_ui_rml_click },
+    .{ .name = "rml_pointer", .func = lua_ui_rml_pointer },
     .{ .name = null, .func = null },
 };
 
@@ -7429,7 +7514,8 @@ pub const registered_names = [_][]const u8{
     "ui.rect",
     "ui.hovered",
     "ui.pressed",
-    "ui.font_load",
+    "ui.font_load", "ui.rml_load", "ui.rml_text", "ui.rml_value",
+    "ui.rml_style", "ui.rml_class", "ui.rml_click", "ui.rml_pointer",
 };
 
 /// Module constants are FIELDS, not C functions: no upvalue, no call. The

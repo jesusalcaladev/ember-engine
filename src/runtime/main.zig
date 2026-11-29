@@ -39,7 +39,182 @@ const components = ecs.components;
 const log = core.log.scoped("runtime");
 
 const fixed_dt: f32 = 1.0 / 60.0;
+
+// M14R: RmlUI. The shim is C ABI; no Rml::* crosses into Zig.
+const RmlContext = opaque {};
+extern fn ember_rmlui_lua_attach(state: *anyopaque) void;
+extern fn ember_rmlui_shutdown() void;
+extern fn ember_rmlui_context_create(kind: c_int, width: u32, height: u32) ?*RmlContext;
+extern fn ember_rmlui_context_destroy(ctx: ?*RmlContext) void;
+extern fn ember_rmlui_context_resize(ctx: ?*RmlContext, width: u32, height: u32) void;
+extern fn ember_rmlui_load_document(ctx: ?*RmlContext, path: [*:0]const u8) u64;
+extern fn ember_rmlui_prewarm(ctx: ?*RmlContext) void;
+extern fn ember_rmlui_texture_count() u32;
+extern fn ember_rmlui_texture_pixels(id: u32, width: *i32, height: *i32) ?[*]const u8;
+extern fn ember_rmlui_update(ctx: ?*RmlContext, dt: f32) void;
+extern fn ember_rmlui_render(ctx: ?*RmlContext) void;
+extern fn ember_rmlui_draw_count(ctx: ?*RmlContext) u32;
+extern fn ember_rmlui_draw_data(ctx: ?*RmlContext) ?*const anyopaque;
+extern fn ember_rmlui_vertex_count(ctx: ?*RmlContext) u32;
+extern fn ember_rmlui_vertex_data(ctx: ?*RmlContext) ?*const anyopaque;
+extern fn ember_rmlui_input_mouse_move(ctx: ?*RmlContext, x: c_int, y: c_int, mods: c_int) void;
+extern fn ember_rmlui_input_mouse_button(ctx: ?*RmlContext, button: c_int, down: c_int, mods: c_int) void;
+extern fn ember_rmlui_input_wheel(ctx: ?*RmlContext, dx: f32, dy: f32, mods: c_int) void;
+extern fn ember_rmlui_input_key(ctx: ?*RmlContext, key: c_int, down: c_int, mods: c_int) void;
+extern fn ember_rmlui_input_text(ctx: ?*RmlContext, utf8: [*:0]const u8) void;
+extern fn ember_rmlui_pointer_over_ui(ctx: ?*RmlContext) c_int;
+extern fn ember_rmlui_text_by_id(ctx: ?*RmlContext, doc: u64, id: [*:0]const u8, text: [*:0]const u8) c_int;
+extern fn ember_rmlui_value_by_id(ctx: ?*RmlContext, doc: u64, id: [*:0]const u8, value: [*:0]const u8) c_int;
+extern fn ember_rmlui_style_by_id(ctx: ?*RmlContext, doc: u64, id: [*:0]const u8, prop: [*:0]const u8, value: [*:0]const u8) c_int;
+extern fn ember_rmlui_class_by_id(ctx: ?*RmlContext, doc: u64, id: [*:0]const u8, cls: [*:0]const u8, on: c_int) c_int;
+extern fn ember_rmlui_poll_click(ctx: ?*RmlContext, doc: u64, id: [*:0]const u8) c_int;
+
+const RMLUI_GAME_CONTEXT: c_int = 1;
+
+fn rmluiCtx(opaque_ctx: ?*anyopaque) *RmlContext {
+    return @ptrCast(@alignCast(opaque_ctx.?));
+}
+fn rmluiCommandCount(opaque_ctx: ?*anyopaque) u32 {
+    return ember_rmlui_draw_count(rmluiCtx(opaque_ctx));
+}
+fn rmluiCommandData(opaque_ctx: ?*anyopaque) ?*const anyopaque {
+    return ember_rmlui_draw_data(rmluiCtx(opaque_ctx));
+}
+fn rmluiVertexCount(opaque_ctx: ?*anyopaque) u32 {
+    return ember_rmlui_vertex_count(rmluiCtx(opaque_ctx));
+}
+fn rmluiVertexData(opaque_ctx: ?*anyopaque) ?*const anyopaque {
+    return ember_rmlui_vertex_data(rmluiCtx(opaque_ctx));
+}
+
+/// Layout + hit testing for the game UI, before the scene is submitted and
+/// endScene consumes the resulting draw list.
+/// Runs inside `Behaviors.initWithHook`, after Vm creation but BEFORE the
+/// sandbox strips globals RmlLua's registration expects.
+var rml_game_doc: u64 = 0;
+var rml_active_context: ?*RmlContext = null;
+
+fn rmlLoad(path: [*:0]const u8) c_int {
+    rml_game_doc = ember_rmlui_load_document(rml_active_context, path);
+    return if (rml_game_doc != 0) 1 else 0;
+}
+fn rmlText(id: [*:0]const u8, text: [*:0]const u8) void {
+    _ = ember_rmlui_text_by_id(rml_active_context, rml_game_doc, id, text);
+}
+fn rmlValue(id: [*:0]const u8, value: [*:0]const u8) void {
+    _ = ember_rmlui_value_by_id(rml_active_context, rml_game_doc, id, value);
+}
+fn rmlStyle(id: [*:0]const u8, prop: [*:0]const u8, value: [*:0]const u8) void {
+    _ = ember_rmlui_style_by_id(rml_active_context, rml_game_doc, id, prop, value);
+}
+fn rmlClass(id: [*:0]const u8, cls: [*:0]const u8, on: c_int) void {
+    _ = ember_rmlui_class_by_id(rml_active_context, rml_game_doc, id, cls, on);
+}
+fn rmlClick(id: [*:0]const u8) c_int {
+    return ember_rmlui_poll_click(rml_active_context, rml_game_doc, id);
+}
+fn rmlPointer() c_int {
+    return ember_rmlui_pointer_over_ui(rml_active_context);
+}
+
+fn rmluiVmHook(_: ?*anyopaque, vm: *script.Vm) void {
+    ember_rmlui_lua_attach(@ptrCast(vm.state().?));
+    script.debug.install(@ptrCast(vm.state().?));
+    script.rmlui_hooks.hooks = .{
+        .load = rmlLoad,
+        .set_text = rmlText,
+        .set_value = rmlValue,
+        .set_style = rmlStyle,
+        .set_class = rmlClass,
+        .poll_click = rmlClick,
+        .pointer_over = rmlPointer,
+    };
+}
+
+var rml_prev_keys: [352]u8 = @as([352]u8, @splat(0));
+var rml_prev_buttons: [8]bool = @as([8]bool, @splat(false));
+var rml_text_buf: [4096:0]u8 = @splat(0);
+
+/// The GameContext gets the SAME polled input snapshot the gameplay actions
+/// consume. A click on a HUD button therefore reaches the document, and
+/// `pointer_over_ui()` lets the runtime suppress the world action underneath.
+fn pumpUiInput(ctx: ?*RmlContext, input: *const platform.Input) bool {
+    const c = ctx orelse return false;
+    var m: c_int = 0;
+    if (input.mouse.ctrl) m |= 1;
+    if (input.mouse.shift) m |= 2;
+    if (input.mouse.alt) m |= 4;
+    if (input.mouse.super) m |= 8;
+    ember_rmlui_input_mouse_move(c, @intFromFloat(input.mouse.x), @intFromFloat(input.mouse.y), m);
+    for (0..8) |b| {
+        if (input.mouse.pressed[b]) ember_rmlui_input_mouse_button(c, @intCast(b), 1, m);
+        if (!input.mouse.buttons[b] and rml_prev_buttons[b]) ember_rmlui_input_mouse_button(c, @intCast(b), 0, m);
+        rml_prev_buttons[b] = input.mouse.buttons[b];
+    }
+    if (input.mouse.wheel_x != 0 or input.mouse.wheel_y != 0)
+        ember_rmlui_input_wheel(c, input.mouse.wheel_x, -input.mouse.wheel_y, m);
+    for (0..352) |k| {
+        if (input.pressed(@intCast(k))) ember_rmlui_input_key(c, @intCast(k), 1, m);
+        if (input.keys[k] == 0 and rml_prev_keys[k] != 0) ember_rmlui_input_key(c, @intCast(k), 0, m);
+        rml_prev_keys[k] = input.keys[k];
+    }
+    const text = input.text.slice();
+    if (text.len != 0) {
+        const n = @min(text.len, rml_text_buf.len - 1);
+        @memcpy(rml_text_buf[0..n], text[0..n]);
+        rml_text_buf[n] = 0;
+        ember_rmlui_input_text(c, &rml_text_buf);
+    }
+    return ember_rmlui_pointer_over_ui(c) != 0;
+}
+
+/// Prewarm glyphs and upload their atlases AFTER behaviors have had a chance
+/// to load a document through `ember.ui`. Doing this only at boot (before
+/// `startAll`) would miss every glyph the game's own HUD introduces, leaving
+/// untextured blocks where text should be.
+fn prewarmGameUi(ui_context: ?*RmlContext, renderer: anytype) void {
+    const c = ui_context orelse return;
+    ember_rmlui_prewarm(c);
+    const textures = ember_rmlui_texture_count();
+    core.log.info("ui: {d} atlas texture(s) after game-context prewarm", .{textures});
+    var id: u32 = 1;
+    while (id <= textures) : (id += 1) {
+        var w: i32 = 0;
+        var h: i32 = 0;
+        const pixels = ember_rmlui_texture_pixels(id, &w, &h) orelse continue;
+        if (w <= 0 or h <= 0) continue;
+        const bytes: usize = @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * 4;
+        renderer.createUiTexture(id, @intCast(w), @intCast(h), pixels[0..bytes]);
+    }
+    if (textures != 0) core.log.info("ui: {d} font atlas texture(s) prewarmed after scripts", .{textures});
+}
+
+fn pumpUi(ui_context: ?*RmlContext, dt: f32) void {
+    if (ui_context) |c| {
+        ember_rmlui_update(c, dt);
+        ember_rmlui_render(c);
+    }
+}
 const rotation_speed: f32 = 1.5; // rad/s
+
+/// The engine half of `project_hook.ApplyContext`. The runtime creates most
+/// systems AFTER `apply_ctx` is built, so the pointers start null and are
+/// filled as each object comes into being; boot and config-reload applies then
+/// reach the SAME objects.
+///
+/// Values whose consumers are constructed later (frame loop, renderer, r2d) are
+/// stored here rather than written directly, so a config edit is remembered
+/// until its consumer exists and re-applied on every reload.
+const ConfigApplyCtx = struct {
+    system: ?*physics.System = null,
+    window: ?*platform.Window = null,
+    max_catchup: u32 = physics.max_catch_up_steps,
+    max_fps: u32 = 0,
+    vsync: bool = true,
+    smaa: bool = true,
+    sort: batcher_mod.SortMode = .none,
+    max_sprites: u32 = 50_000,
+};
 
 /// Where a project's sound files live, relative to the project root.///
 /// The runtime is launched FROM the project root — that is where
@@ -276,6 +451,12 @@ fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
 
 const Args = struct {
     frames: u64 = 0, // 0 = infinite
+    /// Debug: write one rendered frame as a PPM. Used by UI smoke tests.
+    capture: []const u8 = "",
+    /// Debug: synthesize one press/release on the HUD button at frame 2.
+    ui_click: bool = false,
+    /// Debug: arm a source-line breakpoint in the sample HUD and print the hit.
+    dbg_probe: bool = false,
     headless: bool = false,
     vsync: bool = true,
     warmup: u64 = 30,
@@ -286,9 +467,18 @@ const Args = struct {
     gpu_smoke: bool = false,
     sprites: u32 = 50_000,
     sort: batcher_mod.SortMode = .none,
+    /// Whether the matching flag was actually given. A default value must not
+    /// silently outrank a project.config edit — only an EXPLICIT flag does.
+    vsync_explicit: bool = false,
+    max_fps_explicit: bool = false,
+    smaa_explicit: bool = false,
+    sprites_explicit: bool = false,
+    sort_explicit: bool = false,
     /// The scene to load: a `.zson` file, relative to the project root. Empty
     /// = the built-in canonical scene.
     scene: []const u8 = "",
+    /// M14R: an optional .rml document to load into the GameContext.
+    ui: []const u8 = "",
 };
 
 fn parseArgs(init: std.process.Init.Minimal) Args {
@@ -296,26 +486,39 @@ fn parseArgs(init: std.process.Init.Minimal) Args {
     var it = std.process.Args.Iterator.init(init.args);
     _ = it.next();
     while (it.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--frames")) {
+        if (std.mem.eql(u8, arg, "--dbg-probe")) {
+            args.dbg_probe = true;
+        } else if (std.mem.eql(u8, arg, "--ui-click")) {
+            args.ui_click = true;
+        } else if (std.mem.eql(u8, arg, "--capture")) {
+            if (it.next()) |v| args.capture = v;
+        } else if (std.mem.eql(u8, arg, "--frames")) {
             if (it.next()) |n| args.frames = std.fmt.parseInt(u64, n, 10) catch 0;
         } else if (std.mem.eql(u8, arg, "--headless")) {
             args.headless = true;
         } else if (std.mem.eql(u8, arg, "--gpu-smoke")) {
             args.gpu_smoke = true;
         } else if (std.mem.eql(u8, arg, "--vsync")) {
+            args.vsync_explicit = true;
             if (it.next()) |v| args.vsync = onOff(v, true);
         } else if (std.mem.eql(u8, arg, "--warmup")) {
             if (it.next()) |n| args.warmup = std.fmt.parseInt(u64, n, 10) catch 30;
         } else if (std.mem.eql(u8, arg, "--max-fps")) {
+            args.max_fps_explicit = true;
             if (it.next()) |n| args.max_fps = std.fmt.parseInt(u32, n, 10) catch 0;
         } else if (std.mem.eql(u8, arg, "--smaa")) {
+            args.smaa_explicit = true;
             if (it.next()) |v| args.smaa = onOff(v, true);
         } else if (std.mem.eql(u8, arg, "--sprites")) {
+            args.sprites_explicit = true;
             if (it.next()) |n| args.sprites = std.fmt.parseInt(u32, n, 10) catch 50_000;
         } else if (std.mem.eql(u8, arg, "--sort")) {
+            args.sort_explicit = true;
             if (it.next()) |v| args.sort = parseSort(v);
         } else if (std.mem.eql(u8, arg, "--scene")) {
             if (it.next()) |v| args.scene = v;
+        } else if (std.mem.eql(u8, arg, "--ui")) {
+            if (it.next()) |v| args.ui = v;
         }
     }
     return args;
@@ -617,47 +820,174 @@ fn reloadChangedScripts(
 // These are called by `project.runtime.apply` to push config values into
 // engine subsystems. Kept here so the runtime owns the engine objects.
 
-fn applyDisplay(_: *anyopaque, d: *const project.config.Display) void {
-    // LOUD no-op, never a silent one: `platform.Window` has no resize/title/
-    // fullscreen/vsync setter, so none of these values can reach GLFW. Logging
-    // the requested numbers is what stops a config edit from looking applied.
-    // The CLI flags --vsync/--max-fps are the ones the runtime honours; editing
-    // this section mid-session changes nothing until the setters exist.
-    log.warn(
-        "project.config [display] NOT applied: no window API yet (wanted {d}x{d}, vsync={}, fullscreen={}, max_fps={d}); use the CLI flags until it exists",
-        .{ d.width, d.height, d.vsync, d.fullscreen, d.max_fps },
-    );
-    // TODO(platform.Window): add setSize/setTitle/setFullscreen/setVsync, then
-    //       call them here AND resize the offscreen target in the frame loop's
-    //       resize branch; a window that changes size without its target is a
-    //       stretched frame.
+fn configFrom(ctx: *anyopaque) ?*ConfigApplyCtx {
+    const apply_ctx: *project_hook.ApplyContext = @ptrCast(@alignCast(ctx));
+    const opaque_ptr = apply_ctx.physics orelse return null;
+    return @ptrCast(@alignCast(opaque_ptr));
 }
 
-fn applyRendering(_: *anyopaque, r: *const project.config.Rendering) void {
-    // Same contract as display: say which values did not land. `max_sprites`
-    // is genuinely boot-time (`Renderer2D.reserve`), and the engine currently
-    // reads antialiasing/sort from the CLI, so applying the config here would
-    // silently override an explicit `--smaa off` / `--sort` on every launch.
-    log.warn(
-        "project.config [rendering] NOT applied: antialiasing={s}, sort_mode={s}, max_sprites={d} are owned by the CLI/backend at boot",
-        .{ @tagName(r.antialiasing), @tagName(r.sort_mode), r.max_sprites },
-    );
-    // TODO(render): make these runtime-mutable (endScene already takes an AA
-    //       bool per frame; r2d.options.sort is a plain field), then decide an
-    //       explicit precedence between config and CLI instead of guessing.
+fn applyApplication(ctx: *anyopaque, a: *const project.config.Application) void {
+    const c = configFrom(ctx) orelse return;
+    if (c.window) |opaque_window| {
+        const window: *platform.Window = @ptrCast(@alignCast(opaque_window));
+        window.setTitle(a.name);
+    }
 }
 
-fn applyPhysics(_: *anyopaque, p: *const project.config.Physics) void {
-    // `physics.System` creates its world with gravity in `init`; `World` has a
-    // per-BODY setGravityScale but no WORLD-level setter, and the solver's
-    // iteration count lives in box2d's world-definition at creation time.
-    log.warn(
-        "project.config [physics] NOT applied: gravity={d}, solver_iterations={d} are creation-time only in the current solver",
-        .{ p.gravity, p.solver_iterations },
+fn applyDisplay(ctx: *anyopaque, d: *const project.config.Display) void {
+    const c = configFrom(ctx) orelse return;
+    c.max_fps = @intCast(@max(0, d.max_fps));
+    c.vsync = d.vsync;
+
+    const opaque_window = if (c.window) |w| w else {
+        log.warn("project.config [display] not applied to the window (headless)", .{});
+        return;
+    };
+    const window: *platform.Window = @ptrCast(@alignCast(opaque_window));
+    window.setSize(@intCast(@max(1, d.width)), @intCast(@max(1, d.height)));
+    window.setFullscreen(
+        d.fullscreen,
+        @intCast(@max(1, d.width)),
+        @intCast(@max(1, d.height)),
     );
-    // TODO(physics): add `World.setGravity`/`setSolverIterations` to the VTable
-    //       (both backends must implement them) and call them here; changing a
-    //       body's gravity_scale is NOT equivalent — it misses every new body.
+    window.setVsync(d.vsync);
+    log.info(
+        "display: {d}x{d}, fullscreen={}, vsync={}, max_fps={d} applied to the window",
+        .{ d.width, d.height, d.fullscreen, d.vsync, c.max_fps },
+    );
+}
+
+fn applyRendering(ctx: *anyopaque, r: *const project.config.Rendering) void {
+    const c = configFrom(ctx) orelse return;
+    c.smaa = switch (r.antialiasing) {
+        .none => false,
+        .smaa => true,
+        // The only post-pass implemented today is SMAA. An unsupported mode is
+        // reported, never silently downgraded: a designer who asked for FXAA
+        // has to know why the frame still looks SMAA.
+        .fxaa, .msaa => blk: {
+            log.warn(
+                "project.config [rendering]: antialiasing={s} is not implemented; using SMAA",
+                .{@tagName(r.antialiasing)},
+            );
+            break :blk true;
+        },
+    };
+    c.sort = switch (r.sort_mode) {
+        .none => .none,
+        .layer => .by_layer,
+        .front_to_back => .front_to_back,
+        .back_to_front => .back_to_front,
+    };
+    c.max_sprites = @intCast(@max(0, r.max_sprites));
+    log.info(
+        "rendering: antialiasing={s}, sort={s}, max_sprites={d} staged for the frame loop",
+        .{ @tagName(r.antialiasing), @tagName(r.sort_mode), c.max_sprites },
+    );
+}
+
+/// An explicit CLI flag is an operator's decision for THIS session and outranks
+/// the file; a default value is not a decision and must not block a config edit.
+fn applyCliPrecedence(args: *const Args, c: *ConfigApplyCtx) void {
+    if (args.vsync_explicit) c.vsync = args.vsync;
+    if (args.max_fps_explicit) c.max_fps = args.max_fps;
+    if (args.smaa_explicit) c.smaa = args.smaa;
+    if (args.sprites_explicit) c.max_sprites = args.sprites;
+    if (args.sort_explicit) c.sort = args.sort;
+}
+
+/// Present modes are a GPU resource change, so they are applied from the same
+/// outside-the-frame guard as the config callbacks, not from the frame loop.
+fn applyVsyncToBackend(dawn_handle: ?*anyopaque, enabled: bool) void {
+    const opaque_ptr = dawn_handle orelse return;
+    const backend: *backend_dawn.Backend = @ptrCast(@alignCast(opaque_ptr));
+    backend.setVsync(enabled);
+}
+
+/// Everything that has to happen AFTER a config apply but BEFORE the next
+/// frame: CLI precedence, the GPU surface, and the input map's name→code table.
+/// Called from the same three places that call `project.runtime.apply`, so a
+/// reload cannot leave any half of the config stale.
+fn finishConfigApply(
+    allocator: std.mem.Allocator,
+    args: *const Args,
+    c: *ConfigApplyCtx,
+    dawn_handle: ?*anyopaque,
+    cfg: *const project.config.Config,
+    bindings: *project.runtime.RuntimeConfig,
+) void {
+    applyCliPrecedence(args, c);
+    applyVsyncToBackend(dawn_handle, c.vsync);
+    // Say which values actually won: the config log above prints the FILE's
+    // numbers, and an explicit CLI flag can override them. Two lines that
+    // disagree are how a designer finds out why the window did not change.
+    log.info(
+        "effective: vsync={}, max_fps={d}, smaa={}, sort={s}, max_sprites={d}",
+        .{ c.vsync, c.max_fps, c.smaa, @tagName(c.sort), c.max_sprites },
+    );
+
+    bindings.deinit();
+    bindings.* = if (cfg.input_map.len != 0)
+        project.runtime.resolve(allocator, cfg) catch .{}
+    else
+        .{ .bindings = &builtin_bindings };
+}
+
+fn applyPhysics(ctx: *anyopaque, p: *const project.config.Physics) void {
+    const apply_ctx: *project_hook.ApplyContext = @ptrCast(@alignCast(ctx));
+    const opaque_physics = apply_ctx.physics orelse {
+        log.warn("project.config [physics] not applied: no physics context", .{});
+        return;
+    };
+    const pa: *ConfigApplyCtx = @ptrCast(@alignCast(opaque_physics));
+    const sys = pa.system orelse {
+        log.warn("project.config [physics] not applied: the physics system does not exist yet", .{});
+        return;
+    };
+
+    const world = sys.getWorld();
+    // The port clamps the iteration count at the boundary; clamping here too
+    // keeps the log honest about what actually reached the solver. Both values
+    // are validated by the config loader — this second clamp is the one that
+    // protects a hand-edited file loaded through a different path.
+    const gravity = std.math.clamp(p.gravity, -1000.0, 1000.0);
+    const iterations: u32 = @intCast(std.math.clamp(p.solver_iterations, 1, 16));
+    const catch_up: u32 = @intCast(std.math.clamp(p.max_physics_steps_per_frame, 1, 16));
+
+    // The engine-side tuning is the single validation gate for the numbers
+    // that are not solver settings. Validating BEFORE writing means a bad file
+    // keeps the previous world rather than half-applying a new one.
+    const tuning = ecs.PhysicsTuning{
+        .sleep_threshold_linear = @floatCast(p.sleep_threshold_linear),
+        .sleep_threshold_angular = @floatCast(p.sleep_threshold_angular),
+        .time_before_sleep = @floatCast(p.time_before_sleep),
+        .solver_iterations = @intCast(iterations),
+        .max_physics_steps_per_frame = @intCast(catch_up),
+    };
+    tuning.validate() catch |err| {
+        log.warn("project.config [physics] refused ({s}); keeping the previous settings", .{@errorName(err)});
+        return;
+    };
+
+    world.setGravity(.{ .x = 0, .y = @floatCast(gravity) });
+    world.setSolverIterations(iterations);
+    pa.max_catchup = catch_up;
+
+    log.info(
+        "physics: gravity={d}, solver_iterations={d}, max_physics_steps_per_frame={d} applied to the live world",
+        .{ gravity, iterations, pa.max_catchup },
+    );
+    // Not a silent no-op: Box2D v3 has no WORLD-level sleep time, and its
+    // per-body sleep threshold is a SPEED (default 0.05 m/s), not the engine's
+    // 8 units/s with a separate angular threshold. Pretending to map them would
+    // make a settled pile sleep eight seconds too early and look like a bug in
+    // the physics. They are validated at load and reported here instead.
+    if (p.time_before_sleep != 0.5 or p.sleep_threshold_linear != 8.0 or p.sleep_threshold_angular != 8.0) {
+        log.warn(
+            "project.config [physics]: time_before_sleep={d}, sleep_threshold_linear={d}, sleep_threshold_angular={d} have no solver-level equivalent in Box2D v3 (per-body speed threshold only); values are kept but not applied",
+            .{ p.time_before_sleep, p.sleep_threshold_linear, p.sleep_threshold_angular },
+        );
+    }
 }
 
 /// The `lighting` section, applied to the live driver.
@@ -703,17 +1033,39 @@ fn applyLighting(ctx: *anyopaque, l: *const project.config.Lighting) void {
     // resize, which is why `Driver` remembers it rather than deriving it once.
 }
 
-fn applyLayers(_: *anyopaque, l: *const project.config.Layers) void {
-    // `collision_layers.Registry.fromNames(l.names)` exists, but the runtime
-    // owns no registry — no component, query or physics shape reads one — so
-    // building it here would be a second silent no-op in disguise. Say so.
-    log.warn(
-        "project.config [layers] NOT applied: the runtime has no collision_layers.Registry consumer ({d} name(s), default '{s}')",
-        .{ l.names.len, l.default_mask },
-    );
-    // TODO(ecs/runtime): own a Registry in the runtime, hand it to the physics
-    //       body factory and the layer queries, then apply l.names/l.default_mask
-    //       here. Until then a scene that names layers gets no filtering.
+fn applyLayers(ctx: *anyopaque, l: *const project.config.Layers) void {
+    const apply_ctx: *project_hook.ApplyContext = @ptrCast(@alignCast(ctx));
+    const opaque_physics = apply_ctx.physics orelse {
+        log.warn("project.config [layers] not applied: no physics context", .{});
+        return;
+    };
+    const pa: *ConfigApplyCtx = @ptrCast(@alignCast(opaque_physics));
+    const sys = pa.system orelse {
+        log.warn("project.config [layers] not applied: the physics system does not exist yet", .{});
+        return;
+    };
+
+    // The registry borrows the names from project.config, which outlives both
+    // the system and every scene loaded into it. The physics System uses it
+    // when a body is created for an entity that has no explicit
+    // `CollisionLayers` component, so the layer names in a project finally
+    // decide who collides with whom — and raycasts/queries obey the same filter.
+    var registry = ecs.Layers.fromNames(l.names);
+    registry.default_name = l.default_mask;
+    sys.setLayers(registry);
+
+    var count: usize = 0;
+    for (l.names) |name| {
+        if (name.len == 0) continue;
+        count += 1;
+    }
+    log.info("layers: {d} named layer(s) installed, default '{s}'", .{ count, l.default_mask });
+    if (!registry.inert and registry.bit(l.default_mask) == null) {
+        log.warn(
+            "project.config [layers]: default '{s}' is not one of the declared names; bodies without an explicit CollisionLayers stay permissive",
+            .{l.default_mask},
+        );
+    }
 }
 
 /// The audio section's delegate. `AudioHook.apply` is written against the hook
@@ -731,26 +1083,47 @@ fn applyInputMap(ctx: *anyopaque, actions: []const project.config.InputAction) v
         return;
     };
     const input: *script.Input = @ptrCast(@alignCast(opaque_input));
-    // THIS section has a real API: `Input.define` interns an action name into
-    // the same snapshot the frame loop drives and Lua reads, idempotently.
-    // Defining names is enough — the per-frame `Input.set` calls still come
-    // from the platform keys, and `project.runtime.resolve` maps the config's
-    // device names to GLFW codes. The remaining gap is reported below.
+    // `Input.define` interns the action name into the snapshot Lua reads; the
+    // device names are resolved to GLFW codes separately (see `runtime_bindings`
+    // in `main`) and `Input.drive` writes them every frame, before any script
+    // runs. Both halves are now live — a config-only action actually fires.
     for (actions) |action| input.define(action.name);
     if (actions.len != 0) {
         log.info("input: {d} action(s) from project.config interned", .{actions.len});
     }
-    // The binding itself (KEY_A -> the action's down/pressed flags) is not
-    // wired: `resolve` produces codes but the frame loop has no action-driven
-    // key write yet, so a config-only action exists in Lua but never goes down.
-    log.warn(
-        "project.config [input_map] partial: {d} action name(s) interned, but key bindings are not driven yet",
-        .{actions.len},
-    );
-    // TODO(runtime/input): in the frame loop, use project.runtime.resolve's
-    //       key codes to call input.set(action.name, key_down, key_pressed)
-    //       before behaviors.update, so a config-only action actually fires.
 }
+
+/// The frame loop's bridge from `platform.Input` (raw GLFW codes) to
+/// `script.Input.drive` (named actions). Kept as two tiny callbacks so the
+/// input helper stays independent of the platform module.
+fn keyIsDown(key: i32, ctx: *anyopaque) bool {
+    const input: *platform.Input = @ptrCast(@alignCast(ctx));
+    return input.down(key);
+}
+
+fn keyWasPressed(key: i32, ctx: *anyopaque) bool {
+    const input: *platform.Input = @ptrCast(@alignCast(ctx));
+    return input.pressed(key);
+}
+
+fn joyIsDown(button: u8, ctx: *anyopaque) bool {
+    const input: *platform.Input = @ptrCast(@alignCast(ctx));
+    return input.joyDown(button);
+}
+
+fn joyWasPressed(button: u8, ctx: *anyopaque) bool {
+    const input: *platform.Input = @ptrCast(@alignCast(ctx));
+    return input.joyPressed(button);
+}
+
+/// Actions that exist even before a project is loaded. Their keys are the ones
+/// the engine's own samples have always used; a project.config replaces them
+/// wholesale rather than merging with a hidden second map.
+const builtin_bindings = [_]project.runtime.ResolvedBinding{
+    .{ .action = "move_left", .keys = &.{ 'A', 263 } }, // KEY_LEFT
+    .{ .action = "move_right", .keys = &.{ 'D', 262 } }, // KEY_RIGHT
+    .{ .action = "jump", .keys = &.{32} }, // KEY_SPACE
+};
 
 // ── Global scripts ───────────────────────────────────────────────────────
 // The `scripts { global "..." }` section of `project.config`: Lua scripts
@@ -1113,6 +1486,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
     input_state.define("move_right");
     input_state.define("jump");
 
+    // Resolved device bindings for the frame pump. Starts with the engine's
+    // built-in map and is replaced by `project.runtime.resolve` whenever a
+    // `project.config` is loaded or reloaded.
+    var runtime_bindings = project.runtime.RuntimeConfig{ .bindings = &builtin_bindings };
+    defer runtime_bindings.deinit();
+
     var behaviors: script.Behaviors = undefined;
     // The scripting layer gets an allocator OUTSIDE the frame guard.
     //
@@ -1124,10 +1503,57 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // it to the frame guard aborts every scripted frame, which is a false alarm
     // about the engine wrapped around a real one about the wiring.
     const script_alloc = std.heap.c_allocator;
-    try behaviors.init(script_alloc, &world, &input_state);
+    try behaviors.initWithHook(script_alloc, &world, &input_state, null, rmluiVmHook);
     defer behaviors.deinit();
+    // RmlLua was attached to this VM before sandboxing; shutdown runs before
+    // `behaviors.deinit()` closes the shared lua_State.
+    defer ember_rmlui_shutdown();
     try behaviors.reserve(args.sprites);
     behaviors.lock();
+
+    // ── M14R: the GameContext lives inside the offscreen scene target ──────
+    // Empty until `--ui path.rml` is given; with no document the UI pass costs
+    // nothing (the backend skips it when the draw list is empty).
+    var ui_context: ?*RmlContext = null;
+    defer ember_rmlui_context_destroy(ui_context);
+    if (!args.headless) {
+        ui_context = ember_rmlui_context_create(RMLUI_GAME_CONTEXT, view_w, view_h);
+        rml_active_context = ui_context;
+        if (ui_context) |c| {
+            if (args.ui.len != 0) {
+                var path_buf: [512:0]u8 = undefined;
+                const n = @min(args.ui.len, path_buf.len - 1);
+                @memcpy(path_buf[0..n], args.ui[0..n]);
+                path_buf[n] = 0;
+                if (ember_rmlui_load_document(c, &path_buf) == 0) {
+                    log.warn("ui document '{s}' failed to load", .{args.ui});
+                } else {
+                    log.info("ui document '{s}' loaded into GameContext", .{args.ui});
+                    // Prewarm glyphs and upload atlas textures BEFORE the frame
+                    // loop: no GPU object creation inside a frame (spec §3.6).
+                    ember_rmlui_prewarm(c);
+                    const textures = ember_rmlui_texture_count();
+                    var id: u32 = 1;
+                    while (id <= textures) : (id += 1) {
+                        var w: i32 = 0;
+                        var h: i32 = 0;
+                        const pixels = ember_rmlui_texture_pixels(id, &w, &h) orelse continue;
+                        if (w <= 0 or h <= 0) continue;
+                        const bytes: usize = @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * 4;
+                        renderer.createUiTexture(id, @intCast(w), @intCast(h), pixels[0..bytes]);
+                    }
+                    if (textures != 0) log.info("ui: {d} font atlas texture(s) prewarmed", .{textures});
+                }
+            }
+            renderer.setUiSource(.{
+                .ctx = @ptrCast(c),
+                .command_count = rmluiCommandCount,
+                .command_data = rmluiCommandData,
+                .vertex_count = rmluiVertexCount,
+                .vertex_data = rmluiVertexData,
+            });
+        }
+    }
 
     // ── The game clock: the global time scale, and the `time.*` surface ──────
     //
@@ -1220,6 +1646,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
     }
     behaviors.startAll();
+    if (args.dbg_probe) {
+        const ok = script.debug.addBreakpoint("scripts/hud.lua", 15);
+        script.debug.setWatchExpr("math.floor(3.7) + 1");
+        core.log.info("debugger: source breakpoint armed={} at scripts/hud.lua:15", .{ok});
+    }
+    prewarmGameUi(ui_context, renderer);
 
     // ── M2: render2d system (ECS → GPU instances)
     var r2d = render2d.Renderer2D.init(boot_alloc);
@@ -1262,6 +1694,31 @@ pub fn main(init: std.process.Init.Minimal) !void {
     apply_ctx.input = @ptrCast(&input_state);
     apply_ctx.lighting = @ptrCast(&lighting);
     defer apply_ctx.audio.destroy();
+
+    // ── Physics ─────────────────────────────────────────────────────────────
+    // Created BEFORE the config apply below: `[physics]` and `[layers]` write
+    // into a live world, and a callback with no system to write into would be
+    // a second silent no-op. The editor has had one all along; this is the
+    // runtime's equivalent wiring.
+    var config_apply = ConfigApplyCtx{};
+    if (has_window) config_apply.window = @ptrCast(&window);
+    var physics_sys = physics.System.init(boot_alloc, .box2d, .{}) catch |err| {
+        log.warn("physics init failed ({s}); the world will not simulate", .{@errorName(err)});
+        return err;
+    };
+    defer physics_sys.deinit();
+    config_apply.system = &physics_sys;
+    apply_ctx.physics = @ptrCast(&config_apply);
+    behaviors.ctx.physics = &physics_sys;
+
+    // The physics debug overlay, behind the `physics.debug_*` bindings. It is
+    // OFF until a script turns it on, and it is the only way to SEE what the
+    // solver did: the bodies, the sensors and the contacts.
+    var physics_debug = physics.debug.PhysicsDebugRenderer.init(boot_alloc);
+    defer physics_debug.deinit();
+    physics_debug.reserve(debug_quad_budget) catch |err| log.warn("physics debug reserve failed: {s}", .{@errorName(err)});
+    behaviors.ctx.physics_debug = &physics_debug;
+
     if (!args.headless) {
         // Load config (or defaults if file doesn't exist)
         const loaded = project.config.load(boot_alloc, project.config.default_path);
@@ -1275,6 +1732,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // Apply config to engine subsystems
         project.runtime.apply(&project_config, .{
             .ctx = &apply_ctx,
+            .application = applyApplication,
             .display = applyDisplay,
             .rendering = applyRendering,
             .physics = applyPhysics,
@@ -1285,6 +1743,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }) catch |err| {
             log.warn("project.config apply failed: {s}", .{@errorName(err)});
         };
+        finishConfigApply(boot_alloc, &args, &config_apply, dawn_handle, &project_config, &runtime_bindings);
 
         // Start file watcher for hot-reload
         const watcher_result = platform.watchFile(boot_alloc, project.config.default_path);
@@ -1325,25 +1784,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // Published before the first script runs, so an `audio.*` call in a
     // behavior's `start()` sees the real system rather than null.
     behaviors.ctx.audio = audio_system;
-
-    // ── Physics ─────────────────────────────────────────────────────────────
-    // The runtime had NO physics system, which meant the `physics.*` bindings
-    // were inert in a game and the collision signal had nothing to publish.
-    // The editor has had one all along; this is the same wiring.
-    var physics_sys = physics.System.init(boot_alloc, .box2d, .{}) catch |err| {
-        log.warn("physics init failed ({s}); the world will not simulate", .{@errorName(err)});
-        return err;
-    };
-    defer physics_sys.deinit();
-    behaviors.ctx.physics = &physics_sys;
-
-    // The physics debug overlay, behind the `physics.debug_*` bindings. It is
-    // OFF until a script turns it on, and it is the only way to SEE what the
-    // solver did: the bodies, the sensors and the contacts.
-    var physics_debug = physics.debug.PhysicsDebugRenderer.init(boot_alloc);
-    defer physics_debug.deinit();
-    physics_debug.reserve(debug_quad_budget) catch |err| log.warn("physics debug reserve failed: {s}", .{@errorName(err)});
-    behaviors.ctx.physics_debug = &physics_debug;
 
     // ── Global scripts, mounted before the first frame ───────────────────
     // AFTER the audio publish above (a global's `start` deserves the same
@@ -1816,12 +2256,18 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var lighting_env: render.SceneEnvironment = .{};
     var frame_index: i128 = 0;
     defer r2d.deinit();
-    try r2d.reserve(args.sprites);
-    r2d.options.sort = args.sort;
+    try r2d.reserve(config_apply.max_sprites);
+    r2d.options.sort = config_apply.sort;
     r2d.lock();
 
     var loop = core.loop.FixedLoop.init(fixed_dt);
-    var limiter = core.loop.FrameLimiter.init(args.max_fps, args.vsync);
+    // `[physics].max_physics_steps_per_frame` is the frame loop's cap, not the
+    // physics System's: `System.step` is called inside each iteration of this
+    // loop, so capping the driver as well would count the budget twice. The
+    // boot apply stored the number for us because the loop does not exist yet
+    // at config-apply time.
+    loop.max_catchup = config_apply.max_catchup;
+    var limiter = core.loop.FrameLimiter.init(config_apply.max_fps, config_apply.vsync);
     var last_ns = core.time.monotonicNs();
     var frame_count: u64 = 0;
     // Entities spawn and despawn at runtime too (Lua `actor.create`, signals,
@@ -1918,6 +2364,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     // Re-apply config after reload
                     project.runtime.apply(&project_config, .{
                         .ctx = &apply_ctx,
+                        .application = applyApplication,
                         .display = applyDisplay,
                         .rendering = applyRendering,
                         .physics = applyPhysics,
@@ -1931,6 +2378,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
                     }) catch |err| {
                         log.warn("project.config re-apply failed: {s}", .{@errorName(err)});
                     };
+                    finishConfigApply(boot_alloc, &args, &config_apply, dawn_handle, &project_config, &runtime_bindings);
+                    // The limiter and the renderer are live objects: a reload
+                    // that only changed the stored numbers would leave the
+                    // running frame paced by the previous section.
+                    limiter.max_fps = config_apply.max_fps;
+                    limiter.use_vsync = config_apply.vsync;
+                    r2d.options.sort = config_apply.sort;
                     // M8: the audio section is boot-time only (the device, the
                     // pool and the budget cannot be resized in place), so a
                     // change to it REBUILDS the mixer — and a change to any
@@ -2007,6 +2461,37 @@ pub fn main(init: std.process.Init.Minimal) !void {
             }
         }
         prof.beginFrame(frame_count >= args.warmup);
+        if (args.capture.len != 0 and frame_count == 1) prewarmGameUi(ui_context, renderer);
+        if (args.dbg_probe and frame_count == 3) {
+            if (script.debug.latest()) |hit| {
+                core.log.info("debugger: HIT line {d} source {s} frames {d} watches {d} paused={}", .{
+                    hit.line, hit.source[0..hit.source_len], hit.frame_count, hit.watch_count,
+                    script.debug.paused,
+                });
+                core.log.info("debugger: WATCH {s} = {s}", .{
+                    script.debug.watch_expr[0..script.debug.watch_expr_len],
+                    script.debug.watch_result[0..script.debug.watch_result_len],
+                });
+                var idx: usize = 0;
+                while (idx < hit.frame_count) : (idx += 1) {
+                    const fr = hit.frames[idx];
+                    core.log.info("debugger: frame {d} {s} @ {s}:{d}", .{
+                        idx, fr.name[0..fr.name_len], fr.source[0..fr.source_len], fr.line,
+                    });
+                }
+                i = 0;
+                while (idx < hit.watch_count) : (idx += 1) {
+                    const w = hit.watches[idx];
+                    if (w.name_len == 0) continue;
+                    core.log.info("debugger: watch {s} = {s}", .{
+                        w.name[0..w.name_len], w.value[0..w.value_len],
+                    });
+                }
+            } else {
+                core.log.warn("debugger: no source-line breakpoint hit", .{});
+            }
+            script.debug.resumeRun();
+        }
         var z = prof.zone("frame_total");
         tracker.beginFrame(); // from here on: no allocations outside the arena
         frame_arena.beginFrame();
@@ -2016,6 +2501,37 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (has_window) {
             window.poll();
             if (window.shouldClose()) break;
+        }
+        // Clear last frame's EDGES, then drive every named action from its
+        // resolved GLFW codes. Both calls happen BEFORE any fixed update or
+        // Lua `update`, so a script that reads `input.pressed` this frame sees
+        // the key the player just pressed, not the one from last frame.
+        input_state.beginFrame();
+        if (has_window) {
+            input_state.driveAll(
+                runtime_bindings.bindings,
+                keyIsDown,
+                keyWasPressed,
+                joyIsDown,
+                joyWasPressed,
+                @ptrCast(&window.input),
+            );
+        }
+        var rml_pointer_over: bool = false;
+        if (has_window and ui_context != null) {
+            if (args.ui_click and frame_count == 2) {
+                var click_input: platform.Input = .{};
+                click_input.mouse.x = 86;
+                click_input.mouse.y = 149;
+                click_input.mouse.pressed[0] = true;
+                click_input.mouse.buttons[0] = true;
+                _ = pumpUiInput(ui_context, &click_input);
+                click_input.mouse.pressed[0] = false;
+                click_input.mouse.buttons[0] = false;
+                _ = pumpUiInput(ui_context, &click_input);
+                core.log.info("ui click probe: synthesized press/release on HUD button", .{});
+            }
+            rml_pointer_over = pumpUiInput(ui_context, &window.input);
         }
         z_input.end();
 
@@ -2096,7 +2612,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
             behaviors.tickTweens(fixed_dt);
             // M3: behaviors run at the fixed 60 Hz tick. `startAll` already ran,
             // so this is the gameplay itself: Lua -> actor.* bindings -> ECS.
-            behaviors.fixedUpdate(fixed_dt);
+            if (!script.debug.paused) behaviors.fixedUpdate(fixed_dt);
+            // An edge belongs to ONE fixed step. A hitch can run several steps
+            // in this frame; without clearing, a single key press fires every
+            // step and a jump becomes a trampoline. Held state is untouched.
+            input_state.clearPressed();
             // M9: particle simulation, AFTER gameplay so a behavior that moves
             // or bursts an emitter this tick is honoured by the same tick's
             // integration rather than the next one. Same fixed dt, same order
@@ -2121,7 +2641,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // Parent chains are derived from Transform. Without this, every
         // Actor.worldPosition() in a parented scene reads uninitialised scratch
         // and the renderer ignores the chain entirely.
-        if (steps > 0) world.hierarchy.resolve(&world);
+        if (steps > 0 and world.hierarchy.enabled) world.hierarchy.resolve(&world);
         // ── M4.5: the Camera2D system, once per fixed window (not per step).
         // The camera is what the player LOOKS at, so it belongs to the rendered
         // frame, and stepping it once per sub-step would advance follow and
@@ -2153,8 +2673,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // the renderer) plus the incremental GC step. spec §3.2 budgets that GC
         // step at ≤ 0.4 ms/frame; `vm.gcStep()` measures nothing, so the frame
         // cost lands in `script_update` where the budget gate can see it.
+        // The fixed steps consumed the edge; put it back for the frame update
+        // so `input.pressed` means the same thing in both script callbacks.
+        if (has_window) {
+            input_state.restoreEdges(runtime_bindings.bindings, keyWasPressed, joyWasPressed, @ptrCast(&window.input));
+        }
         var z_script = prof.zone("script_update");
-        behaviors.update(dt);
+        if (!script.debug.paused) behaviors.update(dt);
         behaviors.sweepDestroyed();
         behaviors.vm.gcStep();
 
@@ -2254,7 +2779,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // Publish the capture flag BEFORE the next `behaviors.update` so a
         // world script asking `input.pointer_over_ui()` this frame sees the
         // widget the pointer was over in the frame just laid out.
-        input_state.setPointerOverUi(ui_runtime.state.pointer_over_ui);
+        input_state.setPointerOverUi(rml_pointer_over or ui_runtime.state.pointer_over_ui);
         _ = render.ui_draw.emit(&r2d, &world, &ui_runtime.state, .{
             .view = camera_view,
             .fonts = UiRuntime.fontSource(&ui_runtime),
@@ -2314,7 +2839,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
             // the light: the light has to reach them, or they would glow.
             gpu_particles.draw();
             lighting_drawn = lighting.render(&world, &r2d, renderer, lighting_env, frame_index);
-            renderer.endScene(args.smaa, .Medium);
+            pumpUi(ui_context, real_dt);
+            renderer.endScene(config_apply.smaa, .Medium);
         } else {
             // Headless: still exercise the whole M2 path against the null
             // backend so CI measures draw calls and batching for real.
@@ -2322,7 +2848,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
             r2d.submit(renderer);
             gpu_particles.draw();
             lighting_drawn = lighting.render(&world, &r2d, renderer, lighting_env, frame_index);
-            renderer.endScene(args.smaa, .Medium);
+            pumpUi(ui_context, real_dt);
+            renderer.endScene(config_apply.smaa, .Medium);
+        }
+        if (args.capture.len != 0 and frame_count == 3) {
+            var path_buf: [512:0]u8 = undefined;
+            const n = @min(args.capture.len, path_buf.len - 1);
+            @memcpy(path_buf[0..n], args.capture[0..n]);
+            path_buf[n] = 0;
+            renderer.captureFrame(&path_buf);
+            core.log.info("frame captured to {s}", .{args.capture});
         }
         renderer.present();
         z_render.end();

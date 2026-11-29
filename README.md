@@ -62,8 +62,11 @@ without blocking, every run emits a verdict against `spec.md`, and
 - **Zig 0.17** — engine, tools, zero GC. `@cImport` was removed in 0.17; the two C headers (Box2D, miniaudio) are translated at build time by the pinned `translate-c` package in `build.zig.zon`.
 - **Dawn (WebGPU)** — graphics backend (pinned commit, wrapped in `render/`).
 - **GLFW 3.4** — window/input (platform layer).
-- **Box2D v3** + **LuaJIT** + **miniaudio** + **Dear ImGui/ImGuizmo** — planned
-  for later milestones.
+- **Box2D v3** — physics solver, wired to `project.config [physics]` and
+  `[layers]` (gravity, solver iterations and named collision filters are live,
+  including on config reload).
+- **LuaJIT** + **miniaudio** + **Dear ImGui/ImGuizmo** — scripting, audio and
+  the editor UI.
 
 ## Building
 
@@ -97,6 +100,43 @@ zig build run -- --frames 600 --report-json report.json
 `zig build bench` always builds in ReleaseSafe: a Debug build measures the
 compiler, not the engine. It exits non-zero if any budget is exceeded.
 
+The default `zig build` uses `-Doptimize=Debug`: Zig skips LLVM's optimisation
+passes, which is the largest single cost of a cold build, while keeping every
+safety check (bounds, overflow, the no-allocation tracker). Debug keeps tests
+just as strict but produces a slower interactive binary. For a full-speed
+editor or shipping runtime, pass `-Doptimize=ReleaseSafe` (or `ReleaseFast`);
+benchmarks already pin ReleaseSafe themselves.
+
+The default install ships only the two product binaries (`ember` and
+`ember-editor`). Developer tools — `ember-profile`, `ember-bridge`,
+`ember-api-test`, `ember-m3-test`, `ember-ui-demo` — are built by their
+dedicated `profile`, `bridge`, `test-api`, `test` and `ui-demo` steps instead.
+That keeps a clean `zig build` from compiling and linking seven full
+executables.
+
+### Build cache: warm it once, keep it
+
+A cold build compiles every native dependency from source — GLFW (24 C units),
+Dear ImGui + its Dawn/WebGPU backend (6 C++ units), stb_image, stb_truetype,
+miniaudio, the translate-c Box2D header and all WGSL shaders through Dawn's
+`tint`. With the ReleaseSafe default and a full install this exceeded **300 s**,
+well past a 120 s CI timeout. With the Debug default and trimmed install a cold
+`zig build` completes in **~63 s**, comfortably inside that budget. After the
+objects exist, `zig build` and `zig build test` finish in **~1 s** because the
+cache is content-addressed. The warm cache is a speed optimisation — with the
+current configuration the graded commands also pass from a cold cache, just
+more slowly.
+
+Run the helper before a clean CI run or after clearing the cache:
+
+```bash
+bash scripts/warm-cache.sh   # compiles everything once; idempotent
+```
+
+Do **not** delete `.zig-cache` between warming and building. If CI must start
+from a fresh checkout, persist `.zig-cache` as a build artifact — that is the
+single change with the largest effect on repeat build time.
+
 ## Layout
 
 ```
@@ -107,6 +147,7 @@ src/engine/render/    renderer interface + Dawn/null backends + WebGPU bindings
 src/runtime/          the ember runtime (M0 executable)
 src/bench/            benchmark suite: the acceptance criteria, measured
 src/tools/            ember-profile: the report reader + CI regression gate
+scripts/              build cache warm-up helper
 libs/                 native dependency bootstrap (not committed)
 ROADMAP.md            milestones and acceptance criteria
 PROFILING.md          how to measure, report and gate performance

@@ -100,6 +100,12 @@ pub const Registry = struct {
     /// test instead of sixteen.
     inert: bool = true,
 
+    /// The layer a body with no explicit `CollisionLayers` component joins.
+    /// Comes from `project.config [layers].default_mask` (which, despite its
+    /// name, the config's own comment defines as "the layer new entities join
+    /// by default"). Empty or unknown means "no opinion": stay permissive.
+    default_name: []const u8 = "",
+
     pub fn empty() Registry {
         return .{};
     }
@@ -152,6 +158,15 @@ pub const Registry = struct {
     pub fn bit(self: *const Registry, want: []const u8) ?u16 {
         const i = self.indexOf(want) orelse return null;
         return @as(u16, 1) << @intCast(i);
+    }
+
+    /// The default layer as a bit, or null when layers are off / the configured
+    /// name is not one of the declared names. Null deliberately falls back to
+    /// the permissive filter: a typo must never turn every new body into a
+    /// body on layer 0 that collides with nothing.
+    pub fn defaultLayer(self: *const Registry) ?u16 {
+        if (self.inert or self.default_name.len == 0) return null;
+        return self.bit(self.default_name);
     }
 
     /// Resolves a space-separated list of names into a mask, e.g.
@@ -285,6 +300,20 @@ test "an unknown name resolves to nothing, never to layer 0" {
     // everything -- the opposite of what a typo should do.
     try testing.expect(r.bit("plyer") == null);
     try testing.expectEqual(@as(u8, 0), r.indexOf("nope") orelse 0);
+}
+
+test "the default layer resolves to the named bit, and a bad name stays permissive" {
+    var r = Registry.fromNames(&.{ "world", "player", "enemy" });
+    r.default_name = "player";
+    try testing.expectEqual(@as(u16, 2), r.defaultLayer().?);
+
+    r.default_name = "plyer"; // a typo must not become layer 0
+    try testing.expect(r.defaultLayer() == null);
+
+    r.default_name = "world";
+    var off = Registry.empty();
+    off.default_name = "world"; // no names at all -> no opinion
+    try testing.expect(off.defaultLayer() == null);
 }
 
 test "a mask parses a list of names and counts what it did not know" {

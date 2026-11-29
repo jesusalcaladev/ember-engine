@@ -88,54 +88,6 @@ elif [ "$(git -C "$LIBS/box2d" describe --tags --exact-match 2>/dev/null || true
 fi
 echo "box2d tag: $(git -C "$LIBS/box2d" describe --tags 2>/dev/null || echo "$B2PIN")"
 
-# --- Dear ImGui, Docking branch (M5: the editor shell) ---------------------
-# Pinned by COMMIT, not by tag, exactly like Dawn. The Docking branch is a
-# moving branch that ships tagged snapshots (v1.92.9b-docking and friends), so
-# the tag moves too — the commit is the thing that does not.
-#
-# Why the docking branch and not master: ROADMAP M5 asks for a "docking ImGui
-# shell", and migrating a layout saved to imgui.ini from master to docking
-# later is a user-visible migration nobody wants to ship twice.
-#
-# Why a commit and not a release tarball: the tag `v1.92.9b-docking` is an
-# ANNOTATED tag, and `git clone --branch` on one fetches the tag OBJECT; the
-# bootstrap below asks for the commit directly, so the checkout is the same
-# whether or not the tag is signed.
-# `grep -v '^#'` because these pin files carry a comment header explaining WHY
-# the pin is what it is, and `tr -d '[:space:]'` on a commented file would glue
-# the prose onto the SHA.
-IMGUIPIN="$(grep -v '^#' "$LIBS/imgui.commit" | grep -v '^[[:space:]]*$' | head -1 | tr -d '[:space:]')"
-IMGUITAG="$(grep -v '^#' "$LIBS/imgui.tag" | grep -v '^[[:space:]]*$' | head -1 | tr -d '[:space:]')"
-# Fetching a bare SHA is not portable: GitHub serves it, a local mirror or a
-# corporate proxy does not necessarily, and the failure mode is a bootstrap
-# that used to work. So the TAG is what gets fetched and the COMMIT in
-# libs/imgui.commit is what gets verified: the pin stays authoritative (a
-# re-tagged upstream release fails loudly instead of silently changing what the
-# editor is built against) without depending on SHA-in-want.
-if [ ! -d "$LIBS/imgui/.git" ]; then
-  echo "==> Cloning Dear ImGui $IMGUITAG"
-  git init -q "$LIBS/imgui"
-  git -C "$LIBS/imgui" remote add origin https://github.com/ocornut/imgui
-fi
-# The guard is `rev-parse --verify HEAD`, not `test -d .git`: an interrupted
-# bootstrap leaves a .git with no commit in it, and skipping the fetch then
-# fails three lines later with an error that says nothing about the cause.
-IMGUIHEAD="$(git -C "$LIBS/imgui" rev-parse --verify HEAD 2>/dev/null || true)"
-if [ "$IMGUIHEAD" != "$IMGUIPIN" ]; then
-  echo "==> Checking out Dear ImGui $IMGUITAG"
-  git -C "$LIBS/imgui" fetch -q --depth 1 origin "refs/tags/$IMGUITAG"
-  git -C "$LIBS/imgui" checkout -q --detach FETCH_HEAD
-  IMGUIHEAD="$(git -C "$LIBS/imgui" rev-parse HEAD)"
-fi
-if [ "$IMGUIHEAD" != "$IMGUIPIN" ]; then
-  echo "==> Dear ImGui $IMGUITAG is $IMGUIHEAD but libs/imgui.commit pins $IMGUIPIN" >&2
-  echo "    (update libs/imgui.commit deliberately, not automatically)" >&2
-  exit 1
-fi
-echo "imgui commit: $(git -C "$LIBS/imgui" rev-parse HEAD)"
-IMGUIVER="$(awk '/^#define IMGUI_VERSION/ { gsub(/"/, "", $3); print $3; exit }' "$LIBS/imgui/imgui.h")"
-echo "imgui version: $IMGUIVER (docking)"
-
 # --- Editor typefaces (Inter + JetBrains Mono) ------------------------------
 # ImGui's built-in font is ProggyClean: 13px bitmap, drawn at any DPI it looks
 # like a DOS screenshot. Every screenshot of an editor built with it looks
@@ -212,6 +164,68 @@ if [ ! -d "$LIBS/box2d/install/lib" ]; then
   cmake --build "$LIBS/box2d/build" --target install
 fi
 echo "box2d installed: $(ls "$LIBS/box2d/install/lib" 2>/dev/null | tr '\n' ' ')"
+
+# --- RmlUI + FreeType (M14R+: the single UI toolkit) -----------------------
+# Pinned by commit in libs/rmlui.commit + libs/freetype.commit, like Dawn.
+# RmlUI MUST be built with Zig's C++ compiler and LuaJIT's headers first on the
+# include path: -isystem puts /usr/include/lua.h (5.5) ahead of LuaJIT and the
+# bindings then reference Lua 5.2+ symbols LuaJIT does not have.
+RMLPIN="$(tr -d '[:space:]' < "$LIBS/rmlui.commit")"
+FTPIN="$(tr -d '[:space:]' < "$LIBS/freetype.commit")"
+for entry in "rmlui https://github.com/mikke89/RmlUi $RMLPIN" \
+             "freetype https://github.com/freetype/freetype $FTPIN"; do
+  set -- $entry
+  name="$1"; url="$2"; pin="$3"
+  if [ ! -d "$LIBS/$name/.git" ]; then
+    echo "==> Cloning $name @ $pin"
+    git init -q "$LIBS/$name"
+    git -C "$LIBS/$name" remote add origin "$url"
+    git -C "$LIBS/$name" fetch -q --depth 1 origin "$pin"
+    git -C "$LIBS/$name" checkout -q --detach FETCH_HEAD
+  fi
+  echo "$name commit: $(git -C "$LIBS/$name" rev-parse HEAD)"
+done
+
+# Minimal FreeType: no PNG/Brotli/BZip2/Zlib dependencies.
+if [ ! -f "$LIBS/freetype/install/lib/libfreetype.a" ]; then
+  echo "==> Building FreeType (minimal, static)"
+  cmake -S "$LIBS/freetype" -B "$LIBS/freetype/build" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$LIBS/freetype/install" \
+    -DBUILD_SHARED_LIBS=OFF -DFT_DISABLE_PNG=ON -DFT_DISABLE_BROTLI=ON \
+    -DFT_DISABLE_BZIP2=ON -DFT_DISABLE_ZLIB=ON
+  cmake --build "$LIBS/freetype/build" --target install
+fi
+
+# Zig wrappers: LuaJIT headers must win over /usr/include/lua.h.
+cat > "$TOOLS/zig-cxx" <<'SH'
+#!/bin/sh
+exec /usr/bin/zig c++ -I/usr/include/luajit-2.1 "$@"
+SH
+cat > "$TOOLS/zig-cc" <<'SH'
+#!/bin/sh
+exec /usr/bin/zig cc "$@"
+SH
+chmod +x "$TOOLS/zig-cxx" "$TOOLS/zig-cc"
+
+if [ ! -f "$LIBS/rmlui/install/lib/librmlui_lua.a" ]; then
+  echo "==> Building RmlUI + RmlLua (static, Zig C++/libc++)"
+  cmake -S "$LIBS/rmlui" -B "$LIBS/rmlui/build" -G Ninja \
+    -DCMAKE_C_COMPILER="$TOOLS/zig-cc" \
+    -DCMAKE_CXX_COMPILER="$TOOLS/zig-cxx" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX="$LIBS/rmlui/install" \
+    -DBUILD_SHARED_LIBS=OFF -DRMLUI_LUA_BINDINGS=ON \
+    -DRMLUI_LUA_BINDINGS_LIBRARY=luajit \
+    -DRMLUI_LOTTIE_PLUGIN=OFF -DRMLUI_SVG_PLUGIN=OFF \
+    -DBUILD_TESTING=OFF -DRMLUI_SAMPLES=OFF \
+    -DCMAKE_PREFIX_PATH="$LIBS/freetype/install" \
+    -DFREETYPE_LIBRARY="$LIBS/freetype/install/lib/libfreetype.a" \
+    -DFREETYPE_INCLUDE_DIRS="$LIBS/freetype/install/include/freetype2" \
+    -DLUAJIT_LIBRARY=/usr/lib/libluajit-5.1.so \
+    -DLUAJIT_INCLUDE_DIR=/usr/include/luajit-2.1
+  cmake --build "$LIBS/rmlui/build" --target install
+fi
+echo "rmlui: $(ls "$LIBS/rmlui/install/lib" 2>/dev/null | tr '\n' ' ')"
 
 echo "==> Configuring Dawn (dependency fetch included)"
 cmake -S "$LIBS/dawn" -B "$LIBS/dawn/build" -G Ninja \

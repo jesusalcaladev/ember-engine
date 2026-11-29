@@ -248,7 +248,12 @@ pub fn step(edge: f32, v: f32) f32 {
 pub fn moveToward(current: f32, target: f32, max_delta: f32) f32 {
     const diff = target - current;
     if (diff == 0) return current;
-    const d = if (diff > 0) @min(diff, max_delta) else @max(diff, -max_delta);
+    // A negative budget is not "move backwards": it would invert the sign of
+    // the step and send a caller that clamped a delta the WRONG way. No budget
+    // means no movement, which is the only finite reading of the request.
+    const budget = @max(max_delta, 0);
+    if (budget == 0) return current;
+    const d = if (diff > 0) @min(diff, budget) else @max(diff, -budget);
     return current + d;
 }
 
@@ -268,7 +273,9 @@ const dampScalar = damp;
 /// Wraps `v` into `[lo, hi)` (like modulo but with a live floor). `hi == lo`
 /// returns `lo` to stay finite.
 pub fn wrap(v: f32, lo: f32, hi: f32) f32 {
-    if (hi == lo) return lo;
+    // An inverted or empty range has no meaningful wrap: returning `lo`
+    // keeps the result finite instead of mirroring the input around it.
+    if (hi <= lo) return lo;
     return lo + fract((v - lo) / (hi - lo)) * (hi - lo);
 }
 
@@ -276,7 +283,7 @@ pub fn wrap(v: f32, lo: f32, hi: f32) f32 {
 /// length with period `2*length` (so `pingpong(0)=0`, `pingpong(length)=length`,
 /// `pingpong(2*length)=0`). `length == 0` returns 0 to stay finite.
 pub fn pingpong(v: f32, length: f32) f32 {
-    if (length == 0) return 0;
+    if (length <= 0) return 0;
     // Normalized phase in [0,1); fold the top half down into a triangle.
     const frac = fract(v / (length * 2.0));
     const tri = if (frac < 0.5) frac else (1.0 - frac);
@@ -819,6 +826,15 @@ test "wrap folds into [lo, hi)" {
     try std.testing.expectApproxEqAbs(@as(f32, 8), wrap(-2, 0, 10), 0.0001);
     try std.testing.expectApproxEqAbs(@as(f32, 0), wrap(10, 0, 10), 0.0001);
     try std.testing.expectApproxEqAbs(@as(f32, 5), wrap(5, 5, 5), 0.0001); // degenerate
+    try std.testing.expectApproxEqAbs(@as(f32, 7), wrap(12, 7, 2), 0.0001); // inverted: no wrap
+}
+
+test "move_toward never moves backwards on a negative budget" {
+    // A clamped delta going through a helper must not invert direction: that
+    // is how a camera ends up moving away from its target on a hitch frame.
+    try std.testing.expectEqual(@as(f32, 0), moveToward(0, 10, -1));
+    try std.testing.expectEqual(@as(f32, 10), moveToward(10, 0, -1));
+    try std.testing.expectEqual(@as(f32, 3), moveToward(0, 10, 3));
 }
 
 test "pingpong bounces between 0 and length" {
@@ -826,6 +842,7 @@ test "pingpong bounces between 0 and length" {
     try std.testing.expectApproxEqAbs(@as(f32, 10), pingpong(10, 10), 0.0001);
     try std.testing.expectApproxEqAbs(@as(f32, 5), pingpong(5, 10), 0.0001);
     try std.testing.expectApproxEqAbs(@as(f32, 0), pingpong(20, 10), 0.0001); // back at the start
+    try std.testing.expectApproxEqAbs(@as(f32, 0), pingpong(5, -10), 0.0001); // degenerate
 }
 
 test "deg/rad conversions round-trip" {

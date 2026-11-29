@@ -39,6 +39,18 @@ const Action = struct {
     }
 };
 
+/// One action's device bindings, already resolved from names to codes. The
+/// runtime resolves `project.config` once at boot; this is the shape that
+/// crosses into the input snapshot, so `script` does not have to import
+/// `project` (which imports `script` through the Lua bindings).
+pub const ActionBinding = struct {
+    action: []const u8,
+    keys: []const i32 = &.{},
+    /// XInput-style button indices (`JOY_A` = 0). Empty when the action is
+    /// keyboard-only; both device lists are OR-ed for one action.
+    joy: []const u8 = &.{},
+};
+
 /// The per-frame input snapshot Lua reads. The runtime fills it; bindings only
 /// query it. This is `Input` in the roadmap sense — never the raw key array,
 /// which stays inside the platform layer (spec §7: nothing leaks into gameplay).
@@ -104,6 +116,93 @@ pub const Input = struct {
         const pos = self.down(positive);
         if (neg == pos) return 0; // neither, or the contradictory both
         return if (pos) 1 else -1;
+    }
+
+    /// Drives every action from resolved device bindings, once per frame.
+    /// `is_down` / `is_pressed` are callbacks so this helper never names GLFW or
+    /// the platform module: the runtime passes `platform.Input` through them.
+    /// Two keys on one action are OR-ed — a config that binds `KEY_A` and
+    /// `KEY_LEFT` to `move_left` means either key moves left, and `pressed`
+    /// fires only on the edge of the frame either one went down.
+    pub fn drive(
+        self: *Input,
+        bindings: anytype,
+        is_down: *const fn (key: i32, ctx: *anyopaque) bool,
+        is_pressed: *const fn (key: i32, ctx: *anyopaque) bool,
+        ctx: *anyopaque,
+    ) void {
+        self.driveAll(bindings, is_down, is_pressed, null, null, ctx);
+    }
+
+    /// The full device path: keyboard codes AND gamepad buttons. The joy
+    /// callbacks are optional so headless tests can drive only the keyboard
+    /// without inventing a fake pad.
+    pub fn driveAll(
+        self: *Input,
+        bindings: anytype,
+        is_down: *const fn (key: i32, ctx: *anyopaque) bool,
+        is_pressed: *const fn (key: i32, ctx: *anyopaque) bool,
+        joy_down: ?*const fn (button: u8, ctx: *anyopaque) bool,
+        joy_pressed: ?*const fn (button: u8, ctx: *anyopaque) bool,
+        ctx: *anyopaque,
+    ) void {
+        for (bindings) |b| {
+            var is_down_held = false;
+            var is_pressed_now = false;
+            for (b.keys) |key| {
+                is_down_held = is_down_held or is_down(key, ctx);
+                is_pressed_now = is_pressed_now or is_pressed(key, ctx);
+            }
+            if (joy_down) |joy_is_down| {
+                if (joy_pressed) |joy_is_pressed| {
+                    for (b.joy) |button| {
+                        is_down_held = is_down_held or joy_is_down(button, ctx);
+                        is_pressed_now = is_pressed_now or joy_is_pressed(button, ctx);
+                    }
+                }
+            }
+            self.set(b.action, is_down_held, is_pressed_now);
+        }
+    }
+
+    /// Clears ONLY the edge flags, keeping held state. Called after each fixed
+    /// step: a frame may run several steps, and without this a single key press
+    /// would look "just pressed" to every step in the frame — the classic
+    /// double-jump on a hitch.
+    pub fn clearPressed(self: *Input) void {
+        for (self.actions[0..self.count]) |*a| a.pressed = false;
+    }
+
+    /// Re-asserts this frame's edges for the variable-step `update`, after the
+    /// fixed steps consumed them. The key is still down; only the edge is put
+    /// back, so `pressed` means the same thing to both kinds of script.
+    pub fn restoreEdges(
+        self: *Input,
+        bindings: anytype,
+        is_pressed: *const fn (key: i32, ctx: *anyopaque) bool,
+        joy_pressed: ?*const fn (button: u8, ctx: *anyopaque) bool,
+        ctx: *anyopaque,
+    ) void {
+        for (bindings) |b| {
+            var hit = false;
+            for (b.keys) |key| {
+                if (is_pressed(key, ctx)) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit and joy_pressed != null) {
+                for (b.joy) |button| {
+                    if (joy_pressed.?(button, ctx)) {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if (hit) {
+                if (self.findMut(b.action)) |a| a.pressed = true;
+            }
+        }
     }
 
     /// Sets the UI capture flag for this frame. The runtime owns the call; the
@@ -184,4 +283,113 @@ test "pointer_over_ui is set per frame and cleared by beginFrame" {
     // The next frame recomputes it; a stale true must not survive.
     input.beginFrame();
     try std.testing.expect(!input.pointerOverUi());
+}
+
+// ── Resolved bindings → action snapshot ──────────────────────────────────────
+//
+// The runtime resolves names to codes once and calls `drive` every frame. These
+// tests stand in for the raw key array so the OR of two keys, and the edge
+// semantics of `pressed`, are checked without a window or a GLFW callback.
+
+const testing = std.testing;
+
+const FakeKeys = struct {
+    held: [8]bool = @as([8]bool, @splat(false)),
+    edge: [8]bool = @as([8]bool, @splat(false)),
+    joy: [4]bool = @as([4]bool, @splat(false)),
+    joy_edge: [4]bool = @as([4]bool, @splat(false)),
+
+    fn isDown(key: i32, ctx: *anyopaque) bool {
+        const f: *FakeKeys = @ptrCast(@alignCast(ctx));
+        const k: usize = @intCast(key);
+        return k < f.held.len and f.held[k];
+    }
+    fn isPressed(key: i32, ctx: *anyopaque) bool {
+        const f: *FakeKeys = @ptrCast(@alignCast(ctx));
+        const k: usize = @intCast(key);
+        return k < f.edge.len and f.edge[k];
+    }
+    fn joyDown(button: u8, ctx: *anyopaque) bool {
+        const f: *FakeKeys = @ptrCast(@alignCast(ctx));
+        const b: usize = button;
+        return b < f.joy.len and f.joy[b];
+    }
+    fn joyPressed(button: u8, ctx: *anyopaque) bool {
+        const f: *FakeKeys = @ptrCast(@alignCast(ctx));
+        const b: usize = button;
+        return b < f.joy_edge.len and f.joy_edge[b];
+    }
+};
+
+test "drive turns two keys on one action into one held action and one edge" {
+    var input = Input{};
+    input.define("move_left");
+    const bindings = [_]ActionBinding{.{ .action = "move_left", .keys = &.{ 0, 1 } }};
+    var keys = FakeKeys{};
+
+    keys.held[1] = true; // the SECOND configured key is held
+    input.beginFrame();
+    input.drive(&bindings, FakeKeys.isDown, FakeKeys.isPressed, &keys);
+    try testing.expect(input.down("move_left"));
+    try testing.expect(!input.pressed("move_left")); // no edge this frame
+
+    keys.edge[0] = true; // the FIRST key went down this frame
+    input.beginFrame();
+    input.drive(&bindings, FakeKeys.isDown, FakeKeys.isPressed, &keys);
+    try testing.expect(input.down("move_left"));
+    try testing.expect(input.pressed("move_left"));
+
+    keys.edge[0] = false; // the platform clears its edge at endFrame()
+    input.beginFrame();
+    input.drive(&bindings, FakeKeys.isDown, FakeKeys.isPressed, &keys);
+    try testing.expect(input.down("move_left"));
+    try testing.expect(!input.pressed("move_left")); // edge did not repeat
+}
+
+test "edges survive one fixed step, then come back for the frame update" {
+    var input = Input{};
+    input.define("jump");
+    const bindings = [_]ActionBinding{.{ .action = "jump", .keys = &.{1} }};
+    var keys = FakeKeys{};
+    keys.held[1] = true;
+    keys.edge[1] = true;
+
+    input.beginFrame();
+    input.drive(&bindings, FakeKeys.isDown, FakeKeys.isPressed, &keys);
+    try testing.expect(input.pressed("jump")); // first fixed step sees it
+
+    input.clearPressed(); // consumed by that step
+    try testing.expect(input.down("jump"));
+    try testing.expect(!input.pressed("jump")); // later steps do NOT
+
+    input.restoreEdges(&bindings, FakeKeys.isPressed, null, &keys);
+    try testing.expect(input.pressed("jump")); // variable update still sees it
+}
+
+test "a gamepad button drives the same action as a configured key" {
+    var input = Input{};
+    input.define("attack");
+    const bindings = [_]ActionBinding{.{ .action = "attack", .keys = &.{1}, .joy = &.{0} }};
+    var keys = FakeKeys{};
+    keys.joy[0] = true;
+    keys.joy_edge[0] = true;
+
+    input.beginFrame();
+    input.driveAll(&bindings, FakeKeys.isDown, FakeKeys.isPressed, FakeKeys.joyDown, FakeKeys.joyPressed, &keys);
+    try testing.expect(input.down("attack"));
+    try testing.expect(input.pressed("attack"));
+
+    input.clearPressed();
+    try testing.expect(!input.pressed("attack"));
+    input.restoreEdges(&bindings, FakeKeys.isPressed, FakeKeys.joyPressed, &keys);
+    try testing.expect(input.pressed("attack"));
+}
+
+test "drive ignores bindings for actions that were never defined" {
+    var input = Input{};
+    const bindings = [_]ActionBinding{.{ .action = "jump", .keys = &.{100} }}; // out of range
+    var keys = FakeKeys{};
+    keys.held[0] = true;
+    input.drive(&bindings, FakeKeys.isDown, FakeKeys.isPressed, &keys);
+    try testing.expectEqual(@as(u8, 0), input.count);
 }

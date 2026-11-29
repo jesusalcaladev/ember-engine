@@ -79,6 +79,11 @@ pub const ApplyContext = struct {
     /// shadow settings into unrelated memory. Keeping the driver here makes
     /// that mistake unrepresentable.
     lighting: ?*anyopaque = null,
+    /// `?*PhysicsApplyCtx` owned by the runtime. Erased for the same reason as
+    /// `input`/`lighting`: this file is compiled as a test root on its own and
+    /// cannot name `physics.System` here. The runtime casts it back in
+    /// `applyPhysics`/`applyLayers` and writes world-level settings.
+    physics: ?*anyopaque = null,
 };
 
 /// The `audio` section, and the system built from it.

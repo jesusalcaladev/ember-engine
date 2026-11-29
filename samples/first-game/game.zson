@@ -10,8 +10,9 @@ entity 2 {
   Name "player"
   Transform {position: {x: 300, y: 360}, rotation: 0, scale: {x: 1, y: 1}}
   Sprite {atlas: 0, layer: 0, size: {x: 32, y: 32}, tint: [0.2, 0.6, 1, 1], blend: alpha, visible: true}
-  RigidBody2D {body_type: 0}
-  Collider2D {kind: 0, size: {x: 16, y: 16}}
+  RigidBody2D {body_type: 2, fixed_rotation: true}
+  Collider2D {kind: 0, size: {x: 16, y: 16}, friction: 0.8}
+  CollisionLayers {layer: 2, mask: 5}
   Script {script: 1}
 }
 
@@ -21,6 +22,7 @@ entity 3 {
   Sprite {atlas: 0, layer: 1, size: {x: 64, y: 64}, tint: [0.4, 0.9, 0.4, 0.35], blend: alpha, visible: true}
   RigidBody2D {body_type: 0}
   Collider2D {kind: 0, size: {x: 32, y: 32}, is_sensor: true}
+  CollisionLayers {layer: 4, mask: 2}
 }
 
 entity 4 {
@@ -28,5 +30,6 @@ entity 4 {
   Transform {position: {x: 640, y: 700}, rotation: 0, scale: {x: 1, y: 1}}
   Sprite {atlas: 0, layer: 1, size: {x: 1280, y: 40}, tint: [0.2, 0.2, 0.25, 1], blend: alpha, visible: true}
   RigidBody2D {body_type: 0}
-  Collider2D {kind: 0, size: {x: 640, y: 20}}
+  Collider2D {kind: 0, size: {x: 640, y: 20}, friction: 0.8}
+  CollisionLayers {layer: 1, mask: 2}
 }

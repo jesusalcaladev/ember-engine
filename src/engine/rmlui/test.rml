@@ -1,0 +1,18 @@
+<rml>
+  <head>
+    <style>
+      body { width: 1280px; height: 720px; margin: 0; padding: 0; font-family: Inter; }
+      div.label { display: block; color: white; font-size: 36px;
+                  position: absolute; left: 100px; top: 320px; }
+      div.panel { display: block; width: 400px; height: 200px;
+                  background-color: #3366aa; border-radius: 12px;
+                  position: absolute; left: 100px; top: 100px; }
+      div.fill { display: block; width: 200px; height: 40px;
+                 background-color: #88ccff; }
+    </style>
+  </head>
+  <body>
+    <div class="panel"><div class="fill"/></div>
+    <div class="label">Hello RmlUI</div>
+  </body>
+</rml>

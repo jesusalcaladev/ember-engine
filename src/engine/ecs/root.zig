@@ -16,6 +16,7 @@
 
 pub const entity = @import("entity.zig");
 pub const components = @import("components.zig");
+pub const meta = @import("component_meta.zig");
 pub const archetype = @import("archetype.zig");
 pub const world = @import("world.zig");
 pub const query = @import("query.zig");

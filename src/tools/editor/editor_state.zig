@@ -26,7 +26,6 @@
 
 const std = @import("std");
 const engine = @import("engine");
-const ui = @import("ui");
 const editor = @import("editor");
 
 const ecs = engine.ecs;
@@ -35,9 +34,9 @@ const script = engine.script;
 
 const console_mod = @import("console.zig");
 const asset_browser = @import("asset_browser.zig");
-const tilemap_panel = @import("tilemap_panel.zig");
-const code_pane = @import("code_pane.zig");
-const viewport_mod = @import("viewport.zig");
+const tilemap_panel = @import("tilemap_data.zig");
+const code_pane = @import("code_pane_data.zig");
+const viewport_mod = @import("viewport_data.zig");
 const prefab_mod = @import("prefab.zig");
 const curve_panel = @import("curve_panel.zig");
 const audio_panel = @import("audio_panel.zig");
@@ -212,6 +211,12 @@ const PendingSet = struct {
 /// so the order the user clicked them is the order they happen in.
 const Action = enum { create, duplicate, delete, save, open, new_scene, undo, redo, spawn_sprite, begin_play, end_play, create_prefab, instantiate_prefab, revert_prefab, autosave, reload_scene };
 
+/// A document-destructive command waiting on unsaved-work confirmation. Three
+/// of them (New, Open, Quit) can replace or discard the whole scene, so none is
+/// allowed to run before the user chooses. Stored as a tag, not a closure: the
+/// frame loop must not allocate.
+const ConfirmAction = enum { none, new_scene, open, quit };
+
 /// Number of named collision layers. 16 bits, so 16 names — the masks are
 /// `u16` and the bit the user sees is the row they named here.
 pub const layer_bits = 16;
@@ -240,6 +245,19 @@ pub const max_panes = 8;
 /// one file silently left the other writing a key nobody read.
 pub const store_keys = struct {
     pub const physics_debug = "editor.physics_debug";
+};
+
+/// Theme token kept in layout files. The RmlUI shell owns the actual styling;
+/// this enum is only the persistent identity of the chosen palette.
+pub const Preset = enum {
+    unity, mono, ember, ice,
+    pub fn token(self: Preset) []const u8 { return @tagName(self); }
+    pub fn fromString(name: []const u8) ?Preset {
+        inline for ([_]Preset{ .unity, .mono, .ember, .ice }) |p| {
+            if (std.mem.eql(u8, name, p.token())) return p;
+        }
+        return null;
+    }
 };
 
 pub const Editor = struct {
@@ -328,7 +346,7 @@ pub const Editor = struct {
     /// The chrome scheme chosen in View ▸ Theme. Stored on the editor (not the
     /// UI context) so it can travel in `editor.layout` and be replayed onto the
     /// context at boot, after `loadLayout`.
-    theme_preset: ui.Preset = .unity,
+    theme_preset: Preset = .unity,
 
     /// Last frame's wall time. The status bar reports it, and it is measured by
     /// the frame loop (the one place that already owns the clock), not by the
@@ -351,8 +369,17 @@ pub const Editor = struct {
     /// has entries" are different questions — an undo back to the saved state
     /// leaves the journal non-empty and the file correct.
     dirty: bool = false,
-    /// Set by the menu's Quit item.
+    /// Set by the menu's Quit item — or by the confirmed Quit below.
     should_quit: bool = false,
+    /// Unsaved-work confirmation. The destructive command is held as a tag and
+    /// dispatched only after the user saves, discards, or cancels. No closure,
+    /// no allocation: the modal is drawn inside the frame.
+    confirm_open: bool = false,
+    confirm_action: ConfirmAction = .none,
+    /// "Save & Continue" was chosen: wait for the queued save to land, and only
+    /// then replace the scene. A failed save keeps the document instead of
+    /// throwing away edits the user asked to keep.
+    confirm_after_save: bool = false,
     /// True for one frame after a scene replace, so the frame loop rebuilds the
     /// physics bodies for the world that just arrived.
     scene_replaced: bool = false,
@@ -831,7 +858,7 @@ pub const Editor = struct {
         self.pushAction(.create);
     }
     pub fn requestNewScene(self: *Editor) void {
-        self.pushAction(.new_scene);
+        self.requestDestructive(.new_scene, .new_scene);
     }
     pub fn requestDuplicate(self: *Editor) void {
         self.pushAction(.duplicate);
@@ -843,7 +870,62 @@ pub const Editor = struct {
         self.pushAction(.save);
     }
     pub fn requestOpen(self: *Editor) void {
-        self.pushAction(.open);
+        self.requestDestructive(.open, .open);
+    }
+
+    /// File → Quit. Reaching the loop's `should_quit` is what ends the process,
+    /// but with unsaved work the user gets the same choice as New/Open first.
+    pub fn requestQuit(self: *Editor) void {
+        if (!self.dirty) {
+            self.should_quit = true;
+            return;
+        }
+        self.confirm_action = .quit;
+        self.confirm_open = true;
+    }
+
+    fn requestDestructive(self: *Editor, kind: ConfirmAction, action: Action) void {
+        if (self.dirty) {
+            self.confirm_action = kind;
+            self.confirm_open = true;
+            return;
+        }
+        self.pushAction(action);
+    }
+
+    // ── Unsaved-work confirmation ──────────────────────────────────────────
+
+    /// Save first, then run the held command on a later frame once the write
+    /// is confirmed. Queueing the save keeps the file I/O on the safe side of
+    /// the frame's allocation guard.
+    pub fn confirmSaveAndContinue(self: *Editor) void {
+        if (self.confirm_action == .none) return;
+        self.requestSave();
+        self.confirm_after_save = true;
+        self.confirm_open = false;
+    }
+
+    /// The user accepted losing the edits. Dispatch the held command now.
+    pub fn confirmDiscard(self: *Editor) void {
+        if (self.confirm_action == .none) return;
+        self.dispatchConfirmed();
+    }
+
+    /// Escape / Cancel: nothing is dispatched, the document stays as it was.
+    pub fn confirmCancel(self: *Editor) void {
+        self.confirm_action = .none;
+        self.confirm_open = false;
+        self.confirm_after_save = false;
+    }
+
+    fn dispatchConfirmed(self: *Editor) void {
+        switch (self.confirm_action) {
+            .new_scene => self.pushAction(.new_scene),
+            .open => self.pushAction(.open),
+            .quit => self.should_quit = true,
+            .none => {},
+        }
+        self.confirmCancel();
     }
 
     /// Queue "make a sprite entity from this asset file". The load and the
@@ -1109,6 +1191,13 @@ pub const Editor = struct {
         self.log(.success, "mixer saved to {s}", .{engine.project.config.default_path});
     }
 
+    /// Number of intents waiting for preFrame. The UI probe uses this to prove
+    /// that a menu action reached the editor even when its visible effect is
+    /// a modal or a queued file operation.
+    pub fn pendingActionCount(self: *const Editor) usize {
+        return self.actions_len;
+    }
+
     /// Queues a layout write. The View menu calls this; `preFrame` performs the
     /// I/O so a disk write never lands inside a measured frame.
     pub fn requestSaveLayout(self: *Editor) void {
@@ -1145,7 +1234,7 @@ pub const Editor = struct {
             } else if (std.mem.eql(u8, kind, "theme")) {
                 // An unknown or future preset is ignored: the defaults are
                 // usable, and a layout file must never stop the editor opening.
-                if (ui.Preset.fromString(tok.next() orelse continue)) |p| self.theme_preset = p;
+                if (Preset.fromString(tok.next() orelse continue)) |p| self.theme_preset = p;
             } else if (std.mem.eql(u8, kind, "bottom")) {
                 // Optional token: older layout files simply keep the default
                 // (Project), the same way an unknown theme token keeps Unity.
@@ -1717,6 +1806,23 @@ pub const Editor = struct {
             }
         }
         self.actions_len = 0;
+
+        // "Save & Continue" resolves here, after the queued save has run. If
+        // the write failed (or the modal was dismissed while saving) the scene
+        // is NOT replaced — losing edits after the user asked to keep them is
+        // worse than leaving the confirmation open.
+        if (self.confirm_after_save) {
+            self.confirm_after_save = false;
+            if (self.dirty) {
+                // The write failed: reopen the choice instead of discarding
+                // edits the user explicitly asked to keep.
+                self.log(.err, "save failed — the scene was not replaced", .{});
+                self.confirm_open = true;
+                self.confirm_action = .none;
+            } else {
+                self.dispatchConfirmed();
+            }
+        }
 
         if (self.pending_select) |e| {
             self.pending_select = null;
@@ -3510,4 +3616,44 @@ test "inspector lock holds a generation-checked entity" {
     ed.toggleInspectorLock();
     try testing.expect(!ed.inspector_locked);
     try testing.expect(ed.inspector_locked_entity == null);
+}
+
+test "New Scene waits for unsaved-work confirmation and Quit respects it" {
+    var model = try Model.init(testing.allocator, ecs.World.init(testing.allocator));
+    defer model.deinit();
+    var ed = Editor.init(testing.allocator, &model);
+    defer ed.deinit();
+
+    const keep = try ed.world().spawn(.{ecs.components.Name.init("keep me")});
+    ed.dirty = true;
+
+    // The command is HELD, never queued from the click: no frame may replace
+    // the document before the user chooses. This was silent data loss.
+    ed.requestNewScene();
+    try testing.expect(ed.confirm_open);
+    try testing.expectEqual(ConfirmAction.new_scene, ed.confirm_action);
+    try testing.expectEqual(@as(usize, 0), ed.actions_len);
+    ed.preFrame();
+    try testing.expect(ed.world().isAlive(keep));
+    try testing.expect(ed.dirty);
+
+    // Cancel leaves the scene AND its dirty marker exactly as they were.
+    ed.confirmCancel();
+    try testing.expect(!ed.confirm_open);
+    try testing.expectEqual(ConfirmAction.none, ed.confirm_action);
+    ed.preFrame();
+    try testing.expect(ed.world().isAlive(keep));
+    try testing.expect(ed.dirty);
+
+    // "Don't Save" dispatches on a later frame, never inside the click.
+    ed.requestNewScene();
+    ed.confirmDiscard();
+    try testing.expect(!ed.confirm_open);
+    ed.preFrame();
+    try testing.expect(!ed.world().isAlive(keep));
+    try testing.expect(!ed.dirty);
+
+    // A clean document still quits immediately — no pointless dialog.
+    ed.requestQuit();
+    try testing.expect(ed.should_quit);
 }

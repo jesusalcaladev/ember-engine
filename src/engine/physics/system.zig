@@ -151,6 +151,12 @@ pub const System = struct {
     /// is rebuilt, so there is no cost beyond the one-off walk.
     activity: Activity,
 
+    /// Named layers from `project.config [layers]`. When an entity has no
+    /// explicit `CollisionLayers` component, its filter comes from this table's
+    /// default layer instead of being unconditionally permissive. An empty
+    /// registry keeps the old behaviour exactly.
+    layers: ecs.Layers = .{},
+
     /// The list both directions of the frame walk. Rebuilt on retune.
     active: std.ArrayListUnmanaged(ActiveBody) = .empty,
     /// Set when a body was created or destroyed and the list must be rebuilt.
@@ -210,6 +216,14 @@ pub const System = struct {
     /// Returns the underlying physics world for external systems (e.g. TileMap).
     pub fn getWorld(self: *const System) physics.World {
         return self.world;
+    }
+
+    /// Installs the named layer table parsed from `project.config [layers]`.
+    /// The names are borrowed from the config, which outlives this system, so
+    /// no copy is made. Bodies already in the solver keep the filter they were
+    /// created with: a layer table is a scene-load decision, not a per-frame one.
+    pub fn setLayers(self: *System, layers: ecs.Layers) void {
+        self.layers = layers;
     }
 
     /// The constructor an open world uses: it supplies activity radii, so bodies
@@ -414,7 +428,7 @@ pub const System = struct {
         // solid); that is a legitimate thing to want, so it is not an error.
         if (world.get(entity, Collider2D)) |c| {
             if (c.isLive()) return; // already has a shape
-            const shape_id = self.world.createShape(id, filterFromComponent(shapeFromComponent(c.*), filterFor(world, entity)), materialFromComponent(c.*)) orelse return;
+            const shape_id = self.world.createShape(id, filterFromComponent(shapeFromComponent(c.*), filterFor(world, entity, &self.layers)), materialFromComponent(c.*)) orelse return;
             c.shape = shape_id.index;
             c.generation = shape_id.generation;
             self.shape_index.put(
@@ -847,7 +861,7 @@ pub const System = struct {
             .radius = radius,
             .offset = c.offset,
             .is_sensor = c.is_sensor,
-        }, filterFor(world, entity)), materialFromComponent(c.*)) orelse return;
+        }, filterFor(world, entity, &self.layers)), materialFromComponent(c.*)) orelse return;
         c.shape = made.index;
         c.generation = made.generation;
     }
@@ -863,7 +877,7 @@ pub const System = struct {
     ) void {
         const c = maybe_c orelse world.get(entity, Collider2D) orelse return;
         if (c.isLive()) self.world.destroyShape(.{ .index = c.shape, .generation = c.generation });
-        const made = self.world.createShape(id, filterFromComponent(shapeFromComponent(c.*), filterFor(world, entity)), materialFromComponent(c.*)) orelse return;
+        const made = self.world.createShape(id, filterFromComponent(shapeFromComponent(c.*), filterFor(world, entity, &self.layers)), materialFromComponent(c.*)) orelse return;
         c.shape = made.index;
         c.generation = made.generation;
     }
@@ -1096,7 +1110,7 @@ pub const System = struct {
         self.world.destroyShape(.{ .index = c.shape, .generation = c.generation });
         if (self.world.createShape(
             id,
-            filterFromComponent(shapeFromComponent(c.*), filterFor(world, entity)),
+            filterFromComponent(shapeFromComponent(c.*), filterFor(world, entity, &self.layers)),
             materialFromComponent(c.*),
         )) |m| {
             c.shape = m.index;
@@ -1162,7 +1176,7 @@ pub const System = struct {
         if (c.isLive()) self.world.destroyShape(.{ .index = c.shape, .generation = c.generation });
         if (self.world.createShape(
             id,
-            filterFromComponent(shapeFromComponent(c.*), filterFor(world, entity)),
+            filterFromComponent(shapeFromComponent(c.*), filterFor(world, entity, &self.layers)),
             materialFromComponent(c.*),
         )) |m| {
             c.shape = m.index;
@@ -1194,7 +1208,7 @@ pub const System = struct {
         if (c.isLive()) self.world.destroyShape(.{ .index = c.shape, .generation = c.generation });
         if (self.world.createShape(
             id,
-            filterFromComponent(shapeFromComponent(c.*), filterFor(world, entity)),
+            filterFromComponent(shapeFromComponent(c.*), filterFor(world, entity, &self.layers)),
             materialFromComponent(c.*),
         )) |m| {
             c.shape = m.index;
@@ -1410,12 +1424,21 @@ fn shapeFromComponent(c: Collider2D) physics.Shape {
 /// does not. The permissive default is deliberate: a project that has not set up
 /// layers must behave exactly like a project that has no layer concept at all,
 /// and a body silently colliding with nothing is the loudest possible surprise.
-fn filterFor(world: *World, entity: Entity) physics.Filter {
-    const cl = world.get(entity, components.CollisionLayers) orelse return .pass_all;
-    if (cl.layer == 0 and cl.mask == 0) return .pass_all;
+fn filterFor(world: *World, entity: Entity, layers: *const ecs.Layers) physics.Filter {
+    if (world.get(entity, components.CollisionLayers)) |cl| {
+        if (cl.layer == 0 and cl.mask == 0) return .pass_all;
+        return .{
+            .category_bits = @as(u64, cl.layer),
+            .mask_bits = @as(u64, cl.mask),
+        };
+    }
+    // No component: the project's named default applies. An entity whose
+    // default name is missing (or whose project declared no names at all) stays
+    // permissive — the same behaviour as before the layer table was wired.
+    const default_layer = layers.defaultLayer() orelse return .pass_all;
     return .{
-        .category_bits = @as(u64, cl.layer),
-        .mask_bits = @as(u64, cl.mask),
+        .category_bits = @as(u64, default_layer),
+        .mask_bits = @as(u64, components.CollisionLayers.everything),
     };
 }
 

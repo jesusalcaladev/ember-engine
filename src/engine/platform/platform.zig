@@ -141,6 +141,11 @@ pub const Input = struct {
     /// into the two arrays above.
     mouse: Mouse = .{},
     text: TextInput = .{},
+    /// Gamepad 1, polled once per frame alongside the keyboard. 16 buttons is
+    /// the XInput set; a pad with more is clipped, not resized in a frame.
+    joy_buttons: [16]u8 = @as([16]u8, @splat(0)),
+    joy_presses: [16]u8 = @as([16]u8, @splat(0)),
+    joy_count: usize = 0,
 
     const max_key: usize = 352;
 
@@ -167,6 +172,43 @@ pub const Input = struct {
         return self.presses[@intCast(key)] != 0;
     }
 
+    /// Polls gamepad 1. Edges are derived here rather than in GLFW's callback
+    /// model: the input pump reads them once per frame, the same way it reads
+    /// keyboard edges. An unplugged pad clears its held state, so a button held
+    /// at unplug time does not stay down forever.
+    pub fn pollJoystick(self: *Input) void {
+        @memset(&self.joy_presses, 0);
+        var count: c_int = 0;
+        const buttons = glfw.glfwGetJoystickButtons(glfw.JOYSTICK_1, &count) orelse {
+            self.joy_count = 0;
+            @memset(&self.joy_buttons, 0);
+            return;
+        };
+        if (glfw.glfwJoystickPresent(glfw.JOYSTICK_1) == 0 or count <= 0) {
+            self.joy_count = 0;
+            @memset(&self.joy_buttons, 0);
+            return;
+        }
+        const n = @min(@as(usize, @intCast(count)), self.joy_buttons.len);
+        self.joy_count = n;
+        for (0..n) |i| {
+            const now = buttons[i];
+            if (now != 0 and self.joy_buttons[i] == 0) self.joy_presses[i] = 1;
+            self.joy_buttons[i] = now;
+        }
+        for (n..self.joy_buttons.len) |i| self.joy_buttons[i] = 0;
+    }
+
+    pub fn joyDown(self: *const Input, button: u8) bool {
+        const i: usize = button;
+        return i < self.joy_buttons.len and self.joy_buttons[i] != 0;
+    }
+
+    pub fn joyPressed(self: *const Input, button: u8) bool {
+        const i: usize = button;
+        return i < self.joy_presses.len and self.joy_presses[i] != 0;
+    }
+
     pub fn shift(self: *const Input) bool {
         return self.mouse.shift;
     }
@@ -180,6 +222,7 @@ pub const Input = struct {
     /// Call ONCE at the end of the frame.
     pub fn endFrame(self: *Input) void {
         @memset(&self.presses, 0);
+        @memset(&self.joy_presses, 0);
         self.mouse.pressed = @as([8]bool, @splat(false));
         self.mouse.wheel_x = 0;
         self.mouse.wheel_y = 0;
@@ -261,6 +304,47 @@ pub const Window = struct {
         glfw.glfwSetCursor(self.handle, self.arrow_cursor);
     }
 
+    /// Runtime-mutable window state, driven by `project.config [display]`.
+    /// GLFW fires the size callbacks on the next `poll()`, so `fb_width` and
+    /// `resized` are updated there — never guessed here. A zero size is
+    /// ignored: GLFW treats it as "minimise" on some platforms.
+    pub fn setSize(self: *Window, width: u32, height: u32) void {
+        if (width == 0 or height == 0) return;
+        glfw.glfwSetWindowSize(self.handle, @intCast(width), @intCast(height));
+    }
+
+    pub fn setTitle(self: *Window, title: []const u8) void {
+        var buf: [512:0]u8 = undefined;
+        const n = @min(title.len, buf.len - 1);
+        @memcpy(buf[0..n], title[0..n]);
+        buf[n] = 0;
+        glfw.glfwSetWindowTitle(self.handle, &buf);
+    }
+
+    /// Windowed ↔ fullscreen. The requested width/height are the GAME's, not
+    /// necessarily the monitor's: in fullscreen GLFW wants a real mode, so the
+    /// primary monitor's refresh rate is used and the size is clamped by GLFW.
+    pub fn setFullscreen(self: *Window, enabled: bool, width: u32, height: u32) void {
+        if (enabled) {
+            const monitor = glfw.glfwGetPrimaryMonitor() orelse return;
+            const refresh = if (glfw.glfwGetVideoMode(monitor)) |mode| mode.refreshRate else 0;
+            glfw.glfwSetWindowMonitor(self.handle, monitor, 0, 0, @intCast(width), @intCast(height), refresh);
+        } else {
+            var x: c_int = 0;
+            var y: c_int = 0;
+            glfw.glfwGetWindowPos(self.handle, &x, &y);
+            glfw.glfwSetWindowMonitor(self.handle, null, x, y, @intCast(width), @intCast(height), 0);
+        }
+    }
+
+    /// The GLFW swap interval. Dawn's surface present mode is configured
+    /// separately (`Backend.setVsync`); both are applied by the runtime so a
+    /// config edit reaches every layer that understands it.
+    pub fn setVsync(self: *Window, enabled: bool) void {
+        _ = self;
+        glfw.glfwSwapInterval(if (enabled) 1 else 0);
+    }
+
     pub fn destroy(self: *Window) void {
         // GLFW owns no cursor for us: the object belongs to this window, and
         // destroying it after the window is still valid (it is a separate X
@@ -276,6 +360,7 @@ pub const Window = struct {
 
     pub fn poll(self: *Window) void {
         glfw.glfwPollEvents();
+        self.input.pollJoystick();
         self.syncMods();
     }
 
@@ -310,7 +395,7 @@ pub const Window = struct {
         _ = scancode;
         _ = mods;
         // Recover the Window from the user pointer stored in create().
-        const self: *Window = @ptrCast(@alignCast(userPointer(win).?));
+        const self: *Window = @ptrCast(@alignCast(userPointer(win) orelse return));
         self.input.handleKey(key, action);
         if (key == glfw.KEY_ESCAPE and action == glfw.PRESS) {
             glfw.glfwSetWindowShouldClose(self.handle, glfw.TRUE);
@@ -318,14 +403,14 @@ pub const Window = struct {
     }
 
     fn fbSizeCallback(win: ?*glfw.GLFWwindow, w: c_int, h: c_int) callconv(.c) void {
-        const self: *Window = @ptrCast(@alignCast(userPointer(win).?));
+        const self: *Window = @ptrCast(@alignCast(userPointer(win) orelse return));
         self.fb_width = @intCast(@max(1, w));
         self.fb_height = @intCast(@max(1, h));
         self.resized = true;
     }
 
     fn winSizeCallback(win: ?*glfw.GLFWwindow, w: c_int, h: c_int) callconv(.c) void {
-        const self: *Window = @ptrCast(@alignCast(userPointer(win).?));
+        const self: *Window = @ptrCast(@alignCast(userPointer(win) orelse return));
         self.win_width = @intCast(@max(1, w));
         self.win_height = @intCast(@max(1, h));
         // Moving between monitors with different DPI changes the ratio without
@@ -342,7 +427,7 @@ pub const Window = struct {
     // the editor UI is what reads `mouse` and `text`.
 
     fn cursorPosCallback(win: ?*glfw.GLFWwindow, x: f64, y: f64) callconv(.c) void {
-        const self: *Window = @ptrCast(@alignCast(userPointer(win).?));
+        const self: *Window = @ptrCast(@alignCast(userPointer(win) orelse return));
         const m = &self.input.mouse;
         // GLFW reports points; the whole UI — docks, viewport, pick rays — works
         // in framebuffer pixels. Convert at the boundary so hover, gizmos and
@@ -358,7 +443,7 @@ pub const Window = struct {
 
     fn mouseButtonCallback(win: ?*glfw.GLFWwindow, button: c_int, action: c_int, mods: c_int) callconv(.c) void {
         if (button < 0 or @as(usize, @intCast(button)) >= 8) return;
-        const self: *Window = @ptrCast(@alignCast(userPointer(win).?));
+        const self: *Window = @ptrCast(@alignCast(userPointer(win) orelse return));
         const b: usize = @intCast(button);
         const down = action == glfw.PRESS;
         self.input.mouse.buttons[b] = down;
@@ -367,7 +452,7 @@ pub const Window = struct {
     }
 
     fn scrollCallback(win: ?*glfw.GLFWwindow, xoff: f64, yoff: f64) callconv(.c) void {
-        const self: *Window = @ptrCast(@alignCast(userPointer(win).?));
+        const self: *Window = @ptrCast(@alignCast(userPointer(win) orelse return));
         // GLFW's X11 backend reports wheel notches as exact +/-1.0. A touchpad
         // (or a smooth-scroll valuator from another backend) sends fractions;
         // keeping the raw value and the source flag lets the viewport apply a
@@ -380,7 +465,7 @@ pub const Window = struct {
     }
 
     fn charCallback(win: ?*glfw.GLFWwindow, codepoint: c_uint) callconv(.c) void {
-        const self: *Window = @ptrCast(@alignCast(userPointer(win).?));
+        const self: *Window = @ptrCast(@alignCast(userPointer(win) orelse return));
         // Control characters are key events wearing a codepoint costume; a text
         // field that received them would fill itself with newlines and DEL.
         if (codepoint < 0x20 or codepoint == 0x7f) return;
@@ -388,7 +473,7 @@ pub const Window = struct {
     }
 
     fn cursorEnterCallback(win: ?*glfw.GLFWwindow, entered: c_int) callconv(.c) void {
-        const self: *Window = @ptrCast(@alignCast(userPointer(win).?));
+        const self: *Window = @ptrCast(@alignCast(userPointer(win) orelse return));
         const m = &self.input.mouse;
         m.inside = entered != 0;
         if (m.inside) {
@@ -403,7 +488,7 @@ pub const Window = struct {
     }
 
     fn focusCallback(win: ?*glfw.GLFWwindow, focused: c_int) callconv(.c) void {
-        const self: *Window = @ptrCast(@alignCast(userPointer(win).?));
+        const self: *Window = @ptrCast(@alignCast(userPointer(win) orelse return));
         const m = &self.input.mouse;
         m.focused = focused != 0;
         // A focus cycle can leave the pointer hidden if anything ever changed

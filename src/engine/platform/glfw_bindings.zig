@@ -6,7 +6,18 @@
 
 pub const GLFWwindow = opaque {};
 pub const GLFWmonitor = opaque {};
-pub const GLFWvidmode = opaque {};
+/// GLFW's `GLFWvidmode` is a plain struct with public fields; declaring it as
+/// opaque would make `glfwGetVideoMode` return a pointer nobody can read. Only
+/// the refresh rate is needed here, but the layout must be complete: an
+/// undersized extern struct would make later fields read from the wrong offset.
+pub const GLFWvidmode = extern struct {
+    width: c_int,
+    height: c_int,
+    redBits: c_int,
+    greenBits: c_int,
+    blueBits: c_int,
+    refreshRate: c_int,
+};
 
 // Callbacks
 pub const KeyCallback = *const fn (?*GLFWwindow, c_int, c_int, c_int, c_int) callconv(.c) void;
@@ -217,6 +228,23 @@ pub extern fn glfwGetFramebufferSize(window: *GLFWwindow, width: *c_int, height:
 pub extern fn glfwGetWindowSize(window: *GLFWwindow, width: *c_int, height: *c_int) void;
 pub const WindowSizeCallback = *const fn (?*GLFWwindow, c_int, c_int) callconv(.c) void;
 pub extern fn glfwSetWindowSizeCallback(window: *GLFWwindow, cb: ?WindowSizeCallback) ?WindowSizeCallback;
+// Runtime-mutable window state. `project.config [display]` used to be a loud
+// no-op because these five entry points were missing from this hand-written
+// binding surface; GLFW itself has had them since 3.0/3.2.
+pub extern fn glfwSetWindowSize(window: *GLFWwindow, width: c_int, height: c_int) void;
+pub extern fn glfwSetWindowTitle(window: *GLFWwindow, title: [*:0]const u8) void;
+pub extern fn glfwGetWindowPos(window: *GLFWwindow, xpos: *c_int, ypos: *c_int) void;
+pub extern fn glfwGetPrimaryMonitor() ?*GLFWmonitor;
+pub extern fn glfwGetVideoMode(monitor: *GLFWmonitor) ?*const GLFWvidmode;
+/// `monitor = null` restores windowed mode; a real monitor makes it fullscreen.
+pub extern fn glfwSetWindowMonitor(window: *GLFWwindow, monitor: ?*GLFWmonitor, xpos: c_int, ypos: c_int, width: c_int, height: c_int, refreshRate: c_int) void;
+pub extern fn glfwSwapInterval(interval: c_int) void;
+// Joystick 1 is the first gamepad. GLFW exposes the buttons in XInput order
+// for a standard pad, which is the same numbering `project.config` uses for
+// `JOY_A`..`JOY_START`, so no name translation is needed on the frame path.
+pub const JOYSTICK_1: c_int = 0;
+pub extern fn glfwJoystickPresent(joy: c_int) c_int;
+pub extern fn glfwGetJoystickButtons(joy: c_int, count: *c_int) ?[*]const u8;
 pub extern fn glfwGetKey(window: *GLFWwindow, key: c_int) c_int;
 pub extern fn glfwSetKeyCallback(window: *GLFWwindow, cb: ?KeyCallback) ?KeyCallback;
 pub extern fn glfwSetFramebufferSizeCallback(window: *GLFWwindow, cb: ?FramebufferSizeCallback) ?FramebufferSizeCallback;

@@ -2378,4 +2378,40 @@ function ui.pressed(self) end
 ---@return integer font id for ui.set_font; 0 when the file could not be read
 function ui.font_load(path, px) end
 
+---Loads and shows an .rml document in the GameContext. Native ember.ui facade; false when no context exists.
+---@param path string .rml path relative to the project
+---@return boolean true when the document was loaded
+function ui.rml_load(path) end
+
+---Sets an element's inner RML by stable id in the game document.
+---@param id string element id
+---@param text string replacement markup/text
+function ui.rml_text(id, text) end
+
+---Writes the value of a form control in the game document.
+---@param id string element id
+---@param value string new value
+function ui.rml_value(id, value) end
+
+---Sets one RCSS property on a game-document element.
+---@param id string element id
+---@param property string RCSS property name
+---@param value string RCSS value
+function ui.rml_style(id, property, value) end
+
+---Sets or clears a class on a game-document element.
+---@param id string element id
+---@param class string class name
+---@param on boolean true to set, false to clear
+function ui.rml_class(id, class, on) end
+
+---Consumes one queued click for this element. Use it in update; no Lua callback or allocation is kept.
+---@param id string element id
+---@return boolean true when a click was waiting
+function ui.rml_click(id) end
+
+---True while the pointer is over an interactive element of the game document.
+---@return boolean true when the HUD owns the pointer
+function ui.rml_pointer() end
+
 

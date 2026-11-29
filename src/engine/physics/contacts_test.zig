@@ -421,3 +421,89 @@ test "balls dropped into a box all stay inside it" {
     );
     try testing.expectEqual(@as(usize, 0), escaped);
 }
+
+// ── World settings and named defaults (config → solver) ──────────────────────
+//
+// The `project.config [physics]` / `[layers]` callbacks in the runtime call
+// exactly these APIs. A test at this level proves the values cross the port and
+// reach a REAL solver, rather than being stored in a struct nobody reads.
+
+test "world gravity and solver iterations can be changed while bodies are live" {
+    const physics = @import("physics.zig");
+
+    var sys = try System.init(testing.allocator, .box2d, .{ .x = 0, .y = 100 });
+    defer sys.deinit();
+    const w = sys.getWorld();
+
+    try testing.expectApproxEqAbs(@as(f32, 100), w.getGravity().y, 1e-5);
+    try testing.expectEqual(@as(u32, 4), w.getSolverIterations());
+
+    const body = w.createBody(.{ .body_type = .dynamic, .position = .{ .x = 0, .y = 0 } }) orelse
+        return error.BodyCreationFailed;
+    _ = w.createShape(body, .{ .kind = .box, .half_extents = .{ .x = 1, .y = 1 } }, .{});
+
+    // Gravity zero: ten steps leave the body where it was. Then a live change
+    // (the config-reload case) makes it fall on the very next steps.
+    w.setGravity(.{ .x = 0, .y = 0 });
+    for (0..10) |_| w.step(physics.fixed_dt);
+    try testing.expectApproxEqAbs(@as(f32, 0), w.getTransform(body).position.y, 1e-3);
+
+    w.setSolverIterations(8);
+    try testing.expectEqual(@as(u32, 8), w.getSolverIterations());
+    // The port's documented bound: a typo must not become a zero-substep step.
+    w.setSolverIterations(0);
+    try testing.expectEqual(@as(u32, 1), w.getSolverIterations());
+
+    w.setGravity(.{ .x = 0, .y = 200 });
+    try testing.expectApproxEqAbs(@as(f32, 200), w.getGravity().y, 1e-5);
+    for (0..10) |_| w.step(physics.fixed_dt);
+    try testing.expect(w.getTransform(body).position.y > 0.1);
+}
+
+test "a configured default layer filters a body that has no explicit component" {
+    const ecs = @import("ecs");
+    const RigidBody2D = ecs.components.RigidBody2D;
+    const Collider2D = ecs.components.Collider2D;
+    const Transform = ecs.components.Transform;
+    const CollisionLayers = ecs.components.CollisionLayers;
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var world = ecs.World.init(allocator);
+    defer world.deinit();
+    try world.reserveEntities(3);
+    try world.reserve(.{ RigidBody2D, Collider2D, CollisionLayers }, 3);
+    try world.reserve(.{ Transform }, 3);
+
+    var sys = try System.init(allocator, .box2d, .{ .x = 0, .y = 0 });
+    defer sys.deinit();
+
+    var registry = ecs.Layers.fromNames(&.{ "world", "player", "enemy" });
+    registry.default_name = "player";
+    sys.setLayers(registry);
+
+    const player = registry.bit("player").?;
+    // A wall that accepts ONLY the player layer. The moving body has no
+    // CollisionLayers component; it must inherit the configured default and
+    // therefore be stopped. Without the wiring it would be permissive and
+    // collide anyway — so the second half of the test uses a wall that accepts
+    // only the ENEMY layer, which must let it pass.
+    _ = try world.spawn(.{
+        Transform{ .position = .{ .x = 0, .y = 0 } },
+        RigidBody2D{ .body_type = 0 },
+        Collider2D{ .kind = 0, .size = .{ .x = 20, .y = 100 } },
+        CollisionLayers{ .layer = player, .mask = player },
+    });
+    const ball = try world.spawn(.{
+        Transform{ .position = .{ .x = -60, .y = 0 } },
+        RigidBody2D{ .body_type = 2, .linear_velocity = .{ .x = 120, .y = 0 } },
+        Collider2D{ .kind = 1, .size = .{ .x = 8, .y = 8 } },
+    });
+    sys.syncLoad(&world);
+
+    var f: usize = 0;
+    while (f < 90) : (f += 1) _ = sys.step(&world, 1.0 / 60.0);
+    try testing.expect(world.get(ball, Transform).?.position.x < 0.0);
+}

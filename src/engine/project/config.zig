@@ -201,7 +201,10 @@ pub const Physics = struct {
     solver_iterations: i32 = 4,
     /// Seconds a body must be under both thresholds before it sleeps.
     time_before_sleep: f64 = 0.5,
-    max_physics_steps_per_frame: i32 = 4,
+    /// The frame loop's catch-up cap. 1 matches `ecs.PhysicsTuning`, the
+    /// `physics.Driver` and the documented anti-death-spiral rule; a larger
+    /// value is a deliberate opt-in, not the default.
+    max_physics_steps_per_frame: i32 = 1,
     /// Linear/angular sleep thresholds, in the engine's units. Mirrors
     /// `ecs.PhysicsTuning`, which validates the same numbers at load.
     sleep_threshold_linear: f64 = 8.0,

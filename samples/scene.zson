@@ -147,3 +147,24 @@ entity 25 {
   Parent {parent: 1}
   Velocity {linear: {x: 1, y: -1}, angular: 0}
 }
+entity 26 {
+  Name "physics_floor"
+  Transform {position: {x: 640, y: 660}, rotation: 0, scale: {x: 1, y: 1}, prev_position: {x: 0, y: 0}, prev_rotation: 0, prev_scale: {x: 1, y: 1}}
+  RigidBody2D {body: 4294967295, generation: 0, body_type: 0, linear_velocity: {x: 0, y: 0}, angular_velocity: 0, linear_damping: 0, angular_damping: 0, gravity_scale: 1, fixed_rotation: false, allow_sleep: true, is_bullet: false, prev_position: {x: 0, y: 0}, prev_rotation: 0, tier: 0}
+  Collider2D {shape: 4294967295, generation: 0, kind: 0, size: {x: 600, y: 20}, offset: {x: 0, y: 0}, density: 1, friction: 0.7, restitution: 0, is_sensor: false}
+  CollisionLayers {layer: 1, mask: 65535}
+}
+entity 27 {
+  Name "physics_ball"
+  Transform {position: {x: 400, y: 120}, rotation: 0, scale: {x: 1, y: 1}, prev_position: {x: 0, y: 0}, prev_rotation: 0, prev_scale: {x: 1, y: 1}}
+  RigidBody2D {body: 4294967295, generation: 0, body_type: 2, linear_velocity: {x: 0, y: 0}, angular_velocity: 0, linear_damping: 0, angular_damping: 0, gravity_scale: 1, fixed_rotation: false, allow_sleep: true, is_bullet: false, prev_position: {x: 0, y: 0}, prev_rotation: 0, tier: 0}
+  Collider2D {shape: 4294967295, generation: 0, kind: 1, size: {x: 24, y: 24}, offset: {x: 0, y: 0}, density: 1, friction: 0.3, restitution: 0.6, is_sensor: false}
+  CollisionLayers {layer: 2, mask: 65535}
+}
+entity 28 {
+  Name "physics_sensor"
+  Transform {position: {x: 900, y: 400}, rotation: 0, scale: {x: 1, y: 1}, prev_position: {x: 0, y: 0}, prev_rotation: 0, prev_scale: {x: 1, y: 1}}
+  RigidBody2D {body: 4294967295, generation: 0, body_type: 0, linear_velocity: {x: 0, y: 0}, angular_velocity: 0, linear_damping: 0, angular_damping: 0, gravity_scale: 1, fixed_rotation: false, allow_sleep: true, is_bullet: false, prev_position: {x: 0, y: 0}, prev_rotation: 0, tier: 0}
+  Collider2D {shape: 4294967295, generation: 0, kind: 0, size: {x: 40, y: 40}, offset: {x: 0, y: 0}, density: 1, friction: 0.3, restitution: 0, is_sensor: true}
+  CollisionLayers {layer: 16, mask: 65535}
+}

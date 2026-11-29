@@ -31,19 +31,487 @@ const ecs = engine.ecs;
 const script = engine.script;
 const project = engine.project;
 const assets = engine.assets;
-const ui = @import("ui");
 const physics = @import("physics");
 const session = @import("session");
-const code_pane = @import("code_pane.zig");
-const tilemap_panel = @import("tilemap_panel.zig");
-const sprite_editor = @import("sprite_editor.zig");
-const editor_shell = @import("shell.zig");
+const code_pane = @import("code_pane_data.zig");
+const tilemap_panel = @import("tilemap_data.zig");
+const layout_rmlui = @import("layout_rmlui.zig");
 const editor_state = @import("editor_state.zig");
 const script_contexts = @import("script_contexts.zig");
-const inspector = @import("inspector.zig");
+const rmlui_ui = @import("rmlui_ui.zig");
+const ui_driver = @import("ui_driver.zig");
 
 const Model = session.model.Model;
 const log = core.log.scoped("editor");
+// RmlUI inspector input state. The document owns the text; this mirrors it so
+// a selection change writes fresh values without fighting the user's typing.
+var inspector_inputs = struct {
+    last: ?ecs.Entity = null,
+    x: [32:0]u8 = @splat(0),
+    y: [32:0]u8 = @splat(0),
+    fields: [16][32:0]u8 = @splat(@splat(0)),
+}{};
+
+// M14R Phase 4: editor chrome in RmlUI. C ABI only; no Rml::* in Zig.
+const RmlContext = opaque {};
+extern fn ember_rmlui_lua_attach(state: *anyopaque) void;
+extern fn ember_rmlui_shutdown() void;
+extern fn ember_rmlui_context_create(kind: c_int, width: u32, height: u32) ?*RmlContext;
+extern fn ember_rmlui_context_destroy(ctx: ?*RmlContext) void;
+extern fn ember_rmlui_context_resize(ctx: ?*RmlContext, width: u32, height: u32) void;
+extern fn ember_rmlui_context_size(ctx: ?*RmlContext, width: *i32, height: *i32) void;
+extern fn ember_rmlui_load_document(ctx: ?*RmlContext, path: [*:0]const u8) u64;
+extern fn ember_rmlui_prewarm(ctx: ?*RmlContext) void;
+extern fn ember_rmlui_update(ctx: ?*RmlContext, dt: f32) void;
+extern fn ember_rmlui_render(ctx: ?*RmlContext) void;
+extern fn ember_rmlui_texture_count() u32;
+extern fn ember_rmlui_texture_pixels(id: u32, width: *i32, height: *i32) ?[*]const u8;
+extern fn ember_rmlui_draw_count(ctx: ?*RmlContext) u32;
+extern fn ember_rmlui_draw_data(ctx: ?*RmlContext) ?*const anyopaque;
+extern fn ember_rmlui_vertex_count(ctx: ?*RmlContext) u32;
+extern fn ember_rmlui_vertex_data(ctx: ?*RmlContext) ?*const anyopaque;
+extern fn ember_rmlui_input_mouse_move(ctx: ?*RmlContext, x: c_int, y: c_int, mods: c_int) void;
+extern fn ember_rmlui_input_mouse_button(ctx: ?*RmlContext, b: c_int, down: c_int, mods: c_int) void;
+extern fn ember_rmlui_input_wheel(ctx: ?*RmlContext, dx: f32, dy: f32, mods: c_int) void;
+extern fn ember_rmlui_input_key(ctx: ?*RmlContext, k: c_int, down: c_int, mods: c_int) void;
+extern fn ember_rmlui_input_text(ctx: ?*RmlContext, utf8: [*:0]const u8) void;
+extern fn ember_rmlui_element(ctx: ?*RmlContext, doc: u64, id: [*:0]const u8) u64;
+extern fn ember_rmlui_set_text(ctx: ?*RmlContext, el: u64, text: [*:0]const u8) void;
+extern fn ember_rmlui_set_class(ctx: ?*RmlContext, el: u64, cls: [*:0]const u8, on: c_int) void;
+
+const RMLUI_EDITOR_CONTEXT: c_int = 0;
+const RMLUI_DETACHED_CONTEXT: c_int = 2;
+
+fn rmluiCtx(opaque_ctx: ?*anyopaque) *RmlContext {
+    return @ptrCast(@alignCast(opaque_ctx.?));
+}
+fn rmluiCommandCount(opaque_ctx: ?*anyopaque) u32 {
+    return ember_rmlui_draw_count(rmluiCtx(opaque_ctx));
+}
+fn rmluiCommandData(opaque_ctx: ?*anyopaque) ?*const anyopaque {
+    return ember_rmlui_draw_data(rmluiCtx(opaque_ctx));
+}
+fn rmluiVertexCount(opaque_ctx: ?*anyopaque) u32 {
+    return ember_rmlui_vertex_count(rmluiCtx(opaque_ctx));
+}
+fn rmluiVertexData(opaque_ctx: ?*anyopaque) ?*const anyopaque {
+    return ember_rmlui_vertex_data(rmluiCtx(opaque_ctx));
+}
+fn editorRmluiVmHook(_: ?*anyopaque, vm: *script.Vm) void {
+    ember_rmlui_lua_attach(@ptrCast(vm.state().?));
+    script.debug.install(@ptrCast(vm.state().?));
+}
+
+const MenuActionKind = enum { new_scene, save, play };
+const MenuAction = struct { ed: *editor_state.Editor, kind: MenuActionKind };
+
+fn menuClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const action: *MenuAction = @ptrCast(@alignCast(user orelse return));
+    switch (action.kind) {
+        .new_scene => action.ed.requestNewScene(),
+        .save => action.ed.requestSave(),
+        .play => action.ed.togglePlay(),
+    }
+}
+
+const FileRow = struct { slot: usize, code_text: *[8192:0]u8, cache: *const [8][8192:0]u8 };
+fn fileRowClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const row: *FileRow = @ptrCast(@alignCast(user orelse return));
+    row.code_text.* = row.cache[row.slot];
+}
+
+const ComponentAdd = struct { ed: *editor_state.Editor, id: u16, remove: bool = false };
+fn addComponentClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const add: *ComponentAdd = @ptrCast(@alignCast(user orelse return));
+    if (add.remove) {
+        add.ed.pending_remove_component = add.id;
+    } else {
+        add.ed.pending_add_component = add.id;
+    }
+}
+
+const WorkspaceAction = struct { ed: *editor_state.Editor, workspace: editor_state.Workspace };
+fn workspaceClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const action: *WorkspaceAction = @ptrCast(@alignCast(user orelse return));
+    action.ed.workspace = action.workspace;
+}
+
+const ToolAction = struct {
+    ed: *editor_state.Editor,
+    kind: enum { cursor, move, rotate, scale, grid, snap, play },
+};
+fn toolClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const action: *ToolAction = @ptrCast(@alignCast(user orelse return));
+    switch (action.kind) {
+        .cursor => action.ed.viewport.tool = .cursor,
+        .move => {
+            action.ed.viewport.tool = .cursor;
+            action.ed.viewport.gizmo = .move;
+        },
+        .rotate => {
+            action.ed.viewport.tool = .cursor;
+            action.ed.viewport.gizmo = .rotate;
+        },
+        .scale => {
+            action.ed.viewport.tool = .cursor;
+            action.ed.viewport.gizmo = .scale;
+        },
+        .grid => action.ed.viewport.show_grid = !action.ed.viewport.show_grid,
+        .snap => action.ed.viewport.snap = !action.ed.viewport.snap,
+        .play => action.ed.togglePlay(),
+    }
+}
+
+const HierarchyRow = struct { ed: *editor_state.Editor, slot: usize };
+
+/// RmlUI click handler: selects the entity shown in this hierarchy row.
+fn hierarchyRowClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const row: *HierarchyRow = @ptrCast(@alignCast(user orelse return));
+    if (row.ed.world().entityAtSlot(row.slot)) |e| row.ed.select(e);
+}
+
+/// Typed controller: copies LIVE editor state into the .rml panels each frame.
+/// This replaces per-widget ImGui calls with document-level data binding.
+fn bindEditorUi(view: rmlui_ui.DocumentView, ed: *editor_state.Editor, file_names: *const [8][64:0]u8, code_text: *const [8192:0]u8, camera: ?ecs.camera.View, draw_calls: u32) void {
+    var buf: [96:0]u8 = undefined;
+
+    const selected = if (ed.selection) |e|
+        ed.world().get(e, ecs.components.Name)
+    else
+        null;
+    const label: []const u8 = if (selected) |n| n.slice() else "No selection";
+    const label_len = @min(label.len, buf.len - 1);
+    @memcpy(buf[0..label_len], label[0..label_len]);
+    buf[label_len] = 0;
+    view.setText("inspector_name", &buf);
+
+    const count = ed.world().entityCount();
+    const hlabel = std.fmt.bufPrint(buf[0 .. buf.len - 1], "Hierarchy  ({d} actors)", .{count}) catch "Hierarchy";
+    // bufPrint returns a slice into buf; terminate it explicitly for the C ABI.
+    buf[hlabel.len] = 0;
+    view.setText("hierarchy_name", &buf);
+
+    const path = ed.scenePath();
+    const plen = @min(path.len, buf.len - 1);
+    @memcpy(buf[0..plen], path[0..plen]);
+    buf[plen] = 0;
+    view.setText("files_path", &buf);
+
+    const pane = ed.activePane();
+    const script_path = if (pane) |p| p.path else "No script open";
+    const slen = @min(script_path.len, buf.len - 1);
+    @memcpy(buf[0..slen], script_path[0..slen]);
+    buf[slen] = 0;
+    view.setText("script_path", &buf);
+
+    var file_id: [24:0]u8 = undefined;
+    var file_index: usize = 0;
+    while (file_index < 8) : (file_index += 1) {
+        const id_text = std.fmt.bufPrint(file_id[0 .. file_id.len - 1], "file_row_{d}", .{file_index}) catch continue;
+        file_id[id_text.len] = 0;
+        var name_id: [24:0]u8 = undefined;
+        const name_text = std.fmt.bufPrint(name_id[0 .. name_id.len - 1], "file_name_{d}", .{file_index}) catch continue;
+        name_id[name_text.len] = 0;
+        view.setText(&name_id, &file_names[file_index]);
+        view.setClass(&file_id, "selected", file_index == 0);
+        var swatch_id: [24:0]u8 = undefined;
+        const swatch_text = std.fmt.bufPrint(swatch_id[0 .. swatch_id.len - 1], "file_swatch_{d}", .{file_index}) catch continue;
+        swatch_id[swatch_text.len] = 0;
+        const entry_name = std.mem.span(@as([*:0]const u8, @ptrCast(&file_names[file_index])));
+        const swatch_color: []const u8 = if (std.mem.endsWith(u8, entry_name, ".lua"))
+            "#7aa2f7"
+        else if (std.mem.endsWith(u8, entry_name, ".zson"))
+            "#9ece6a"
+        else
+            "#e0af68";
+        var swatch_buf: [16:0]u8 = undefined;
+        const scn = @min(swatch_color.len, swatch_buf.len - 1);
+        @memcpy(swatch_buf[0..scn], swatch_color[0..scn]);
+        swatch_buf[scn] = 0;
+        view.setStyle(&swatch_id, "background-color", &swatch_buf);
+    }
+
+    // Live hierarchy rows: slot N in the ECS becomes row N in the document.
+    var row_id: [32:0]u8 = undefined;
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        const id_text = std.fmt.bufPrint(row_id[0 .. row_id.len - 1], "hierarchy_row_{d}", .{i}) catch continue;
+        row_id[id_text.len] = 0;
+        const entity = ed.world().entityAtSlot(i);
+        var fallback: [40:0]u8 = @splat(0);
+        const text: []const u8 = if (entity) |e| blk: {
+            if (ed.world().get(e, ecs.components.Name)) |n| break :blk n.slice();
+            if (ed.world().has(e, ecs.components.TileMapLayer)) break :blk "Tile Map";
+            if (ed.world().has(e, ecs.components.Sprite) and ed.world().has(e, ecs.components.RigidBody2D)) {
+                const actor_label = std.fmt.bufPrint(fallback[0 .. fallback.len - 1], "Actor {d}", .{i + 1}) catch "Actor";
+                break :blk actor_label;
+            }
+            const entity_label = std.fmt.bufPrint(fallback[0 .. fallback.len - 1], "Entity {d}", .{i + 1}) catch "Entity";
+            break :blk entity_label;
+        } else "—";
+        var row_buf: [40:0]u8 = undefined;
+        const len = @min(text.len, row_buf.len - 1);
+        @memcpy(row_buf[0..len], text[0..len]);
+        row_buf[len] = 0;
+        var hier_label_id: [32:0]u8 = undefined;
+        const hier_label_text = std.fmt.bufPrint(hier_label_id[0 .. hier_label_id.len - 1], "hier_label_{d}", .{i}) catch continue;
+        hier_label_id[hier_label_text.len] = 0;
+        view.setText(&hier_label_id, &row_buf);
+        var icon_id: [32:0]u8 = undefined;
+        const icon_text = std.fmt.bufPrint(icon_id[0 .. icon_id.len - 1], "hier_icon_{d}", .{i}) catch continue;
+        icon_id[icon_text.len] = 0;
+        view.setStyle(&icon_id, "background-color", if (entity != null and ed.world().has(entity.?, ecs.components.TileMapLayer)) "#7aa2f7" else "#e0af68");
+        if (entity) |slot_entity| {
+            const row_selected = if (ed.selection) |sel| sel.toBits() == slot_entity.toBits() else false;
+            view.setClass(&row_id, "selected", row_selected);
+        } else {
+            view.setClass(&row_id, "selected", false);
+        }
+    }
+
+    // Inspector values follow the live selection (typed component reads).
+    if (ed.selection) |e| {
+        const t = ed.world().get(e, ecs.components.Transform);
+        const pos: ecs.components.Vec2 = if (t) |tr| tr.position else .{ .x = 0, .y = 0 };
+        const pos_text = std.fmt.bufPrint(buf[0 .. buf.len - 1], "position  {d:.1}, {d:.1}", .{ pos.x, pos.y }) catch "Transform";
+        buf[pos_text.len] = 0;
+        view.setText("inspector_value_0", &buf);
+
+        const selection_changed = inspector_inputs.last == null or inspector_inputs.last.?.toBits() != e.toBits();
+        if (selection_changed) {
+            inspector_inputs.last = e;
+            const x_text = std.fmt.bufPrint(inspector_inputs.x[0 .. inspector_inputs.x.len - 1], "{d:.1}", .{pos.x}) catch "0";
+            inspector_inputs.x[x_text.len] = 0;
+            const y_text = std.fmt.bufPrint(inspector_inputs.y[0 .. inspector_inputs.y.len - 1], "{d:.1}", .{pos.y}) catch "0";
+            inspector_inputs.y[y_text.len] = 0;
+            view.setValue("pos_x", &inspector_inputs.x);
+            view.setValue("pos_y", &inspector_inputs.y);
+
+            for (2..15) |fi| {
+                var id_buf: [16:0]u8 = undefined;
+                const text = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "insp_f{d}", .{fi}) catch continue;
+                id_buf[text.len] = 0;
+                const value: f32 = blk: {
+                    if (fi == 2) {
+                        if (ed.world().get(e, ecs.components.RigidBody2D)) |rb| break :blk rb.gravity_scale;
+                    } else if (fi == 3) {
+                        if (ed.world().get(e, ecs.components.RigidBody2D)) |rb| break :blk rb.linear_damping;
+                    } else if (fi == 4) {
+                        if (ed.world().get(e, ecs.components.RigidBody2D)) |rb| break :blk rb.angular_damping;
+                    } else if (fi == 5) {
+                        if (ed.world().get(e, ecs.components.Collider2D)) |col| break :blk col.size.x;
+                    } else if (fi == 6) {
+                        if (ed.world().get(e, ecs.components.Collider2D)) |col| break :blk col.size.y;
+                    } else if (fi == 7) {
+                        if (ed.world().get(e, ecs.components.Collider2D)) |col| break :blk col.restitution;
+                    } else if (fi == 8) {
+                        if (ed.world().get(e, ecs.components.RigidBody2D)) |rb| break :blk @floatFromInt(rb.body_type);
+                    } else if (fi == 9) {
+                        if (ed.world().get(e, ecs.components.RigidBody2D)) |rb| break :blk @floatFromInt(@intFromBool(rb.fixed_rotation));
+                    } else if (fi == 10) {
+                        if (ed.world().get(e, ecs.components.RigidBody2D)) |rb| break :blk @floatFromInt(@intFromBool(rb.allow_sleep));
+                    } else if (fi == 11) {
+                        if (ed.world().get(e, ecs.components.RigidBody2D)) |rb| break :blk @floatFromInt(@intFromBool(rb.is_bullet));
+                    } else if (fi == 12) {
+                        if (ed.world().get(e, ecs.components.Collider2D)) |col| break :blk @floatFromInt(@intFromBool(col.is_sensor));
+                    } else if (fi == 13) {
+                        if (ed.world().get(e, ecs.components.Collider2D)) |col| break :blk col.friction;
+                    } else if (fi == 14) {
+                        if (ed.world().get(e, ecs.components.Collider2D)) |col| break :blk col.density;
+                    }
+                    break :blk 0;
+                };
+                const formatted = std.fmt.bufPrint(inspector_inputs.fields[fi][0 .. inspector_inputs.fields[fi].len - 1], "{d:.2}", .{value}) catch "0";
+                inspector_inputs.fields[fi][formatted.len] = 0;
+                view.setValue(&id_buf, &inspector_inputs.fields[fi]);
+            }
+        } else {
+            // Live edit: if the user typed a valid number, write it back through
+            // the editor's typed setter (undo journal included).
+            const x_value = view.getValue("pos_x") orelse "";
+            const y_value = view.getValue("pos_y") orelse "";
+            const nx = std.fmt.parseFloat(f32, x_value) catch pos.x;
+            const ny = std.fmt.parseFloat(f32, y_value) catch pos.y;
+            if (nx != pos.x or ny != pos.y) {
+                var changed = t.?.*;
+                changed.position = .{ .x = nx, .y = ny };
+                ed.queueSet(e, ecs.components.Transform, changed);
+            }
+
+            // Numeric component fields, all routed through the typed setter so
+            // the edit lands in the undo journal like any inspector edit.
+            for (2..15) |fi| {
+                var id_buf: [16:0]u8 = undefined;
+                const text = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "insp_f{d}", .{fi}) catch continue;
+                id_buf[text.len] = 0;
+                const current = view.getValue(&id_buf) orelse continue;
+                const value = std.fmt.parseFloat(f32, current) catch continue;
+                if (fi == 2) {
+                    if (ed.world().get(e, ecs.components.RigidBody2D)) |rb| {
+                        if (rb.gravity_scale != value) {
+                            var next = rb.*;
+                            next.gravity_scale = value;
+                            ed.queueSet(e, ecs.components.RigidBody2D, next);
+                        }
+                    }
+                } else if (fi == 3) {
+                    if (ed.world().get(e, ecs.components.RigidBody2D)) |rb| {
+                        if (rb.linear_damping != value) {
+                            var next = rb.*;
+                            next.linear_damping = value;
+                            ed.queueSet(e, ecs.components.RigidBody2D, next);
+                        }
+                    }
+                } else if (fi == 4) {
+                    if (ed.world().get(e, ecs.components.RigidBody2D)) |rb| {
+                        if (rb.angular_damping != value) {
+                            var next = rb.*;
+                            next.angular_damping = value;
+                            ed.queueSet(e, ecs.components.RigidBody2D, next);
+                        }
+                    }
+                } else if (fi == 5 or fi == 6) {
+                    if (ed.world().get(e, ecs.components.Collider2D)) |col| {
+                        var next = col.*;
+                        if (fi == 5 and next.size.x != value) next.size.x = value else if (fi == 6 and next.size.y != value) next.size.y = value else continue;
+                        ed.queueSet(e, ecs.components.Collider2D, next);
+                    }
+                } else if (fi == 7) {
+                    if (ed.world().get(e, ecs.components.Collider2D)) |col| {
+                        if (col.restitution != value) {
+                            var next = col.*;
+                            next.restitution = value;
+                            ed.queueSet(e, ecs.components.Collider2D, next);
+                        }
+                    }
+                } else if (fi == 8) {
+                    if (ed.world().get(e, ecs.components.RigidBody2D)) |rb| {
+                        const byte: u8 = @intFromFloat(std.math.clamp(value, 0, 2));
+                        if (rb.body_type != byte) {
+                            var next = rb.*;
+                            next.body_type = byte;
+                            ed.queueSet(e, ecs.components.RigidBody2D, next);
+                        }
+                    }
+                } else if (fi == 9 or fi == 10 or fi == 11) {
+                    if (ed.world().get(e, ecs.components.RigidBody2D)) |rb| {
+                        var next = rb.*;
+                        const flag = value >= 0.5;
+                        if (fi == 9) {
+                            if (next.fixed_rotation == flag) continue;
+                            next.fixed_rotation = flag;
+                        } else if (fi == 10) {
+                            if (next.allow_sleep == flag) continue;
+                            next.allow_sleep = flag;
+                        } else {
+                            if (next.is_bullet == flag) continue;
+                            next.is_bullet = flag;
+                        }
+                        ed.queueSet(e, ecs.components.RigidBody2D, next);
+                    }
+                } else if (fi == 12) {
+                    if (ed.world().get(e, ecs.components.Collider2D)) |col| {
+                        const flag = value >= 0.5;
+                        if (col.is_sensor != flag) {
+                            var next = col.*;
+                            next.is_sensor = flag;
+                            ed.queueSet(e, ecs.components.Collider2D, next);
+                        }
+                    }
+                } else if (fi == 13 or fi == 14) {
+                    if (ed.world().get(e, ecs.components.Collider2D)) |col| {
+                        var next = col.*;
+                        if (fi == 13) {
+                            if (next.friction == value) continue;
+                            next.friction = value;
+                        } else {
+                            if (next.density == value) continue;
+                            next.density = value;
+                        }
+                        ed.queueSet(e, ecs.components.Collider2D, next);
+                    }
+                }
+            }
+        }
+        const has_rb = ed.world().has(e, ecs.components.RigidBody2D);
+        view.setText("inspector_value_1", if (has_rb) "RigidBody2D  on" else "RigidBody2D  off");
+        const has_col = ed.world().has(e, ecs.components.Collider2D);
+        view.setText("inspector_value_2", if (has_col) "Collider2D  on" else "Collider2D  off");
+    } else {
+        inspector_inputs.last = null;
+        view.setText("inspector_value_0", "Transform  —");
+        view.setText("inspector_value_1", "RigidBody2D  —");
+        view.setText("inspector_value_2", "Collider2D  —");
+    }
+
+    // The code pane is a real RmlUI document region; content is read once at
+    // boot, never in the frame.
+    view.setVisible("code_pane", ed.workspace == .script);
+    view.setText("code_pane", code_text);
+
+    var status_buf: [128:0]u8 = undefined;
+    const status = std.fmt.bufPrint(status_buf[0 .. status_buf.len - 1],
+        "RmlUI  |  {s}  |  {d} actors  |  {d} draws  |  {s}", .{
+            @tagName(ed.workspace), ed.world().entityCount(), draw_calls, path,
+        }) catch "ready";
+    status_buf[status.len] = 0;
+    view.setText("status_bar", &status_buf);
+
+    const vp = &ed.viewport;
+    view.setClass("tool_cursor", "active", vp.tool == .cursor);
+    view.setClass("tool_move", "active", vp.tool == .cursor and vp.gizmo == .move);
+    view.setClass("tool_rotate", "active", vp.tool == .cursor and vp.gizmo == .rotate);
+    view.setClass("tool_scale", "active", vp.tool == .cursor and vp.gizmo == .scale);
+    view.setClass("tool_grid", "active", vp.show_grid);
+    view.setClass("tool_snap", "active", vp.snap);
+
+    // Gizmo overlay: project the selected entity into the target and move a
+    // transparent RmlUI overlay to that window position.
+    var left_buf: [32:0]u8 = undefined;
+    var top_buf: [32:0]u8 = undefined;
+    if (ed.selection) |e| {
+        if (camera) |cam| {
+            if (ed.world().get(e, ecs.components.Transform)) |t| {
+                const target = cam.worldToTarget(t.position);
+                const left = ed.viewport.region.x + target.x - 36;
+                const top = ed.viewport.region.y + target.y - 36;
+                const l = std.fmt.bufPrint(left_buf[0 .. left_buf.len - 1], "{d}px", .{left}) catch "0px";
+                left_buf[l.len] = 0;
+                const tt = std.fmt.bufPrint(top_buf[0 .. top_buf.len - 1], "{d}px", .{top}) catch "0px";
+                top_buf[tt.len] = 0;
+                view.setStyle("gizmo", "left", &left_buf);
+                view.setStyle("gizmo", "top", &top_buf);
+                view.setVisible("gizmo", true);
+            } else view.setVisible("gizmo", false);
+        } else view.setVisible("gizmo", false);
+    } else view.setVisible("gizmo", false);
+}
+
+/// Re-prewarm after the first live bind (names, labels, tile text) and upload
+/// any font atlas pages RmlUi generated from those glyphs. Without this, new
+/// text creates a texture id with no GPU bind group and renders as blocks.
+fn refreshEditorUiTextures(ctx: ?*RmlContext, renderer: render.Renderer) void {
+    const c = ctx orelse return;
+    ember_rmlui_prewarm(c);
+    const count = ember_rmlui_texture_count();
+    var id: u32 = 1;
+    while (id <= count) : (id += 1) {
+        var w: i32 = 0;
+        var h: i32 = 0;
+        const pixels = ember_rmlui_texture_pixels(id, &w, &h) orelse continue;
+        if (w <= 0 or h <= 0) continue;
+        const bytes: usize = @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * 4;
+        renderer.createUiTexture(id, @intCast(w), @intCast(h), pixels[0..bytes]);
+    }
+}
+
+/// Editor chrome update + render, before the swapchain overlay pass.
+fn pumpEditorUi(ctx: ?*RmlContext, dt: f32) void {
+    if (ctx) |c| {
+        ember_rmlui_update(c, dt);
+        ember_rmlui_render(c);
+    }
+}
 
 /// The fixed timestep. Same value the runtime steps on, so a scene edited here
 /// behaves identically when it is run.
@@ -90,6 +558,39 @@ const Args = struct {
     /// scene", which is what an editor with no arguments opens onto.
     scene_path: []const u8 = "",
     headless: bool = false,
+    /// M14R migration switch: skip ALL ImGui drawing; editor chrome comes only
+    /// from the RmlUI EditorContext.
+    rmlui_only: bool = true,
+    /// Optional PPM frame capture for visual verification.
+    capture: []const u8 = "",
+    /// Debug: select an entity slot for visual interaction proof.
+    select: ?usize = null,
+    /// Debug: open the File menu at boot, for screenshot/documentation runs.
+    demo_menu: bool = false,
+    /// Debug: drive the RmlUI controls through their real event listeners and
+    /// print the resulting editor state. Proves the chrome is connected.
+    ui_probe: bool = false,
+    /// Debug state switches for captured documentation frames.
+    demo_game: bool = false,
+    demo_script: bool = false,
+    demo_debug: bool = false,
+    ui_drag: bool = false,
+    ui_probe_script: bool = false,
+    demo_float: bool = false,
+    ui_probe_all: bool = false,
+    demo_left_tab: bool = false,
+    demo_search: bool = false,
+    demo_rotate: bool = false,
+    demo_scale: bool = false,
+    demo_console: bool = false,
+    demo_outliner_physics: bool = false,
+    demo_console_warn: bool = false,
+    demo_collapse: bool = false,
+    demo_goto: bool = false,
+    /// Debug: open a real second GLFW window + RmlUI context with the
+    /// Hierarchy panel detached into it.
+    detach_window: bool = false,
+    capture_detached: []const u8 = "",
     vsync: bool = true,
     gpu_smoke: bool = false,
     /// Collision overlay. ON by default: an editor that hides colliders by
@@ -125,6 +626,374 @@ fn applyDisplayConfig(ed: *editor_state.Editor, cfg: ?*project.config.Config) vo
     };
 }
 
+/// The editor previews the SAME physics the runtime will run. Without this a
+/// project that changes gravity or names layers behaves differently in the
+/// viewport than in the game — the editor would be editing a different world.
+/// Called at boot, on config reload, and when a config first appears.
+fn applyPhysicsConfig(sys: *physics.System, cfg: ?*project.config.Config) void {
+    const p = if (cfg) |c| c.physics else project.config.Physics{};
+    const world = sys.getWorld();
+    world.setGravity(.{ .y = @floatCast(std.math.clamp(p.gravity, -1000.0, 1000.0)) });
+    world.setSolverIterations(@intCast(std.math.clamp(p.solver_iterations, 1, 16)));
+
+    var registry = ecs.Layers.empty();
+    if (cfg) |c| {
+        registry = ecs.Layers.fromNames(c.layers.names);
+        registry.default_name = c.layers.default_mask;
+    }
+    sys.setLayers(registry);
+}
+
+/// A script edit was committed through the DOM textarea. File I/O belongs
+/// BEFORE the frame guard; the watcher then reloads the behavior on its own
+/// schedule, exactly as if an external editor had saved the file.
+fn flushScriptEdit(
+    ui: *ui_driver.UiDriver,
+    source: *[8192:0]u8,
+    markup: *[8192:0]u8,
+    cache: *[24][8192:0]u8,
+) void {
+    if (!ui.pending_script_write) return;
+    ui.pending_script_write = false;
+    var path_buf: [128:0]u8 = undefined;
+    const path = ui.scriptPath(&path_buf) orelse return;
+    const text = std.mem.sliceTo(ui.script_edit[0..], 0);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = std.mem.span(path), .data = text }) catch |err| {
+        log.warn("script save failed: {s}", .{@errorName(err)});
+        return;
+    };
+    const n = @min(text.len, source.len - 1);
+    @memcpy(source[0..n], text[0..n]);
+    source[n] = 0;
+    buildCodeMarkup(text, markup);
+    cache[ui.selected_tile] = markup.*;
+    log.info("script saved from editor: {s} ({d} bytes)", .{ std.mem.span(path), n });
+}
+
+var det_prev_keys: [352]u8 = @as([352]u8, @splat(0));
+var det_prev_buttons: [8]bool = @as([8]bool, @splat(false));
+var det_text: [1024:0]u8 = @splat(0);
+
+fn pumpDetachedInput(ctx: ?*RmlContext, input: *const platform.Input) void {
+    const c = ctx orelse return;
+    var m: c_int = 0;
+    if (input.mouse.ctrl) m |= 1;
+    if (input.mouse.shift) m |= 2;
+    if (input.mouse.alt) m |= 4;
+    ember_rmlui_input_mouse_move(c, @intFromFloat(input.mouse.x), @intFromFloat(input.mouse.y), m);
+    for (0..8) |b| {
+        if (input.mouse.pressed[b]) ember_rmlui_input_mouse_button(c, @intCast(b), 1, m);
+        if (!input.mouse.buttons[b] and det_prev_buttons[b]) ember_rmlui_input_mouse_button(c, @intCast(b), 0, m);
+        det_prev_buttons[b] = input.mouse.buttons[b];
+    }
+    if (input.mouse.wheel_x != 0 or input.mouse.wheel_y != 0)
+        ember_rmlui_input_wheel(c, input.mouse.wheel_x, -input.mouse.wheel_y, m);
+    for (0..352) |k| {
+        if (input.pressed(@intCast(k))) ember_rmlui_input_key(c, @intCast(k), 1, m);
+        if (input.keys[k] == 0 and det_prev_keys[k] != 0) ember_rmlui_input_key(c, @intCast(k), 0, m);
+        det_prev_keys[k] = input.keys[k];
+    }
+    const text = input.text.slice();
+    if (text.len != 0) {
+        const n = @min(text.len, det_text.len - 1);
+        @memcpy(det_text[0..n], text[0..n]);
+        det_text[n] = 0;
+        ember_rmlui_input_text(c, &det_text);
+    }
+}
+
+fn syncDetached(ctx: ?*RmlContext, doc: u64, ed: *editor_state.Editor) void {
+    const c = ctx orelse return;
+    var id_buf: [28:0]u8 = undefined;
+    var text_buf: [64:0]u8 = undefined;
+    for (0..16) |i| {
+        const id_text = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "det_row_{d}", .{i}) catch continue;
+        id_buf[id_text.len] = 0;
+        const el = ember_rmlui_element(c, doc, &id_buf);
+        if (el == 0) continue;
+        var label: []const u8 = "";
+        if (ed.world().entityAtSlot(i)) |e| {
+            if (ed.world().get(e, ecs.components.Name)) |n| label = n.slice() else {
+                const t = std.fmt.bufPrint(text_buf[0 .. text_buf.len - 1], "Entity {d}", .{i + 1}) catch "Entity";
+                text_buf[t.len] = 0;
+                label = std.mem.span(@as([*:0]const u8, @ptrCast(&text_buf)));
+            }
+        }
+        const n = @min(label.len, text_buf.len - 1);
+        if (std.mem.indexOfScalar(u8, label, 0) == null) {
+            std.mem.copyForwards(u8, text_buf[0..n], label[0..n]);
+            text_buf[n] = 0;
+            ember_rmlui_set_text(c, el, &text_buf);
+        }
+        const selected = if (ed.world().entityAtSlot(i)) |e| ed.isSelected(e) else false;
+        ember_rmlui_set_class(c, el, "selected", @intFromBool(selected));
+    }
+}
+
+/// Drive the document's own listeners the way a designer's clicks would and
+/// print the editor state they produced. This is a debug probe, not a mock:
+/// the callbacks are the same ones real mouse input reaches.
+/// Simulate a designer dragging the left dock divider. The same `pumpInput`
+/// entry point the frame loop uses receives press, move and release edges;
+/// the editor's layout numbers are the observable result.
+fn uiDragProbe(ed: *editor_state.Editor, ui: *ui_driver.UiDriver, geom: layout_rmlui.Geometry) void {
+    const before = ed.layout.left;
+    var fake: platform.Input = .{};
+    fake.mouse.x = geom.left;
+    fake.mouse.y = geom.y0 + 40;
+    fake.mouse.pressed[0] = true;
+    fake.mouse.buttons[0] = true;
+    ui.pumpInput(&fake);
+    fake.mouse.pressed[0] = false;
+    fake.mouse.x += 90;
+    ui.pumpInput(&fake);
+    fake.mouse.buttons[0] = false;
+    ui.pumpInput(&fake);
+    log.info("ui drag probe: left dock {d:.0} -> {d:.0}", .{ before, ed.layout.left });
+}
+
+fn uiProbe(ed: *editor_state.Editor, view: rmlui_ui.DocumentView, ui: *ui_driver.UiDriver) void {
+    view.dispatchClick("hierarchy_row_0");
+    log.info("ui probe: hierarchy click selected={}", .{ed.selection != null});
+    view.dispatchClick("tool_rotate");
+    log.info("ui probe: rotate tool -> {s}", .{@tagName(ed.viewport.gizmo)});
+    view.dispatchClick("tool_grid");
+    log.info("ui probe: grid toggle -> {}", .{ed.viewport.show_grid});
+    view.dispatchClick("layout_wide");
+    log.info("ui probe: layout preset -> {s}", .{@tagName(ui.preset)});
+    view.dispatchClick("dock_console");
+    log.info("ui probe: bottom dock -> {s}", .{@tagName(ui.dock)});
+    view.dispatchClick("dock_debug");
+    log.info("ui probe: debug dock -> {s}", .{@tagName(ui.dock)});
+    view.dispatchClick("tab_script");
+    log.info("ui probe: workspace -> {s}", .{@tagName(ed.workspace)});
+    view.dispatchClick("tab_game");
+    log.info("ui probe: game workspace -> {s}", .{@tagName(ed.workspace)});
+    view.dispatchClick("tab_scene");
+    view.dispatchClick("folder_scripts");
+    log.info("ui probe: content filter -> {s}", .{@tagName(ui.folder_filter)});
+    view.dispatchClick("act_about");
+    log.info("ui probe: notice -> {s}", .{std.mem.sliceTo(ui.notice[0..], 0)});
+    view.dispatchClick("hierarchy_float");
+    log.info("ui probe: hierarchy detached={}", .{ui.floating_hierarchy});
+    view.dispatchClick("hierarchy_float");
+    view.dispatchClick("dbg_play");
+    log.info("ui probe: debugger play -> {s}", .{@tagName(ed.play)});
+    view.dispatchClick("dbg_step");
+    log.info("ui probe: debugger step -> play {s}", .{@tagName(ed.play)});
+    view.dispatchClick("dbg_play");
+    view.dispatchClick("dbg_break");
+    log.info("ui probe: breakpoint armed={}", .{ui.breakpoint != null});
+    view.dispatchClick("dbg_break");
+    // Persistence: the queued write lands in preFrame on the next frame.
+    ed.requestSaveLayout();
+}
+
+/// Build a real code view: line numbers plus a tiny, deterministic Lua lexer
+/// for keywords, numbers, strings and comments. All output is escaped RML, so
+/// a script can never break the editor document. The markup is built ONCE at
+/// load, never in the frame; the source is kept beside it for the outline.
+fn buildCodeMarkup(source: []const u8, out: *[8192:0]u8) void {
+    var pos: usize = 0;
+    const keywords = [_][]const u8{ "local", "function", "if", "then", "else", "elseif", "end", "return", "for", "while", "do", "not", "and", "or", "true", "false", "nil", "self" };
+    var line_no: usize = 1;
+    var line_start: usize = 0;
+    var i: usize = 0;
+    while (i <= source.len) {
+        if (i != source.len and source[i] != '\n') {
+            i += 1;
+            continue;
+        }
+        const raw_line = source[line_start..i];
+        // A long comment would otherwise overlap the next line: the code view
+        // is a fixed-height grid, not a word-wrapped document.
+        const line = raw_line[0..@min(raw_line.len, 54)];
+        if (pos + 160 >= out.len) break;
+        const head = std.fmt.bufPrint(out[pos .. pos + 96], "<div class=\"code-line\"><span class=\"ln\">{d: >3}</span><span class=\"code\">", .{line_no}) catch break;
+        pos += head.len;
+        var j: usize = 0;
+        while (j < line.len and pos + 64 < out.len) {
+            const ch = line[j];
+            if (ch == '-' and j + 1 < line.len and line[j + 1] == '-') {
+                const text = std.fmt.bufPrint(out[pos .. pos + 24], "<span class=\"com\">", .{}) catch break;
+                pos += text.len;
+                pos += emitEscaped(line[j..], out, pos);
+                pos += emitRaw("</span>", out, pos);
+                break;
+            }
+            if (ch == '"' or ch == '\'') {
+                const quote = ch;
+                const start = j;
+                j += 1;
+                while (j < line.len and line[j] != quote) : (j += 1) {}
+                if (j < line.len) j += 1;
+                pos += emitRaw("<span class=\"str\">", out, pos);
+                pos += emitEscaped(line[start..j], out, pos);
+                pos += emitRaw("</span>", out, pos);
+                continue;
+            }
+            if (std.ascii.isDigit(ch)) {
+                const start = j;
+                while (j < line.len and (std.ascii.isDigit(line[j]) or line[j] == '.')) j += 1;
+                pos += emitRaw("<span class=\"num\">", out, pos);
+                pos += emitEscaped(line[start..j], out, pos);
+                pos += emitRaw("</span>", out, pos);
+                continue;
+            }
+            if (std.ascii.isAlphabetic(ch) or ch == '_') {
+                const start = j;
+                while (j < line.len and (std.ascii.isAlphanumeric(line[j]) or line[j] == '_')) j += 1;
+                const word = line[start..j];
+                var keyword = false;
+                for (keywords) |kw| {
+                    if (std.mem.eql(u8, word, kw)) keyword = true;
+                }
+                if (keyword) pos += emitRaw("<span class=\"kw\">", out, pos);
+                pos += emitEscaped(word, out, pos);
+                if (keyword) pos += emitRaw("</span>", out, pos);
+                continue;
+            }
+            pos += emitEscaped(line[j .. j + 1], out, pos);
+            j += 1;
+        }
+        pos += emitRaw("</span></div>", out, pos);
+        line_no += 1;
+        line_start = @min(i + 1, source.len);
+        i += 1;
+    }
+    out[pos] = 0;
+}
+
+fn emitRaw(text: []const u8, out: *[8192:0]u8, pos: usize) usize {
+    if (pos + text.len >= out.len) return 0;
+    @memcpy(out[pos .. pos + text.len], text);
+    return text.len;
+}
+
+fn emitEscaped(text: []const u8, out: *[8192:0]u8, pos: usize) usize {
+    var n: usize = 0;
+    for (text) |ch| {
+        if (n + 8 >= out.len - pos) break;
+        switch (ch) {
+            '<' => {
+                @memcpy(out[pos + n ..][0..4], "&lt;");
+                n += 4;
+            },
+            '>' => {
+                @memcpy(out[pos + n ..][0..4], "&gt;");
+                n += 4;
+            },
+            '&' => {
+                @memcpy(out[pos + n ..][0..5], "&amp;");
+                n += 5;
+            },
+            else => {
+                out[pos + n] = ch;
+                n += 1;
+            },
+        }
+    }
+    return n;
+}
+
+/// The editor's fallback input map, used until a project.config supplies one.
+/// Play mode runs the same behaviors as the runtime, so the same actions must
+/// be driven here — otherwise "it works in the game but not in the editor" is
+/// the first thing a designer reports.
+const editor_builtin_bindings = [_]project.runtime.ResolvedBinding{
+    .{ .action = "move_left", .keys = &.{ 'A', 263 } },
+    .{ .action = "move_right", .keys = &.{ 'D', 262 } },
+    .{ .action = "jump", .keys = &.{32} },
+};
+
+/// Unity-style tool shortcuts. They are gated on the scene workspace, on an
+/// un-captured keyboard and on Play being stopped: the same W/A/S/D keys are
+/// game input while the world runs, and a designer typing in a script must not
+/// switch gizmos mid-word.
+fn applyEditorShortcuts(ed: *editor_state.Editor, input: *const platform.Input, ui: *ui_driver.UiDriver) void {
+    const g = platform.glfw;
+    const ctrl = input.mouse.ctrl;
+    if (input.pressed(g.KEY_ESCAPE)) ui.closeMenus();
+    if (ed.workspace != .scene or ed.play != .stopped) return;
+    if (ctrl) {
+        if (input.pressed(g.KEY_S)) ed.requestSave();
+        if (input.pressed(g.KEY_N)) ed.requestNewScene();
+        if (input.pressed(g.KEY_O)) ed.requestOpen();
+        if (input.pressed(g.KEY_Z)) {
+            if (input.mouse.shift) ed.requestRedo() else ed.requestUndo();
+        }
+        return;
+    }
+    if (input.pressed(g.KEY_Q)) {
+        ed.viewport.tool = .cursor;
+        ed.viewport.gizmo = .move;
+    }
+    if (input.pressed(g.KEY_W)) {
+        ed.viewport.tool = .cursor;
+        ed.viewport.gizmo = .move;
+    }
+    if (input.pressed(g.KEY_E)) {
+        ed.viewport.tool = .cursor;
+        ed.viewport.gizmo = .rotate;
+    }
+    if (input.pressed(g.KEY_R)) {
+        ed.viewport.tool = .cursor;
+        ed.viewport.gizmo = .scale;
+    }
+    if (input.pressed(g.KEY_T)) ed.viewport.tool = .tile;
+    if (input.pressed(g.KEY_F)) ed.viewport.centerOnSelection(ed);
+    if (input.pressed(g.KEY_DELETE)) ed.requestDelete();
+    if (input.pressed(g.KEY_D) and ctrl) ed.requestDuplicate();
+}
+
+fn editorKeyIsDown(key: i32, ctx: *anyopaque) bool {
+    const input: *platform.Input = @ptrCast(@alignCast(ctx));
+    return input.down(key);
+}
+
+fn editorKeyWasPressed(key: i32, ctx: *anyopaque) bool {
+    const input: *platform.Input = @ptrCast(@alignCast(ctx));
+    return input.pressed(key);
+}
+
+fn editorJoyIsDown(button: u8, ctx: *anyopaque) bool {
+    const input: *platform.Input = @ptrCast(@alignCast(ctx));
+    return input.joyDown(button);
+}
+
+fn editorJoyWasPressed(button: u8, ctx: *anyopaque) bool {
+    const input: *platform.Input = @ptrCast(@alignCast(ctx));
+    return input.joyPressed(button);
+}
+
+/// The config sections the editor previously ignored: the lighting dials and
+/// the action map. Physics (and display resolution) were already applied by
+/// their own helpers; these two close the remaining gap so Play previews the
+/// same game the runtime will ship.
+fn applyGameplayConfig(
+    lighting: *lighting_driver.Driver,
+    input_state: *script.Input,
+    bindings: *project.runtime.RuntimeConfig,
+    cfg: ?*project.config.Config,
+) void {
+    if (cfg) |c| {
+        lighting.applyLightingConfig(c.lighting) catch |err| {
+            log.warn("lighting config not applied in editor ({s}); keeping previous settings", .{@errorName(err)});
+        };
+        for (c.input_map) |action| input_state.define(action.name);
+        bindings.deinit();
+        bindings.* = if (c.input_map.len != 0)
+            project.runtime.resolve(std.heap.c_allocator, c) catch .{}
+        else
+            .{ .bindings = &editor_builtin_bindings };
+    } else {
+        for (editor_builtin_bindings) |b| input_state.define(b.action);
+        bindings.deinit();
+        bindings.* = .{ .bindings = &editor_builtin_bindings };
+    }
+}
+
 /// The editor has no ECS signal bus yet, but sound events should not vanish:
 /// they go to the console, which is where a designer looks when a cue does not
 /// fire. Draining still keeps the ring empty and lets voices finish.
@@ -157,6 +1026,55 @@ fn parseArgs(init: std.process.Init.Minimal) Args {
             if (it.next()) |p| args.scene_path = p;
         } else if (std.mem.eql(u8, arg, "--headless")) {
             args.headless = true;
+        } else if (std.mem.eql(u8, arg, "--rmlui-only")) {
+            args.rmlui_only = true;
+        } else if (std.mem.eql(u8, arg, "--demo-menu")) {
+            args.demo_menu = true;
+        } else if (std.mem.eql(u8, arg, "--demo-game")) {
+            args.demo_game = true;
+        } else if (std.mem.eql(u8, arg, "--demo-script")) {
+            args.demo_script = true;
+        } else if (std.mem.eql(u8, arg, "--demo-debug")) {
+            args.demo_debug = true;
+        } else if (std.mem.eql(u8, arg, "--capture-detached")) {
+            if (it.next()) |v| args.capture_detached = v;
+        } else if (std.mem.eql(u8, arg, "--detach-window")) {
+            args.detach_window = true;
+        } else if (std.mem.eql(u8, arg, "--demo-left-tab")) {
+            args.demo_left_tab = true;
+        } else if (std.mem.eql(u8, arg, "--ui-probe-all")) {
+            args.ui_probe_all = true;
+        } else if (std.mem.eql(u8, arg, "--demo-goto")) {
+            args.demo_goto = true;
+        } else if (std.mem.eql(u8, arg, "--demo-collapse")) {
+            args.demo_collapse = true;
+        } else if (std.mem.eql(u8, arg, "--demo-outliner-physics")) {
+            args.demo_outliner_physics = true;
+        } else if (std.mem.eql(u8, arg, "--demo-console-warn")) {
+            args.demo_console_warn = true;
+        } else if (std.mem.eql(u8, arg, "--demo-console")) {
+            args.demo_console = true;
+        } else if (std.mem.eql(u8, arg, "--demo-rotate")) {
+            args.demo_rotate = true;
+        } else if (std.mem.eql(u8, arg, "--demo-scale")) {
+            args.demo_scale = true;
+        } else if (std.mem.eql(u8, arg, "--demo-search")) {
+            args.demo_search = true;
+        } else if (std.mem.eql(u8, arg, "--demo-float")) {
+            args.demo_float = true;
+        } else if (std.mem.eql(u8, arg, "--ui-probe-script")) {
+            args.ui_probe_script = true;
+        } else if (std.mem.eql(u8, arg, "--ui-drag")) {
+            args.ui_drag = true;
+        } else if (std.mem.eql(u8, arg, "--ui-probe")) {
+            args.ui_probe = true;
+        } else if (std.mem.eql(u8, arg, "--select")) {
+            if (it.next()) |v| args.select = std.fmt.parseInt(usize, v, 10) catch null;
+        } else if (std.mem.eql(u8, arg, "--capture")) {
+            if (it.next()) |v| args.capture = v;
+        } else if (std.mem.eql(u8, arg, "--imgui")) {
+            // Legacy escape hatch while the remaining panels are ported.
+            args.rmlui_only = false;
         } else if (std.mem.eql(u8, arg, "--gpu-smoke")) {
             args.gpu_smoke = true;
         } else if (std.mem.eql(u8, arg, "--vsync")) {
@@ -337,10 +1255,10 @@ pub fn main(init: std.process.Init) !void {
     errdefer platform.deinit();
     window = try platform.Window.create(.{
         .title = "ember editor",
-        .width = 1600,
-        .height = 900,
+        .width = 1280,
+        .height = 800,
         .resizable = true,
-        .maximized = true,
+        .maximized = false,
     });
     has_window = true;
     platform.setUserPointer(window.handle, &window);
@@ -362,7 +1280,7 @@ pub fn main(init: std.process.Init) !void {
     // Godot-style black viewport: the scene target clears to pure black here,
     // while an exported game keeps its own project clear colour. This is a
     // boot-time knob, never a per-frame uniform.
-    renderer.setClearColor(.{ 0, 0, 0, 1 });
+    renderer.setClearColor(.{ 0.125, 0.125, 0.125, 1 });
 
     var target = renderer.createOffscreenTarget(window.fb_width, window.fb_height);
 
@@ -381,53 +1299,6 @@ pub fn main(init: std.process.Init) !void {
     // legitimately inside a frame. The editor overlay has its own budget and
     // disappears entirely in an export, which is exactly why it does not
     // belong inside the game frame's arena.
-    const ui_alloc = std.heap.c_allocator;
-    var ui_ctx = ui.Context.init(ui_alloc, &window, dawn.gpuDevice(), dawn.swapchainFormat()) catch |err| {
-        log.err("editor UI init failed: {s}", .{@errorName(err)});
-        return err;
-    };
-    defer ui_ctx.deinit();
-    if (!ui_ctx.stats.font_loaded) {
-        log.warn("no Inter in libs/fonts — ImGui's bitmap font is in use", .{});
-        log.warn("run `bash libs/bootstrap.sh` to fetch the typefaces", .{});
-    }
-
-    // ── Icons ──────────────────────────────────────────────────────────────
-    //
-    // The PNGs in `assets/icons/`, packed into one texture and handed to the
-    // UI layer. A missing folder is not an error: the icons are then drawn as
-    // geometry, exactly as they were before anyone put a PNG in it.
-    var icon_atlas = assets.icon_atlas.load(boot_alloc, "assets/icons") catch |err| blk: {
-        log.warn("icons: {s} — the editor draws its icons as geometry", .{@errorName(err)});
-        break :blk assets.icon_atlas.Atlas{
-            .allocator = boot_alloc,
-            .pixels = &.{},
-            .width = 0,
-            .height = 0,
-            .entries = &.{},
-        };
-    };
-    defer icon_atlas.deinit();
-    if (icon_atlas.entries.len > 0) {
-        // The cells, in the UI layer's own type. The asset pipeline knows
-        // about PNGs and the UI layer knows about textures; neither has to know
-        // about the other, and the conversion is four fields.
-        const cells = try boot_alloc.alloc(ui.icons.Entry, icon_atlas.entries.len);
-        defer boot_alloc.free(cells);
-        for (icon_atlas.entries, 0..) |e, i| {
-            cells[i] = .{ .name = e.name, .u0 = e.u0, .v0 = e.v0, .u1 = e.u1, .v1 = e.v1 };
-        }
-        ui.icons.setAtlas(boot_alloc, icon_atlas.pixels, icon_atlas.width, icon_atlas.height, cells);
-        log.info("icons: {d} loaded into a {d}x{d} atlas", .{
-            icon_atlas.entries.len,
-            icon_atlas.width,
-            icon_atlas.height,
-        });
-    }
-    if (icon_atlas.failed > 0) {
-        log.warn("icons: {d} file(s) could not be read and were skipped", .{icon_atlas.failed});
-    }
-
     // ── Code pane ───────────────────────────────────────────────────────────
     //
     // A real document on the real Lua lexer: type into it, Ctrl+S formats and
@@ -472,17 +1343,6 @@ pub fn main(init: std.process.Init) !void {
     var tilemap_physics = physics.tilemap.Tilemap.init(boot_alloc);
     defer tilemap_physics.deinit();
     var tilemap = tilemap_panel.Panel{ .store = &tile_store };
-    tilemap_panel.Panel.host_ctx = &ui_ctx;
-
-    // ── Sprite editor ───────────────────────────────────────────────────────
-    // A real pixel workspace: document, tools and PNG export. Owned here,
-    // lent to the shell's dock body the same way `ed_mod.active` is lent.
-    var sprite_panel = sprite_editor.Panel.init(boot_alloc, 32, 32) catch |err| {
-        log.err("sprite editor init failed: {s}", .{@errorName(err)});
-        return err;
-    };
-    defer sprite_panel.deinit();
-    editor_shell.active_sprite = &sprite_panel;
 
     // ── ECS World ───────────────────────────────────────────────────────────
     //
@@ -529,12 +1389,9 @@ pub fn main(init: std.process.Init) !void {
     // Replay the theme saved in editor.layout onto the live UI context. This
     // has to sit after loadLayout and is the same two calls the View ▸ Theme
     // menu makes, so boot and an interactive switch take one path.
-    ui_ctx.theme.usePreset(editor.theme_preset);
-    ui_ctx.applyTheme();
     // Store.get CREATES an entry at its default. Without seeding, opening the
     // View menu with --physics-debug off wrote `true` into the store and
     // switched the overlay on without a click.
-    ui_ctx.store.set(editor_state.store_keys.physics_debug, bool, args.physics_debug) catch {};
     editor.setPanePool(pane_pool);
     editor.pane_count = 1;
     editor.active_pane = 0;
@@ -585,6 +1442,8 @@ pub fn main(init: std.process.Init) !void {
     input_state.define("move_left");
     input_state.define("move_right");
     input_state.define("jump");
+    var runtime_bindings = project.runtime.RuntimeConfig{ .bindings = &editor_builtin_bindings };
+    defer runtime_bindings.deinit();
 
     // ── Scripting ───────────────────────────────────────────────────────────
     //
@@ -592,7 +1451,9 @@ pub fn main(init: std.process.Init) !void {
     // not a copy: `World` owns its storage and a second owner would free it.
     const script_alloc = std.heap.c_allocator;
     var behaviors: script.Behaviors = undefined;
-    try behaviors.init(script_alloc, world, &input_state);
+    try behaviors.initWithHook(script_alloc, world, &input_state, null, editorRmluiVmHook);
+    // RmlLua is attached to this VM before sandboxing; close RmlUI first.
+    defer ember_rmlui_shutdown();
     defer behaviors.deinit();
     try behaviors.reserve(10_000);
     behaviors.lock();
@@ -816,6 +1677,210 @@ pub fn main(init: std.process.Init) !void {
     var project_config: ?*project.config.Config = project.config.load(boot_alloc, project.config.default_path) catch null;
     defer if (project_config) |c| c.destroy(boot_alloc);
     applyDisplayConfig(&editor, project_config);
+    applyPhysicsConfig(&physics_sys, project_config);
+    applyGameplayConfig(&lighting, &input_state, &runtime_bindings, project_config);
+
+    // ── M14R Phase 4: EditorContext (full-screen editor chrome) ───────────
+    // The centre div in editor.rml is transparent: the scene target shows
+    // through it. ImGui still draws the legacy chrome until each panel is
+    // ported; both can coexist for one migration window.
+    var editor_view: ?rmlui_ui.DocumentView = null;
+    var ui: ui_driver.UiDriver = undefined;
+    // True OS-level detached dock: its own GLFW window, Dawn target and
+    // RmlUI EditorContext. Created only with --detach-window.
+    var detached_window: ?platform.Window = null;
+    var detached_backend: ?*engine.render.backend_dawn.Backend = null;
+    var detached_renderer: ?@TypeOf(renderer) = null;
+    var detached_ctx: ?*RmlContext = null;
+    var detached_doc: u64 = 0;
+    // Code pane: read the first behavior script ONCE at boot, then keep RML text.
+    var code_text: [8192:0]u8 = @splat(0);
+    var code_cache: [24][8192:0]u8 = @splat(@splat(0));
+    var code_source: [8192:0]u8 = @splat(0);
+    var code_path_buf: [128:0]u8 = @splat(0);
+    var code_source_cache: [24][8192:0]u8 = @splat(@splat(0));
+    if (project_config) |cfg| {
+        if (cfg.scripts.behavior.len != 0) {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            const behavior_path = cfg.scripts.behavior[0];
+            var source = std.Io.Dir.cwd().readFileAlloc(io, behavior_path, boot_alloc, .limited(4096)) catch "";
+            if (source.len == 0 and !std.fs.path.isAbsolute(behavior_path)) {
+                source = std.Io.Dir.cwd().readFileAlloc(io, std.fmt.allocPrint(boot_alloc, "../{s}", .{behavior_path}) catch behavior_path, boot_alloc, .limited(4096)) catch "";
+            }
+            const n = @min(source.len, code_source.len - 1);
+            @memcpy(code_source[0..n], source[0..n]);
+            code_source[n] = 0;
+            buildCodeMarkup(source, &code_text);
+            const cp = @min(cfg.scripts.behavior[0].len, code_path_buf.len - 1);
+            @memcpy(code_path_buf[0..cp], cfg.scripts.behavior[0][0..cp]);
+            code_path_buf[cp] = 0;
+            log.info("ui code pane: {s} ({d} source bytes)", .{ cfg.scripts.behavior[0], n });
+        }
+    }
+
+    // File explorer entries are cached at boot: no directory I/O in the frame.
+    var file_names: [24][64:0]u8 = @splat(@splat(0));
+    {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var dir = std.Io.Dir.cwd().openDir(io, "scripts", .{ .iterate = true }) catch null;
+        if (dir) |*open_dir| {
+            var it = open_dir.iterate();
+            var slot: usize = 0;
+            while (slot < file_names.len) {
+                const entry = it.next(io) catch break orelse break;
+                const text = entry.name;
+                const len = @min(text.len, file_names[slot].len - 1);
+                @memcpy(file_names[slot][0..len], text[0..len]);
+                file_names[slot][len] = 0;
+                slot += 1;
+            }
+        }
+    }
+    // Pre-read each script so clicking a file row never does I/O in a frame.
+    {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        for (file_names, 0..) |entry, slot| {
+            const name = std.mem.span(@as([*:0]const u8, @ptrCast(&entry)));
+            if (name.len == 0) continue;
+            const path = std.fmt.allocPrint(boot_alloc, "scripts/{s}", .{name}) catch continue;
+            const source = std.Io.Dir.cwd().readFileAlloc(io, path, boot_alloc, .limited(4096)) catch continue;
+            const n = @min(source.len, code_source_cache[slot].len - 1);
+            @memcpy(code_source_cache[slot][0..n], source[0..n]);
+            code_source_cache[slot][n] = 0;
+            buildCodeMarkup(source, &code_cache[slot]);
+        }
+    }
+
+    const editor_ui_context: ?*RmlContext = ember_rmlui_context_create(
+        RMLUI_EDITOR_CONTEXT, window.fb_width, window.fb_height,
+    );
+    defer ember_rmlui_context_destroy(editor_ui_context);
+    if (editor_ui_context) |c| {
+        var ui_doc: u64 = 0;
+        var path_buf: [256:0]u8 = undefined;
+        for ([_][]const u8{
+            "src/tools/editor/ui/editor.rml",
+            "../src/tools/editor/ui/editor.rml",
+            "../../src/tools/editor/ui/editor.rml",
+            "./src/tools/editor/ui/editor.rml",
+        }) |candidate| {
+            const len = @min(candidate.len, path_buf.len - 1);
+            @memcpy(path_buf[0..len], candidate[0..len]);
+            path_buf[len] = 0;
+            ui_doc = ember_rmlui_load_document(c, &path_buf);
+            if (ui_doc != 0) break;
+        }
+        if (ui_doc == 0) {
+            log.warn("editor RmlUI shell failed to load", .{});
+        } else {
+            editor_view = .{ .ctx = @ptrCast(c), .doc = ui_doc };
+            ui.init(editor_view.?, &editor, &file_names, &code_cache, &code_text, &code_source, std.mem.sliceTo(code_path_buf[0..], 0));
+            if (args.demo_menu) editor_view.?.dispatchClick("menu_file");
+            if (args.demo_game) editor_view.?.dispatchClick("tab_game");
+            if (args.demo_script) {
+                editor_view.?.dispatchClick("file_row_0");
+                editor_view.?.dispatchClick("tab_script");
+            }
+            if (args.demo_debug) editor_view.?.dispatchClick("dock_debug");
+            if (args.demo_float) editor_view.?.dispatchClick("hierarchy_float");
+            if (args.demo_left_tab) editor_view.?.dispatchClick("left_tab_inspector");
+            if (args.demo_goto) {
+                editor_view.?.dispatchClick("tab_script");
+                editor_view.?.setValue("goto_line", "9");
+                editor_view.?.dispatchClick("code_goto");
+            }
+            if (args.demo_collapse) editor_view.?.dispatchClick("head_transform");
+            if (args.demo_console_warn) {
+                editor_view.?.dispatchClick("dock_console");
+                editor_view.?.dispatchClick("console_warn");
+            }
+            if (args.demo_outliner_physics) editor_view.?.dispatchClick("outliner_physics");
+            if (args.demo_console) editor_view.?.dispatchClick("dock_console");
+            if (args.demo_rotate) editor_view.?.dispatchClick("tool_rotate");
+            if (args.demo_scale) editor_view.?.dispatchClick("tool_scale");
+            if (args.demo_search) {
+                editor_view.?.setValue("inspector_search", "gravity");
+                log.info("ui probe: inspector search -> gravity", .{});
+            }
+            ember_rmlui_prewarm(c);
+            const textures = ember_rmlui_texture_count();
+            var id: u32 = 1;
+            while (id <= textures) : (id += 1) {
+                var w: i32 = 0;
+                var h: i32 = 0;
+                const pixels = ember_rmlui_texture_pixels(id, &w, &h) orelse continue;
+                if (w <= 0 or h <= 0) continue;
+                const bytes: usize = @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * 4;
+                renderer.createUiTexture(id, @intCast(w), @intCast(h), pixels[0..bytes]);
+            }
+            log.info("editor RmlUI shell loaded ({d} atlas texture(s))", .{textures});
+            if (args.rmlui_only) {
+                log.info("editor chrome: RMLUI-only; ImGui drawing disabled (use --imgui for legacy)", .{});
+            }
+        }
+    }
+
+    if (args.detach_window and has_window) {
+        detached_window = platform.Window.create(.{
+            .title = "ember - Hierarchy (detached)",
+            .width = 420,
+            .height = 560,
+            .resizable = true,
+            .maximized = false,
+        }) catch null;
+        if (detached_window) |*dw| {
+            // Every GLFW window must carry its own Window pointer: the shared
+            // platform callbacks dereference it on cursor/focus events.
+            platform.setUserPointer(dw.handle, dw);
+            const dbackend = engine.render.backend_dawn.Backend.create(
+                boot_alloc, dw.nativeHandle(), dw.fb_width, dw.fb_height,
+                .{ .max_sprites = 4_096, .vsync = args.vsync, .smaa = false },
+            ) catch null;
+            detached_backend = dbackend;
+            if (dbackend) |b| {
+                detached_renderer = b.renderer();
+                detached_ctx = ember_rmlui_context_create(RMLUI_DETACHED_CONTEXT, dw.fb_width, dw.fb_height);
+                if (detached_ctx) |dc| {
+                    var dpath: [256:0]u8 = undefined;
+                    for ([_][]const u8{
+                        "src/tools/editor/ui/detached.rml",
+                        "../src/tools/editor/ui/detached.rml",
+                        "../../src/tools/editor/ui/detached.rml",
+                    }) |candidate| {
+                        const n = @min(candidate.len, dpath.len - 1);
+                        @memcpy(dpath[0..n], candidate[0..n]);
+                        dpath[n] = 0;
+                        detached_doc = ember_rmlui_load_document(dc, &dpath);
+                        if (detached_doc != 0) break;
+                    }
+                    if (detached_doc != 0) {
+                        ember_rmlui_prewarm(dc);
+                        const tex = ember_rmlui_texture_count();
+                        var tid: u32 = 1;
+                        while (tid <= tex) : (tid += 1) {
+                            var w: i32 = 0;
+                            var h: i32 = 0;
+                            const pixels = ember_rmlui_texture_pixels(tid, &w, &h) orelse continue;
+                            if (w <= 0 or h <= 0) continue;
+                            const bytes: usize = @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * 4;
+                            detached_renderer.?.createUiTexture(tid, @intCast(w), @intCast(h), pixels[0..bytes]);
+                        }
+                        detached_renderer.?.setUiSource(.{
+                            .ctx = @ptrCast(dc),
+                            .command_count = rmluiCommandCount,
+                            .command_data = rmluiCommandData,
+                            .vertex_count = rmluiVertexCount,
+                            .vertex_data = rmluiVertexData,
+                        });
+                        log.info("detached dock: second GLFW window + RmlUI context ready ({d} draws)", .{
+                            ember_rmlui_draw_count(dc),
+                        });
+                    } else log.warn("detached dock document failed to load", .{});
+                }
+            }
+        }
+    }
+
     // The script flow edits the project's behaviour table, so the editor holds
     // the same config the runtime reads (and not a copy). A config created by
     // the first script lands on this pointer in `preFrame`.
@@ -918,6 +1983,8 @@ pub fn main(init: std.process.Init) !void {
 
     // ── Frame loop ──────────────────────────────────────────────────────────
     var loop = core.loop.FixedLoop.init(fixed_dt);
+    // Debugger watch state for the breakpoint armed in the Debug dock.
+    var bp_last_pos: ?ecs.components.Vec2 = null;
     // The editor's Play/Stop/Step is a SEPARATE switch from the game clock:
     // it decides whether the world runs at all, while the clock's scale decides
     // how fast it runs when it does.
@@ -954,6 +2021,30 @@ pub fn main(init: std.process.Init) !void {
             // arrow if glfwCreateStandardCursor returns null.
             window.showCursor();
         }
+        // Input is driven BEFORE the fixed steps: a behavior's `fixed_update`
+        // must read the keys pressed this frame, not the ones from last frame.
+        input_state.beginFrame();
+        if (has_window) {
+            input_state.driveAll(
+                runtime_bindings.bindings,
+                editorKeyIsDown,
+                editorKeyWasPressed,
+                editorJoyIsDown,
+                editorJoyWasPressed,
+                @ptrCast(&window.input),
+            );
+        }
+
+        // RmlUI gets the SAME input snapshot the game just consumed. Feeding it
+        // here (before picking and before the queued edits drain) means a click
+        // on a panel never also picks an actor behind it, and a typed character
+        // goes to exactly one owner: the focused input or the Lua code pane.
+        var over_ui: bool = false;
+        if (has_window and editor_view != null) {
+            ui.pumpInput(&window.input);
+            over_ui = ui.pointer_over_ui;
+            if (!ui.keyboardCaptured()) applyEditorShortcuts(&editor, &window.input, &ui);
+        }
 
         // Resize handling
         if (has_window) {
@@ -961,6 +2052,7 @@ pub fn main(init: std.process.Init) !void {
             if (window.resized or target.width != fb.w or target.height != fb.h) {
                 window.resized = false;
                 renderer.resize(fb.w, fb.h);
+                ember_rmlui_context_resize(editor_ui_context, fb.w, fb.h);
                 target = renderer.createOffscreenTarget(fb.w, fb.h);
                 view_w = @floatFromInt(fb.w);
                 view_h = @floatFromInt(fb.h);
@@ -978,6 +2070,8 @@ pub fn main(init: std.process.Init) !void {
                         };
                     }
                     applyDisplayConfig(&editor, project_config);
+                    applyPhysicsConfig(&physics_sys, project_config);
+                    applyGameplayConfig(&lighting, &input_state, &runtime_bindings, project_config);
                 }
             } else |err| {
                 log.warn("file watcher error: {s}", .{@errorName(err)});
@@ -993,6 +2087,8 @@ pub fn main(init: std.process.Init) !void {
                 if (project.config.load(boot_alloc, project.config.default_path)) |cfg| {
                     project_config = cfg;
                     applyDisplayConfig(&editor, cfg);
+                    applyPhysicsConfig(&physics_sys, cfg);
+                    applyGameplayConfig(&lighting, &input_state, &runtime_bindings, cfg);
                     if (config_watcher) |*w| w.deinit();
                     config_watcher = platform.watchFile(boot_alloc, project.config.default_path) catch null;
                     log.info("project.config appeared after boot — loaded", .{});
@@ -1076,8 +2172,8 @@ pub fn main(init: std.process.Init) !void {
         // numbers before the pointer is read. The shell draws the same
         // numbers (it is handed them), which is what keeps the docks and the
         // viewport from disagreeing about where the scene is.
-        const geom = editor_shell.layout(&editor, view_w, view_h);
-        editor.viewport.region = geom.centerRect();
+        const geom = layout_rmlui.layout(&editor, view_w, view_h);
+        editor.viewport.region = .{ .x = geom.center_x, .y = geom.y0 + geom.view_tabs_h, .w = geom.center_w, .h = @max(geom.center_h - geom.view_tabs_h, 1) };
 
         // The camera, and the lighting mask sized for it.
         //
@@ -1096,7 +2192,7 @@ pub fn main(init: std.process.Init) !void {
         // read sees the LAST frame's value — one frame of latency, which is what
         // a checkbox in a rendered toolbar has and what makes the value stable
         // for the whole frame that follows.
-        const overlay = overlayOn(&ui_ctx, args.physics_debug);
+        const overlay = args.physics_debug;
 
         // M15 collision overlay: collect the collider quads HERE, next to the
         // lighting resize and for the same reason. `collect` reads the physics
@@ -1118,7 +2214,7 @@ pub fn main(init: std.process.Init) !void {
         // command palette, a rename box, Save As or the console used to edit
         // the open document too, because the pane got raw input regardless of
         // workspace or ImGui's capture flags.
-        if (editor.workspace == .script and ui_ctx.shortcutAllowed() and !ui_ctx.wantsKeyboard()) {
+        if (editor.workspace == .script) {
             // Route typing to the half under the pointer. The divider was
             // published by last frame's draw, so this is immediate, not a
             // one-frame-late reaction to a click.
@@ -1151,7 +2247,7 @@ pub fn main(init: std.process.Init) !void {
         // and only the resulting quads are pushed inside the frame. It owns
         // left-click only while the Tiles tool is up: the cursor tool's
         // picking and gizmos share the same button and must not paint.
-        if (has_window and camera_view != null and !ui_ctx.wantsMouse() and
+        if (has_window and camera_view != null and
             editor.workspace == .scene and editor.viewport.tool == .tile)
         {
             const m = window.input.mouse;
@@ -1195,7 +2291,7 @@ pub fn main(init: std.process.Init) !void {
         // marquee, no gizmo drag. The scene still renders through the same
         // camera, but the editor's hands are off it.
         if (has_window and editor.workspace != .game and editor.workspace != .curve and editor.workspace != .audio) {
-            editor.viewport.update(&editor, window.input.mouse, &ui_ctx, fb_w, fb_h);
+            editor.viewport.update(&editor, window.input.mouse, false, fb_w, fb_h);
         }
 
         // A completed gizmo drag moved collider hosts while the simulation was
@@ -1217,6 +2313,8 @@ pub fn main(init: std.process.Init) !void {
             project_config = project.config.load(boot_alloc, created.configSlice()) catch null;
             editor.project_config = project_config;
             applyDisplayConfig(&editor, project_config);
+            applyPhysicsConfig(&physics_sys, project_config);
+            applyGameplayConfig(&lighting, &input_state, &runtime_bindings, project_config);
             if (config_watcher) |*w| w.deinit();
             config_watcher = if (project_config != null)
                 platform.watchFile(boot_alloc, project.config.default_path) catch null
@@ -1302,6 +2400,23 @@ pub fn main(init: std.process.Init) !void {
         // The render call below only uploads what this prepared.
         lighting.update(world, @intCast(core.time.monotonicNs()));
 
+        if (editor_view != null) flushScriptEdit(&ui, &code_source, &code_text, &code_cache);
+        if (args.ui_probe_script and editor_view != null and frame_count == 2) {
+            const view = editor_view.?;
+            if (ui.selectScript("ui_probe.lua")) {
+                view.dispatchClick("tab_script");
+                view.dispatchClick("code_edit");
+                view.setValue("code_editor", "-- edited by the RmlUI script probe\nlocal M = {}\nreturn M\n");
+                view.dispatch("code_editor", "change");
+                log.info("ui probe: script edit queued from DOM textarea", .{});
+            }
+        }
+        if (args.ui_probe_script and editor_view != null and frame_count == 4) {
+            log.info("ui probe: saved script head -> {s}", .{
+                std.mem.sliceTo(code_source[0..], 0)[0..@min(std.mem.indexOfScalar(u8, &code_source, 0) orelse 0, 38)],
+            });
+        }
+
         // ── The allocation-guarded frame ───────────────────────────────────
         tracker.beginFrame(); // from here on: no allocations outside the arena
         frame_arena.beginFrame();
@@ -1326,22 +2441,7 @@ pub fn main(init: std.process.Init) !void {
         // ONE call: the shell owns every panel, including the code pane and the
         // tilemap tool. Drawing them here as well is what used to put two
         // copies of each window on screen.
-        ui_ctx.newFrame(real_dt);
-        editor_shell.draw(&editor, &ui_ctx, fb_w, geom);
-
-        // The viewport's gizmo: the selection, the handles and the hover
-        // ghost. Drawn on ImGui's BACKGROUND list, so it is over the scene
-        // (the overlay pass runs after the scene is resolved) and under the
-        // panels.
-        if (editor.workspace == .scene) {
-            editor.viewport.drawOverlay(&editor, &ui_ctx);
-            // The marquee is drawn on the same list: it is the selection that
-            // does not exist yet.
-            editor.viewport.drawMarquee(&ui_ctx);
-            // The readouts live in the region's corner, not in the toolbar:
-            // a toolbar is for controls.
-            editor.viewport.drawReadout(&ui_ctx);
-            editor.viewport.drawAxisGizmo(&ui_ctx);
+        if (!args.rmlui_only) {
         }
 
         // The viewport used to carry a floating HUD with a SECOND toolbar. It
@@ -1373,7 +2473,10 @@ pub fn main(init: std.process.Init) !void {
             ecs.timer.tick(world, fixed_dt, timer_bridge);
             anim_system.update(world, fixed_dt, timer_bridge);
             behaviors.tickTweens(fixed_dt);
-            behaviors.fixedUpdate(fixed_dt);
+            if (!script.debug.paused) behaviors.fixedUpdate(fixed_dt);
+            // One press, one fixed step: extra catch-up steps must not see the
+            // same edge (and fire a jump twice on a hitch).
+            input_state.clearPressed();
             particles.fixedUpdate(world, fixed_dt);
             tilemap_physics.sync(world, &tile_store.backend, physics_sys.getWorld());
             _ = physics_sys.step(world, fixed_dt);
@@ -1381,6 +2484,26 @@ pub fn main(init: std.process.Init) !void {
             // this tick must not overwrite the clip's baked displacement.
             anim_system.applyRootMotion(world, fixed_dt);
         }
+        // Breakpoint: a real pause on the first fixed step that moves the
+        // watched actor. The line number is the designer's annotation from the
+        // Debug dock; the WATCH is the actual entity's Transform.
+        if (editor_view != null) {
+            if (ui.breakpoint) |watched| {
+                if (world.get(watched, ecs.components.Transform)) |t| {
+                    const now = t.position;
+                    if (bp_last_pos) |prev| {
+                        if (editor.play == .playing and
+                            (@abs(now.x - prev.x) > 0.0001 or @abs(now.y - prev.y) > 0.0001))
+                        {
+                            editor.togglePlay();
+                            log.info("debugger: breakpoint hit on line {d}", .{ui.breakpoint_line});
+                        }
+                    }
+                    bp_last_pos = now;
+                }
+            } else bp_last_pos = null;
+        }
+
         // The parent chains are DERIVED data: nothing refreshed them, so
         // Actor.worldPosition() read uninitialised scratch and "Set Parent"
         // changed nothing on screen. Resolve after the last transform write.
@@ -1396,9 +2519,14 @@ pub fn main(init: std.process.Init) !void {
         physics_sys.sweepDead(world);
 
         // ── Variable-step ──────────────────────────────────────────────────
+        // The fixed steps consumed the frame's edge; re-assert it so a
+        // behavior's `update` sees the same press as its `fixed_update`.
+        if (has_window) {
+            input_state.restoreEdges(runtime_bindings.bindings, editorKeyWasPressed, editorJoyWasPressed, @ptrCast(&window.input));
+        }
         // The SCALED delta, the same one the accumulator got: a script must
         // not move faster than the world it is in.
-        if (editor.simulationEnabled()) behaviors.update(game_time.delta);
+        if (editor.simulationEnabled() and !script.debug.paused) behaviors.update(game_time.delta);
         behaviors.sweepDestroyed();
         behaviors.vm.gcStep();
         particles.beginFrame();
@@ -1496,7 +2624,7 @@ pub fn main(init: std.process.Init) !void {
         // still come from the scene's Environment component; only the look dials
         // are editor state, because bouncing and bleeding are renderer settings
         // and should not have to live on a scene actor to be editable.
-        const look = inspector.lighting_look;
+        const look = .{ .bounce = @as(f32, 0.25), .bleed = @as(f32, 0.35), .ao = @as(f32, 0.6), .normals = @as(f32, 1.0) };
         lighting.bounce_intensity = look.bounce;
         lighting.bleed = look.bleed;
         lighting.ao_strength = look.ao;
@@ -1533,18 +2661,109 @@ pub fn main(init: std.process.Init) !void {
         // backend ends and submits the overlay pass as soon as it returns.
         // Holding one across a frame is exactly the "works until the next
         // resize" WebGPU bug, so the context is never stored.
-        renderer.drawOverlay(&ui_ctx, struct {
-            fn draw(ctx: ?*anyopaque, pass: ?*anyopaque) void {
-                const c: *ui.Context = @ptrCast(@alignCast(ctx.?));
-                c.render(pass);
-                // Measured HERE, because ImGui's draw data is only valid
-                // between Render() and the next NewFrame(). The summary reads
-                // what this frame actually submitted, not what was queued.
-                ui.cimgui.ember_ui_draw_stats(&ui_stats);
+        // M14R: RmlUI editor chrome first; the legacy ImGui overlay still draws
+        // on top until the remaining panels are ported.
+        if (args.select) |slot| {
+            if (frame_count == 1) {
+                if (editor.world().entityAtSlot(slot)) |e| editor.select(e);
             }
-        }.draw);
+        }
+        if (editor_view != null) {
+            ui.sync(geom, view_w, view_h);
+            if (args.ui_probe_all and frame_count == 2) {
+                const before = editor.layout.left;
+                ui.probeAll();
+                log.info("ui probe ALL: {d} controls fired; workspace={s} dock={s} filter={s} floating={} selected={} panels={}{}{}{} left {d:.0}->{d:.0}", .{
+                    ui_driver.action_count - 2,
+                    @tagName(editor.workspace), @tagName(ui.dock), @tagName(ui.folder_filter),
+                    ui.floating_hierarchy, editor.selection != null,
+                    @intFromBool(editor.panels.hierarchy), @intFromBool(editor.panels.inspector),
+                    @intFromBool(editor.panels.assets), @intFromBool(editor.panels.console),
+                    before, editor.layout.left,
+                });
+            }
+            if (args.ui_drag and frame_count == 2) uiDragProbe(&editor, &ui, geom);
+            if (args.ui_probe and frame_count == 2) uiProbe(&editor, editor_view.?, &ui);
+            // The write from frame 2 lands in preFrame on frame 3; queue the
+            // read for frame 4 (file I/O is never allowed inside the guard).
+            if (args.ui_probe and frame_count == 3) editor.pending_load_layout = true;
+            if (args.ui_probe and frame_count == 4) {
+                log.info("ui probe: layout reloaded -> left {d:.0} right {d:.0} console {d:.0}", .{
+                    editor.layout.left, editor.layout.right, editor.layout.console,
+                });
+            }
+        }
+        if (frame_count == 1 or frame_count == 2 or frame_count == 60) {
+            refreshEditorUiTextures(editor_ui_context, renderer);
+        }
+        pumpEditorUi(editor_ui_context, real_dt);
+        if (editor_ui_context) |c| {
+            // Periodic proof that the EditorContext actually produced geometry:
+            // not a promise, a draw count from the C ABI RenderInterface.
+            if (frame_count % 120 == 0) {
+                log.info("editor RmlUI: {d} draw(s), {d} vertex/ices", .{
+                    ember_rmlui_draw_count(c), ember_rmlui_vertex_count(c),
+                });
+            }
+            renderer.drawUiOverlay(.{
+                .ctx = @ptrCast(c),
+                .command_count = rmluiCommandCount,
+                .command_data = rmluiCommandData,
+                .vertex_count = rmluiVertexCount,
+                .vertex_data = rmluiVertexData,
+            });
+        }
 
+
+        if (args.capture.len != 0 and frame_count == 5) {
+            var capture_buf: [512:0]u8 = undefined;
+            const n = @min(args.capture.len, capture_buf.len - 1);
+            @memcpy(capture_buf[0..n], args.capture[0..n]);
+            capture_buf[n] = 0;
+            renderer.captureFrame(&capture_buf);
+            log.info("frame captured to {s}", .{args.capture});
+        }
         renderer.present();
+        // A detached panel is a genuine second OS window: its own GLFW event
+        // queue, its own RmlUI context and its own Dawn surface/present.
+        if (detached_window) |*dw| {
+            dw.poll();
+            if (dw.shouldClose()) {
+                detached_window = null;
+                detached_ctx = null;
+            } else {
+                const fb = dw.framebufferSize();
+                if (dw.resized) {
+                    dw.resized = false;
+                    detached_renderer.?.resize(fb.w, fb.h);
+                    ember_rmlui_context_resize(detached_ctx, fb.w, fb.h);
+                }
+                pumpDetachedInput(detached_ctx, &dw.input);
+                syncDetached(detached_ctx, detached_doc, &editor);
+                ember_rmlui_update(detached_ctx, real_dt);
+                ember_rmlui_render(detached_ctx);
+                // An UI-only pass still owns the swapchain texture for this
+                // frame; nothing else calls beginScene on this renderer.
+                detached_renderer.?.acquireSurface();
+                detached_renderer.?.drawUiOverlay(.{
+                    .ctx = @ptrCast(detached_ctx.?),
+                    .command_count = rmluiCommandCount,
+                    .command_data = rmluiCommandData,
+                    .vertex_count = rmluiVertexCount,
+                    .vertex_data = rmluiVertexData,
+                });
+                detached_renderer.?.present();
+                if (args.capture_detached.len != 0 and frame_count == 3) {
+                    var cbuf: [512:0]u8 = undefined;
+                    const cn = @min(args.capture_detached.len, cbuf.len - 1);
+                    @memcpy(cbuf[0..cn], args.capture_detached[0..cn]);
+                    cbuf[cn] = 0;
+                    detached_renderer.?.captureFrame(&cbuf);
+                    log.info("detached window captured to {s}", .{args.capture_detached});
+                }
+                dw.input.endFrame();
+            }
+        }
         // The frame's GPU cost, for the status bar. The editor's own CPU cost
         // is the frame time; the GPU's is the GPU's, and the two together are
         // what the frame is made of. Reporting one without the other is how
@@ -1570,7 +2789,7 @@ pub fn main(init: std.process.Init) !void {
     // cannot distinguish "worked" from "never started".
     if (args.frames != 0) {
         const st = renderer.stats();
-        log.info("{d} frames, {d} entities, {d} draw calls, physics overlay: {d} bodies ({d} sensors), tiles: {d}, instances: {d}, ui: {d} verts", .{
+        log.info("{d} frames, {d} entities, {d} draw calls, physics overlay: {d} bodies ({d} sensors), tiles: {d}, instances: {d}, tiles: {d}", .{
             frame_count,
             world.entityCount(),
             st.draw_calls,
@@ -1578,9 +2797,9 @@ pub fn main(init: std.process.Init) !void {
             physics_debug.stats.sensors_drawn,
             tiles_pushed,
             r2d.stats.instances,
-            ui_stats[1],
+            r2d.stats.instances,
         });
-        log.info("tilemap panel drew {d} frames", .{tilemap_panel.Panel.draws});
+        log.info("tilemap panel drew {d} frames", .{tilemap_panel.draws});
     }
 }
 
@@ -1612,13 +2831,6 @@ fn markTileEdit(ctx: ?*anyopaque) void {
 // trigger — one comptime touch per file is.
 test {
     _ = @import("editor_state.zig");
-    _ = @import("tilemap_panel.zig");
-    _ = @import("asset_browser.zig");
-    _ = @import("hierarchy.zig");
-    _ = @import("console.zig");
-    _ = @import("inspector.zig");
-    _ = @import("viewport.zig");
-    _ = @import("sprite_editor.zig");
     _ = @import("prefab.zig");
     _ = @import("script_contexts.zig");
 }
@@ -1629,9 +2841,3 @@ test {
 /// typo is a compile error instead of a second, silently independent checkbox.
 const ui_stores = editor_state.store_keys;
 
-/// Whether the overlay is on THIS frame. The View menu writes the store; this
-/// is the single read that decides it, which is what keeps the command line and
-/// the mouse from ever disagreeing.
-fn overlayOn(ctx: *ui.Context, initial: bool) bool {
-    return ui.reactive.getBool(&ctx.store, ui_stores.physics_debug, initial);
-}

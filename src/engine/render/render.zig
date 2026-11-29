@@ -240,6 +240,31 @@ pub const SMAAQuality = enum { Low, Medium, High };
 /// storing one is the classic "works until the next resize" WebGPU bug.
 pub const OverlayFn = *const fn (ctx: ?*anyopaque, pass: ?*anyopaque) void;
 
+/// M14R: the RmlUI draw list, passed by callbacks so `render` never imports
+/// `rmlui` (module boundary) and the null backend stays headless. Layouts are
+/// duplicated here deliberately: they are the C ABI, not RmlUi C++ types.
+pub const UiVertex = extern struct {
+    x: f32, y: f32,
+    r: u8, g: u8, b: u8, a: u8,
+    u: f32, v: f32,
+};
+pub const UiCommand = extern struct {
+    vertex_offset: u32,
+    index_offset: u32,
+    index_count: u32,
+    texture_id: u32,
+    scissor_x: i32, scissor_y: i32, scissor_w: i32, scissor_h: i32,
+    translate_x: f32, translate_y: f32,
+    vertex_count: u32,
+};
+pub const UiDrawSource = struct {
+    ctx: ?*anyopaque = null,
+    command_count: ?*const fn (?*anyopaque) u32 = null,
+    command_data: ?*const fn (?*anyopaque) ?*const anyopaque = null,
+    vertex_count: ?*const fn (?*anyopaque) u32 = null,
+    vertex_data: ?*const fn (?*anyopaque) ?*const anyopaque = null,
+};
+
 /// M7: the pieces of an `Environment` a backend needs, as plain data.
 ///
 /// A POD rather than the ECS component itself: a backend should not have to
@@ -465,6 +490,14 @@ pub const Renderer = struct {
         /// got, or the null backend (CI, tests, the frame budget harness) would
         /// need a second code path for a UI that cannot be drawn anyway.
         overlay: *const fn (ptr: *anyopaque, ctx: ?*anyopaque, draw: OverlayFn) void,
+        /// Installs the RmlUI draw source; null clears it. No-op on null backend.
+        set_ui_source: *const fn (ptr: *anyopaque, source: UiDrawSource) void,
+        /// Registers one RmlUI-generated texture (font atlas) at load/prewarm.
+        create_ui_texture: *const fn (ptr: *anyopaque, id: u32, width: u32, height: u32, pixels: []const u8) void,
+        /// M14R: draws an EditorContext draw list onto the swapchain (Load pass).
+        draw_ui_overlay: *const fn (ptr: *anyopaque, source: UiDrawSource) void,
+        /// M14R: writes a PPM screenshot of the current swapchain frame.
+        capture_frame: *const fn (ptr: *anyopaque, path: [*:0]const u8) void,
     };
 
     pub fn beginFrame(self: Renderer) void {
@@ -525,6 +558,22 @@ pub const Renderer = struct {
     /// UI is not antialiased.
     pub fn drawOverlay(self: Renderer, ctx: ?*anyopaque, draw: OverlayFn) void {
         self.vtable.overlay(self.ptr, ctx, draw);
+    }
+    /// M14R: hand the backend the borrowed RmlUi draw list for this frame.
+    pub fn setUiSource(self: Renderer, source: UiDrawSource) void {
+        self.vtable.set_ui_source(self.ptr, source);
+    }
+    /// M14R: upload an RmlUI texture BEFORE the frame loop. No-op on null.
+    pub fn createUiTexture(self: Renderer, id: u32, width: u32, height: u32, pixels: []const u8) void {
+        self.vtable.create_ui_texture(self.ptr, id, width, height, pixels);
+    }
+    /// M14R: RmlUI editor chrome on top of the resolved frame.
+    pub fn drawUiOverlay(self: Renderer, source: UiDrawSource) void {
+        self.vtable.draw_ui_overlay(self.ptr, source);
+    }
+    /// Optional visual proof of the rendered frame; no-op on the null backend.
+    pub fn captureFrame(self: Renderer, path: [*:0]const u8) void {
+        self.vtable.capture_frame(self.ptr, path);
     }
     /// M7: draws `count` lights from `instances`.
     ///

@@ -315,6 +315,19 @@ pub const VTable = struct {
     createWorld: *const fn (gravity: Gravity) ?*anyopaque,
     destroyWorld: *const fn (ctx: *anyopaque) void,
 
+    /// World-level settings. These are the knobs `project.config [physics]`
+    /// owns. They live on the VTABLE, not on individual bodies: setting every
+    /// body's `gravity_scale` is NOT the same as changing the world's gravity —
+    /// a body created tomorrow would still get the old value. Both setters must
+    /// be safe to call on a live world, because a config reload does exactly
+    /// that, with bodies already asleep in it.
+    setGravity: *const fn (ctx: *anyopaque, gravity: Gravity) void,
+    getGravity: *const fn (ctx: *anyopaque) Gravity,
+    /// Box2D v3 calls this the sub-step count. 1..16; the backend clamps, so a
+    /// malformed config cannot turn a step into a zero-iteration no-op.
+    setSolverIterations: *const fn (ctx: *anyopaque, iterations: u32) void,
+    getSolverIterations: *const fn (ctx: *anyopaque) u32,
+
     createBody: *const fn (ctx: *anyopaque, desc: BodyDesc) ?BodyId,
     destroyBody: *const fn (ctx: *anyopaque, body: BodyId) void,
     setBodyType: *const fn (ctx: *anyopaque, body: BodyId, t: BodyType) void,
@@ -445,6 +458,21 @@ pub const World = struct {
     }
     pub fn stats(self: World) StepStats {
         return self.vtable.stats(self.ctx);
+    }
+
+    /// The world's gravity, changeable while bodies are already in it.
+    pub fn setGravity(self: World, gravity: Gravity) void {
+        self.vtable.setGravity(self.ctx, gravity);
+    }
+    pub fn getGravity(self: World) Gravity {
+        return self.vtable.getGravity(self.ctx);
+    }
+    /// Solver sub-steps per fixed step. Higher is more accurate and slower.
+    pub fn setSolverIterations(self: World, iterations: u32) void {
+        self.vtable.setSolverIterations(self.ctx, iterations);
+    }
+    pub fn getSolverIterations(self: World) u32 {
+        return self.vtable.getSolverIterations(self.ctx);
     }
     /// Casts a segment against whatever the filter allows.
     ///

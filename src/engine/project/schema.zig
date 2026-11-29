@@ -170,9 +170,9 @@ pub const sections: []const Section = &.{
         .tooltip = "The fixed-step solver: gravity, iteration budget, sleep.",
         .fields = &.{
             .{ .name = "gravity", .type = .float, .default = "9.8", .min = -1000, .max = 1000, .tooltip = "Gravity in m/s², +Y down (the engine's convention)." },
-            .{ .name = "solver_iterations", .type = .int, .default = "4", .min = 1, .max = 64, .tooltip = "Box2D sub-steps per world step: quality vs cost in contacts." },
+            .{ .name = "solver_iterations", .type = .int, .default = "4", .min = 1, .max = 16, .tooltip = "Physics sub-steps per fixed step (1..16): quality vs cost in contacts." },
             .{ .name = "time_before_sleep", .type = .float, .default = "0.5", .min = 0, .max = 60, .tooltip = "Seconds a body stays under both thresholds before it sleeps." },
-            .{ .name = "max_physics_steps_per_frame", .type = .int, .default = "4", .min = 1, .max = 16, .tooltip = "Catch-up cap: a stalled frame cannot spiral into a death spiral." },
+            .{ .name = "max_physics_steps_per_frame", .type = .int, .default = "1", .min = 1, .max = 16, .tooltip = "Catch-up cap: a stalled frame cannot spiral into a death spiral." },
             .{ .name = "sleep_threshold_linear", .type = .float, .default = "8", .min = 0, .max = 1000, .tooltip = "Linear velocity under this counts as resting." },
             .{ .name = "sleep_threshold_angular", .type = .float, .default = "8", .min = 0, .max = 1000, .tooltip = "Angular velocity under this counts as resting." },
         },

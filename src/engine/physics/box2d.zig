@@ -59,6 +59,11 @@ const WorldCtx = struct {
 
     /// Bodies asleep after the last step. Cached so `stats()` stays free.
     sleeping_now: u32 = 0,
+
+    /// Box2D v3 takes a SUB-STEP count on `b2World_Step`. The solver has no
+    /// getter for it, so the one copy lives here; every step reads it, which is
+    /// what makes a mid-session config reload affect the very next step.
+    solver_iterations: u32 = 4,
 };
 
 // ── Conversions ──────────────────────────────────────────────────────────────
@@ -141,6 +146,7 @@ fn createWorld(gravity: physics.Gravity) ?*anyopaque {
         .shape_gen = allocator.alloc(u32, shape_cap) catch return null,
         .shape_free = .empty,
         .paused = false,
+        .solver_iterations = 4,
     };
     @memset(w.body_gen, 0);
     @memset(w.shape_gen, 0);
@@ -169,6 +175,39 @@ fn destroyWorld(ctx: *anyopaque) void {
     w.body_free.deinit(allocator);
     w.shape_free.deinit(allocator);
     allocator.destroy(w);
+}
+
+// ── World settings ───────────────────────────────────────────────────────────
+
+/// `project.config [physics].gravity` reaches the world through here. Writing
+/// the solver directly is safe with bodies asleep in it: `b2World_SetGravity`
+/// does not wake them, so a config reload does not turn a settled pile awake
+/// just by restating the same number.
+fn setGravity(ctx: *anyopaque, gravity: physics.Gravity) void {
+    const w: *WorldCtx = @ptrCast(@alignCast(ctx));
+    b2.b2World_SetGravity(w.world, toB2Vec(.{ .x = gravity.x, .y = gravity.y }));
+}
+
+fn getGravity(ctx: *anyopaque) physics.Gravity {
+    const w: *WorldCtx = @ptrCast(@alignCast(ctx));
+    return fromB2VecGravity(b2.b2World_GetGravity(w.world));
+}
+
+fn fromB2VecGravity(v: b2.b2Vec2) physics.Gravity {
+    return .{ .x = v.x, .y = v.y };
+}
+
+fn setSolverIterations(ctx: *anyopaque, iterations: u32) void {
+    const w: *WorldCtx = @ptrCast(@alignCast(ctx));
+    // Box2D itself takes the sub-step count on every `b2World_Step`. Clamp at
+    // the boundary the port promised (1..16) so a typo in project.config is a
+    // slower/faster simulation, never a step that does nothing.
+    w.solver_iterations = std.math.clamp(iterations, 1, 16);
+}
+
+fn getSolverIterations(ctx: *anyopaque) u32 {
+    const w: *WorldCtx = @ptrCast(@alignCast(ctx));
+    return w.solver_iterations;
 }
 
 // ── Bodies ───────────────────────────────────────────────────────────────────
@@ -640,8 +679,10 @@ fn step(ctx: *anyopaque, dt: f32) void {
     //
     // v3.1 takes a SUB-STEP count rather than v2's (velocity, position)
     // iteration pairs. 4 is the upstream default for a 60 Hz step: enough for a
-    // resting stack not to sink, cheap enough for 2k bodies.
-    b2.b2World_Step(w.world, dt, 4);
+    // resting stack not to sink, cheap enough for 2k bodies. It is OUR copy of
+    // the count, not a literal: `project.config [physics]` can retune it at
+    // boot or on a live reload, and the very next step must use the new value.
+    b2.b2World_Step(w.world, dt, @intCast(w.solver_iterations));
     tallySleeping(ctx);
 }
 
@@ -955,6 +996,10 @@ pub const backend_name = "box2d";
 pub const vtable = physics.VTable{
     .createWorld = createWorld,
     .destroyWorld = destroyWorld,
+    .setGravity = setGravity,
+    .getGravity = getGravity,
+    .setSolverIterations = setSolverIterations,
+    .getSolverIterations = getSolverIterations,
     .createBody = createBody,
     .destroyBody = destroyBody,
     .setBodyType = setBodyType,

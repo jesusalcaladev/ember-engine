@@ -81,7 +81,9 @@ test "project.config: the reference document parses field by field" {
     try std.testing.expectEqual(@as(f64, 9.8), cfg.physics.gravity);
     try std.testing.expectEqual(@as(i32, 4), cfg.physics.solver_iterations);
     try std.testing.expectEqual(@as(f64, 0.5), cfg.physics.time_before_sleep);
-    try std.testing.expectEqual(@as(i32, 4), cfg.physics.max_physics_steps_per_frame);
+    // The default is 1, matching the documented anti-death-spiral cap in both
+    // `core.loop.FixedLoop` and `ecs.PhysicsTuning`.
+    try std.testing.expectEqual(@as(i32, 1), cfg.physics.max_physics_steps_per_frame);
     try std.testing.expectEqual(@as(f64, 8.0), cfg.physics.sleep_threshold_linear);
     try std.testing.expectEqual(@as(f64, 8.0), cfg.physics.sleep_threshold_angular);
 

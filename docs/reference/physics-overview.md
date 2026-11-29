@@ -333,6 +333,29 @@ just get slower, and the only way to notice is to watch the numbers.
 
 ---
 
+## Project settings → the solver
+
+`project.config [physics]` and `[layers]` are live, not decorative:
+
+- `gravity` and `solver_iterations` are written to the world through
+  `World.setGravity` / `World.setSolverIterations`. Both are re-applied on a
+  config reload, so a body created afterwards inherits the new values.
+- `max_physics_steps_per_frame` is the **frame loop's** catch-up cap
+  (`core.loop.FixedLoop.max_catchup`). The default is 1 in the config, the
+  driver, `ecs.PhysicsTuning` and the loop — one number, not four. `System.step`
+  is called inside that loop, so capping the driver again would double-count.
+- `layers.names` builds a `collision_layers.Registry` and `default_mask` names
+  the layer a body with no explicit `CollisionLayers` component joins. An
+  explicit component always wins; a missing or misspelled default leaves the
+  body permissive rather than putting it on layer 0.
+
+Box2D v3 has no world-level sleep *time*, and its per-body sleep threshold is a
+speed in m/s (default 0.05), not the engine's 8 units/s plus a separate angular
+threshold. `time_before_sleep` and the two sleep thresholds are therefore
+validated at load and reported at apply time, but deliberately not mapped onto
+the solver: a fake mapping would make a settled pile sleep immediately and look
+like a physics bug.
+
 ## What is not here yet
 
 - **Broadphase exposure.** Box2D has one (SAP over a dynamic tree); the work is
@@ -340,10 +363,11 @@ just get slower, and the only way to notice is to watch the numbers.
 - **Physics on a separate thread.** Real, but it trades the deterministic
   fixed-step contract for multicore, and spec §6 is worth more. Revisit if a
   project profile proves the single thread is the limit.
-- **`.zson` for physics components.** `RigidBody2D` / `Collider2D` hold backend
-  handles, which are runtime state by design; scenes are built from Zig today.
-  The state that *is* serialized — `Transform`, and the `tier` ordinal — covers
-  the determinism hash.
+- **`.zson` for physics *handles*.** `RigidBody2D` / `Collider2D` ARE in the
+  component registry and round-trip through `.zson` — the config fields,
+  `Transform`, and the `tier` ordinal are all serialized. What is deliberately
+  NOT in a scene file is the backend handle (`b2Body*`): a load rebuilds it from
+  the component fields, which is what makes saved scenes backend-independent.
 
 See [open world physics](physics-open-world.md) for the tiering that decides
 which of this subsystem's bodies the solver thinks about at all.

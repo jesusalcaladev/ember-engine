@@ -98,9 +98,9 @@ pub fn keyFromName(name: []const u8) ?i32 {
     return null;
 }
 
-/// A name like `"JOY_A"`: an XInput-style button index. The platform layer
-/// does not poll joysticks yet, so these resolve but are warned about at
-/// `resolve` time — the config is right, the plumbing is not there yet.
+/// A name like `"JOY_A"`: an XInput-style button index. GLFW returns standard
+/// gamepad buttons in the same order, so the resolved index goes straight to
+/// the frame pump with no second lookup.
 pub fn joyButtonFromName(name: []const u8) ?u8 {
     for (joy_names) |entry| {
         if (std.mem.eql(u8, entry.name, name)) return entry.button;
@@ -239,9 +239,8 @@ pub fn resolve(allocator: Allocator, cfg: *const Config) ResolveError!RuntimeCon
         errdefer joy.deinit(alloc);
         for (action.bindings) |name| {
             if (joyButtonFromName(name)) |button| {
-                // The config is right; the platform layer has no joystick
-                // polling yet. Say so once per binding, at boot, not per frame.
-                log.warn("binding {s} for action '{s}': joystick input is not polled yet, ignoring", .{ name, action.name });
+                // GLFW joystick 1 is polled once per frame by platform.Input;
+                // the resolved index IS the XInput button the pump reads.
                 try joy.append(alloc, button);
                 continue;
             }

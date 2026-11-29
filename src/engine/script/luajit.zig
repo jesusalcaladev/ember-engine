@@ -60,6 +60,38 @@ pub const luaL_Reg = extern struct {
     func: ?lua_CFunction,
 };
 
+// ── Lua 5.1 debug API (used by the source-level debugger) ───────────────────
+
+pub const LUA_MASKCALL: c_int = 1 << 0;
+pub const LUA_MASKRET: c_int = 1 << 1;
+pub const LUA_MASKLINE: c_int = 1 << 2;
+pub const LUA_MASKCOUNT: c_int = 1 << 3;
+pub const LUA_HOOKLINE: c_int = 2;
+
+/// The Lua 5.1 / LuaJIT `lua_Debug` record. `short_src` is the truncated source
+/// name Lua keeps for diagnostics; the debugger compares against it directly.
+pub const lua_Debug = extern struct {
+    event: c_int = 0,
+    name: ?[*:0]const u8 = null,
+    namewhat: ?[*:0]const u8 = null,
+    what: ?[*:0]const u8 = null,
+    source: ?[*:0]const u8 = null,
+    currentline: c_int = 0,
+    nups: c_int = 0,
+    linedefined: c_int = 0,
+    lastlinedefined: c_int = 0,
+    short_src: [60]u8 = @splat(0),
+    i_ci: c_int = 0,
+};
+
+pub const lua_Hook = *const fn (?*lua_State, *lua_Debug) callconv(.c) void;
+
+pub extern "c" fn lua_sethook(L: ?*lua_State, func: ?lua_Hook, mask: c_int, count: c_int) c_int;
+pub extern "c" fn lua_getstack(L: ?*lua_State, level: c_int, ar: *lua_Debug) c_int;
+pub extern "c" fn lua_getinfo(L: ?*lua_State, what: [*:0]const u8, ar: *lua_Debug) c_int;
+pub extern "c" fn lua_getlocal(L: ?*lua_State, ar: *const lua_Debug, n: c_int) ?[*:0]const u8;
+pub extern "c" fn lua_getglobal(L: ?*lua_State, name: [*:0]const u8) c_int;
+
 // ── Core state lifecycle ─────────────────────────────────────────────────────
 
 pub extern "c" fn luaL_newstate() ?*lua_State;

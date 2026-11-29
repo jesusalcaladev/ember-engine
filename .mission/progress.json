@@ -1,0 +1,40 @@
+{
+  "version": 2,
+  "tasks": [
+    {
+      "id": 1,
+      "subject": "Make 'zig build test' pass — Hazlo completo por favor ahora mismo el focus es en la UI de para hacer DUX muchooo mejor y trabajar",
+      "status": "completed",
+      "owner": null,
+      "attempts": 2,
+      "lease_until": 0,
+      "last_error": "",
+      "verify": "unit",
+      "started_at": 1795797213261,
+      "finished_at": 1795798598932
+    },
+    {
+      "id": 2,
+      "subject": "Make 'zig build' pass — Hazlo completo por favor ahora mismo el focus es en la UI de para hacer DUX muchooo mejor y trabajar",
+      "status": "completed",
+      "owner": null,
+      "attempts": 0,
+      "lease_until": 0,
+      "last_error": "",
+      "verify": "build",
+      "started_at": 1795797213262,
+      "finished_at": 1795798606058
+    },
+    {
+      "id": 3,
+      "subject": "[improve high] ,src/tools/editor/audio_panel.zig description=`Select.disabled` is paint-only: `ember_ui_begin_combo(..., flags=0)` keep",
+      "status": "completed",
+      "owner": null,
+      "attempts": 0,
+      "lease_until": 0,
+      "last_error": "",
+      "verify": "",
+      "finished_at": 1795798559043
+    }
+  ]
+}

@@ -110,6 +110,13 @@ Every one of these is validated at load, not trusted: a sleep threshold of zero
 means nothing ever sleeps, which looks exactly like "the sleeping code does not
 work", and zero solver iterations is a scene that never settles.
 
+`project.config [layers]` is what actually builds the registry at runtime: its
+`names` become the bits (in order, max 16) and `default_mask` is the layer a
+body without an explicit `CollisionLayers` component joins. The runtime calls
+`physics.System.setLayers` with that table, so the same filter drives contacts,
+`cast_ray`, `line_of_sight` and the editor's overlap queries. An explicit
+component always wins; a bad default name is reported and stays permissive.
+
 ---
 
 ## A worked example

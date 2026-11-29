@@ -1,0 +1,33 @@
+<rml>
+  <head>
+    <style>
+      body { width: 100%; height: 100%; margin: 0; padding: 0;
+             font-family: Inter; pointer-events: none; }
+      .hud { display: block; position: absolute; left: 24px; top: 22px;
+             width: 280px; padding: 14px 16px; background-color: #101820;
+             border-radius: 6px; pointer-events: auto; }
+      .title { display: block; color: #7fd6a0; font-size: 13px; padding-bottom: 6px; }
+      .score { display: block; color: #e6edf6; font-size: 22px; padding-bottom: 9px; }
+      .bar { display: block; width: 240px; height: 12px; background-color: #263040;
+             border-radius: 4px; }
+      .fill { display: block; width: 240px; height: 12px; background-color: #4caf78;
+              border-radius: 4px; }
+      .hint { display: block; color: #93a4bb; font-size: 11px; padding-top: 8px; }
+      button { display: inline-block; margin-top: 10px; padding: 6px 12px;
+               color: #dbe3ef; background-color: #2b3240; border-radius: 4px;
+               pointer-events: auto; }
+      .banner { display: block; position: absolute; right: 24px; top: 22px;
+                color: #93a4bb; font-size: 12px; }
+    </style>
+  </head>
+  <body>
+    <div class="hud">
+      <span class="title">EMBER / IN-GAME UI</span>
+      <span id="score" class="score">SCORE 0000</span>
+      <div class="bar"><div id="hp_fill" class="fill"></div></div>
+      <span id="hint" class="hint">Click the button to take damage</span>
+      <button id="btn_pause">Damage -10</button>
+    </div>
+    <span id="banner" class="banner">GameContext / RmlUI</span>
+  </body>
+</rml>

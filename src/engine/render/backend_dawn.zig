@@ -28,6 +28,7 @@ const assets = @import("assets");
 pub const wgpu = @import("webgpu.zig");
 const platform = @import("platform");
 const log = @import("core").log.scoped("render");
+var ui_log_tick: usize = 0;
 
 const quad_wgsl = @embedFile("shaders/quad.wgsl");
 const light_wgsl = @embedFile("shaders/light.wgsl");
@@ -37,6 +38,7 @@ const post_wgsl = @embedFile("shaders/post.wgsl");
 const lit_wgsl = @embedFile("shaders/lit.wgsl");
 const particle_sim_wgsl = @embedFile("shaders/particle_sim.wgsl");
 const particle_draw_wgsl = @embedFile("shaders/particle_draw.wgsl");
+const ui_wgsl = @embedFile("shaders/ui.wgsl");
 
 // ── M9: the GPU particle pool's measures ────────────────────────────────────
 //
@@ -422,6 +424,22 @@ pub const Backend = struct {
     white_view: wgpu.WGPUTextureView,
     white_bind_group: wgpu.WGPUBindGroup,
 
+    // M14R: RmlUI UI pass. Boot-created only; nothing here is created in a frame.
+    ui_shader: wgpu.WGPUShaderModule,
+    ui_bgl: wgpu.WGPUBindGroupLayout,
+    ui_layout: wgpu.WGPUPipelineLayout,
+    ui_pipeline: wgpu.WGPURenderPipeline,
+    ui_bind_group: wgpu.WGPUBindGroup,
+    ui_uniform: wgpu.WGPUBuffer,
+    /// RmlUi vertex stream, resized only at boot/create time. 64k vertices x 20B
+    /// = 1.28 MB, within one staging upload budget.
+    ui_vertex_buf: wgpu.WGPUBuffer,
+    ui_vertex_capacity: usize = 64 * 1024,
+    ui_source: render.UiDrawSource = .{},
+    ui_textures: [64]?wgpu.WGPUTexture = @splat(null),
+    ui_views: [64]?wgpu.WGPUTextureView = @splat(null),
+    ui_bind_groups: [64]?wgpu.WGPUBindGroup = @splat(null),
+
     /// Uploaded atlases, indexed by the sprite's texture slot.
     atlases: std.ArrayList(?AtlasTexture) = .empty,
     atlas_allocator: std.mem.Allocator,
@@ -465,6 +483,11 @@ pub const Backend = struct {
     quads_drawn: u64 = 0,
     sprites_drawn: u64 = 0,
     present_mode: c_uint = wgpu.PresentMode_Fifo,
+    /// Which non-Fifo modes the surface offered at creation. Kept so a live
+    /// `[display].vsync` edit can reconfigure WITHOUT re-querying capabilities
+    /// (which may allocate/free the modes array — forbidden inside a frame).
+    have_immediate: bool = false,
+    have_mailbox: bool = false,
     /// Scene pass state (beginScene → drawSprites → endScene).
     scene_active: bool = false,
     /// M9: the camera's look-at point, world units, published to the post pass's
@@ -549,6 +572,10 @@ pub const Backend = struct {
         .updateImageInAtlas = updateImageInAtlas,
         .refreshAtlas = refreshAtlas,
         .overlay = drawOverlay,
+        .set_ui_source = setUiSource,
+        .create_ui_texture = createUiTexture,
+        .draw_ui_overlay = drawUiOverlay,
+        .capture_frame = captureFrame,
     };
 
     pub fn renderer(self: *Backend) render.Renderer {
@@ -608,6 +635,24 @@ pub const Backend = struct {
     /// second one that might disagree.
     pub fn gpuDevice(self: *Backend) wgpu.WGPUDevice {
         return self.device;
+    }
+
+    /// Applies a live `[display].vsync` change by reconfiguring the surface.
+    /// Called from the config-apply path, OUTSIDE the frame guard: a
+    /// reconfiguration replaces GPU objects and is not legal mid-frame.
+    pub fn setVsync(self: *Backend, enabled: bool) void {
+        if (enabled) {
+            self.present_mode = wgpu.PresentMode_Fifo;
+        } else if (self.have_immediate) {
+            self.present_mode = wgpu.PresentMode_Immediate;
+        } else if (self.have_mailbox) {
+            self.present_mode = wgpu.PresentMode_Mailbox;
+        } else {
+            log.warn("vsync off requested, but the surface only supports Fifo; keeping Fifo", .{});
+            return;
+        }
+        self.configureSurface();
+        self.stats_data.present_mode = self.present_mode;
     }
 
     /// The swapchain's texture format, as the raw `WGPUTextureFormat` value.
@@ -910,6 +955,98 @@ pub const Backend = struct {
             .{ .binding = 1, .textureView = white_view },
             .{ .binding = 2, .sampler = @ptrCast(sampler) },
         }, "sprite.white");
+        resources_created += 1;
+
+        // ── M14R: RmlUI UI pass resources (boot-time only) ─────────────────
+        const ui_shader = try createShader(device, ui_wgsl, "ui.wgsl");
+        resources_created += 1;
+        const ui_bgl = try createBindGroupLayout(device, &[_]wgpu.BindGroupLayoutEntry{
+            .{
+                .binding = 0,
+                .visibility = wgpu.ShaderStage_Vertex | wgpu.ShaderStage_Fragment,
+                .buffer_type = wgpu.BufferBindingType_Uniform,
+                .buffer_minBindingSize = 8,
+            },
+            .{
+                .binding = 1,
+                .visibility = wgpu.ShaderStage_Fragment,
+                .texture_sampleType = wgpu.TextureSampleType_Float,
+                .texture_viewDimension = wgpu.TextureViewDimension_2D,
+            },
+            .{
+                .binding = 2,
+                .visibility = wgpu.ShaderStage_Fragment,
+                .sampler_type = wgpu.SamplerBindingType_Filtering,
+            },
+        }, "ui.bindings");
+        resources_created += 1;
+        const ui_layout = try createPipelineLayout(device, &.{ui_bgl}, "ui.layout");
+        resources_created += 1;
+        // 8 bytes: vec2f target size. Writes happen at load/resize, not in frame.
+        const ui_uniform = wgpu.wgpuDeviceCreateBuffer(device, &.{
+            .label = wgpu.StringView.from("ui.uniform"),
+            .usage = wgpu.BufferUsage_Uniform | wgpu.BufferUsage_CopyDst,
+            .size = 16,
+        }) orelse return error.BufferCreationFailed;
+        resources_created += 1;
+        wgpu.wgpuQueueWriteBuffer(queue, ui_uniform, 0, &[_]f32{
+            @floatFromInt(width), @floatFromInt(height), 0, 0,
+        }, 16);
+        const ui_vertex_capacity: usize = 64 * 1024;
+        const ui_vertex_buf = wgpu.wgpuDeviceCreateBuffer(device, &.{
+            .label = wgpu.StringView.from("ui.vertices"),
+            .usage = wgpu.BufferUsage_Vertex | wgpu.BufferUsage_CopyDst,
+            .size = ui_vertex_capacity * @sizeOf(render.UiVertex),
+        }) orelse return error.BufferCreationFailed;
+        resources_created += 1;
+        const ui_bind_group = try createBindGroup(device, ui_bgl, &[_]wgpu.BindGroupEntry{
+            .{ .binding = 0, .buffer = ui_uniform, .offset = 0, .size = 16 },
+            .{ .binding = 1, .textureView = white_view },
+            .{ .binding = 2, .sampler = @ptrCast(sampler) },
+        }, "ui.bind");
+        resources_created += 1;
+
+        // RmlUi Vertex: position f32x2, premultiplied colour unorm8x4, uv f32x2.
+        const ui_attrs = [_]wgpu.VertexAttribute{
+            .{ .format = wgpu.VertexFormat_Float32x2, .offset = 0, .shaderLocation = 0 },
+            .{ .format = wgpu.VertexFormat_Unorm8x4, .offset = 8, .shaderLocation = 1 },
+            .{ .format = wgpu.VertexFormat_Float32x2, .offset = 12, .shaderLocation = 2 },
+        };
+        const ui_vlayout = [_]wgpu.VertexBufferLayout{.{
+            .stepMode = wgpu.VertexStepMode_Vertex,
+            .arrayStride = 20,
+            .attributeCount = ui_attrs.len,
+            .attributes = &ui_attrs,
+        }};
+        const ui_blend = wgpu.BlendState{
+            .color = .{
+                .srcFactor = wgpu.BlendFactor_One,
+                .dstFactor = wgpu.BlendFactor_OneMinusSrcAlpha,
+                .operation = wgpu.BlendOperation_Add,
+            },
+            .alpha = .{
+                .srcFactor = wgpu.BlendFactor_One,
+                .dstFactor = wgpu.BlendFactor_OneMinusSrcAlpha,
+                .operation = wgpu.BlendOperation_Add,
+            },
+        };
+        const ui_target = [_]wgpu.ColorTargetState{.{ .format = format, .blend = @ptrCast(&ui_blend) }};
+        const ui_fragment = wgpu.FragmentState{
+            .module = ui_shader,
+            .entryPoint = wgpu.StringView.from("fs_main"),
+            .targetCount = 1,
+            .targets = &ui_target,
+        };
+        const ui_pipeline = wgpu.wgpuDeviceCreateRenderPipeline(device, &.{
+            .label = wgpu.StringView.from("ui.rml"),
+            .layout = ui_layout,
+            .primitive_topology = wgpu.PrimitiveTopology_TriangleList,
+            .vertex_module = ui_shader,
+            .vertex_entryPoint = wgpu.StringView.from("vs_main"),
+            .vertex_bufferCount = 1,
+            .vertex_buffers = @ptrCast(&ui_vlayout),
+            .fragment = &ui_fragment,
+        }) orelse return error.PipelineCreationFailed;
         resources_created += 1;
 
         // ── M9: the GPU particle resources ─────────────────────────────────
@@ -1784,6 +1921,14 @@ pub const Backend = struct {
             .white_tex = white_tex,
             .white_view = white_view,
             .white_bind_group = white_bind_group,
+            .ui_shader = ui_shader,
+            .ui_bgl = ui_bgl,
+            .ui_layout = ui_layout,
+            .ui_pipeline = ui_pipeline,
+            .ui_bind_group = ui_bind_group,
+            .ui_uniform = ui_uniform,
+            .ui_vertex_buf = ui_vertex_buf,
+            .ui_vertex_capacity = ui_vertex_capacity,
             .atlases = .empty,
             .atlas_allocator = allocator,
             .atlas_managers = .empty,
@@ -1817,6 +1962,8 @@ pub const Backend = struct {
             .smaa_quality = options.smaa_quality,
             .smaa_enabled = options.smaa,
             .present_mode = present_mode,
+            .have_immediate = have_immediate,
+            .have_mailbox = have_mailbox,
             .timestamps = timestamps and query_set_made != null,
             .query_set = query_set_made,
             .slots = slots,
@@ -1924,7 +2071,7 @@ pub const Backend = struct {
         wgpu.wgpuSurfaceConfigure(self.surface, &.{
             .device = self.device,
             .format = self.format,
-            .usage = wgpu.TextureUsage_RenderAttachment,
+            .usage = wgpu.TextureUsage_RenderAttachment | wgpu.TextureUsage_CopySrc,
             .width = self.width,
             .height = self.height,
             .presentMode = self.present_mode,
@@ -2154,6 +2301,14 @@ pub const Backend = struct {
         self.width = w;
         self.height = h;
         self.configureSurface();
+        // The UI pass maps RmlUi TARGET PIXELS to clip space with this uniform.
+        // Leaving it at the boot size scales the entire editor chrome after a
+        // window resize — the panels drift inward and the docks stop lining
+        // up with the scene rectangle. Resize is outside the frame, so the
+        // one 16-byte write belongs here.
+        wgpu.wgpuQueueWriteBuffer(self.queue, self.ui_uniform, 0, &[_]f32{
+            @floatFromInt(w), @floatFromInt(h), 0, 0,
+        }, 16);
         // The offscreen target does not survive a resize. It is NOT recreated
         // here: `createOffscreenTarget` is the single owner and it replaces
         // the previous target. Doing both (as an earlier version did) meant
@@ -2311,7 +2466,7 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
         // it lets the scene pass do early-Z (overdraw rule).
         o.depth = wgpu.wgpuDeviceCreateTexture(self.device, &.{
             .label = wgpu.StringView.from("offscreen.depth"),
-            .usage = wgpu.TextureUsage_RenderAttachment,
+            .usage = wgpu.TextureUsage_RenderAttachment | wgpu.TextureUsage_CopySrc,
             .dimension = wgpu.TextureDimension_2D,
             .size = .{ .width = w, .height = h },
             .format = wgpu.TextureFormat_Depth24PlusStencil8,
@@ -2812,6 +2967,237 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
         self.stats_data.upload_bytes += LightUniformBytes;
     }
 
+    /// M14R: consumes the borrowed RmlUi draw list. Load pass on the current
+    /// scene view, one scissor + non-indexed draw per command. No GPU objects
+    /// are created here: the buffer and pipeline exist since boot.
+    fn createUiTexture(ptr: *anyopaque, id: u32, width: u32, height: u32, pixels: []const u8) void {
+        const self: *Backend = @ptrCast(@alignCast(ptr));
+        if (id == 0 or id >= self.ui_bind_groups.len or width == 0 or height == 0) return;
+        const texture = wgpu.wgpuDeviceCreateTexture(self.device, &.{
+            .label = wgpu.StringView.from("ui.font.atlas"),
+            .usage = wgpu.TextureUsage_TextureBinding | wgpu.TextureUsage_CopyDst,
+            .dimension = wgpu.TextureDimension_2D,
+            .size = .{ .width = width, .height = height },
+            .format = wgpu.TextureFormat_RGBA8Unorm,
+        }) orelse return;
+        const dst = wgpu.TexelCopyTextureInfo{ .texture = texture };
+        const layout = wgpu.TexelCopyBufferLayout{
+            .bytesPerRow = width * 4,
+            .rowsPerImage = height,
+        };
+        const size = wgpu.Extent3D{ .width = width, .height = height };
+        wgpu.wgpuQueueWriteTexture(self.queue, &dst, pixels.ptr, pixels.len, &layout, &size);
+        const view = wgpu.wgpuTextureCreateView(texture, null) orelse {
+            wgpu.wgpuTextureRelease(texture);
+            return;
+        };
+        const bind = wgpu.wgpuDeviceCreateBindGroup(self.device, &.{
+            .label = wgpu.StringView.from("ui.font.bind"),
+            .layout = self.ui_bgl,
+            .entryCount = 3,
+            .entries = @ptrCast(&[_]wgpu.BindGroupEntry{
+                .{ .binding = 0, .buffer = self.ui_uniform, .offset = 0, .size = 16 },
+                .{ .binding = 1, .textureView = view },
+                .{ .binding = 2, .sampler = @ptrCast(self.sampler) },
+            }),
+        }) orelse {
+            wgpu.wgpuTextureViewRelease(view);
+            wgpu.wgpuTextureRelease(texture);
+            return;
+        };
+        self.ui_textures[id] = texture;
+        self.ui_views[id] = view;
+        self.ui_bind_groups[id] = bind;
+    }
+
+fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopaque) callconv(.c) void {}
+
+    /// Debug/verification only: reads the swapchain back into a PPM file.
+    /// Not part of the frame path; callers invoke it from a CLI flag.
+    fn captureFrame(ptr: *anyopaque, path: [*:0]const u8) void {
+        log.info("frame capture begin: {s}", .{std.mem.span(path)});
+        const self: *Backend = @ptrCast(@alignCast(ptr));
+        const texture = self.surface_texture orelse {
+            log.warn("frame capture: no surface texture", .{});
+            return;
+        };
+        const width = self.width;
+        const height = self.height;
+        if (width == 0 or height == 0) {
+            log.warn("frame capture: zero dimensions", .{});
+            return;
+        }
+        const bpr: usize = (@as(usize, width) * 4 + 255) & ~@as(usize, 255);
+        const buf = wgpu.wgpuDeviceCreateBuffer(self.device, &.{
+            .label = wgpu.StringView.from("frame.capture"),
+            .usage = wgpu.BufferUsage_CopyDst | wgpu.BufferUsage_MapRead,
+            .size = bpr * height,
+        }) orelse return;
+        defer wgpu.wgpuBufferRelease(buf);
+
+        const encoder = wgpu.wgpuDeviceCreateCommandEncoder(self.device, null) orelse return;
+        defer wgpu.wgpuCommandEncoderRelease(encoder);
+        const src = wgpu.TexelCopyTextureInfo{ .texture = texture };
+        const dst = wgpu.TexelCopyBufferInfo{
+            .layout = .{ .bytesPerRow = @intCast(bpr), .rowsPerImage = height },
+            .buffer = buf,
+        };
+        const extent = wgpu.Extent3D{ .width = width, .height = height };
+        wgpu.wgpuCommandEncoderCopyTextureToBuffer(encoder, &src, &dst, &extent);
+        const cmd = wgpu.wgpuCommandEncoderFinish(encoder, null) orelse return;
+        defer wgpu.wgpuCommandBufferRelease(cmd);
+        wgpu.wgpuQueueSubmit(self.queue, 1, @ptrCast(&cmd));
+
+        const future = wgpu.wgpuBufferMapAsync(buf, wgpu.MapMode_Read, 0, bpr * height, .{
+            .mode = wgpu.CallbackMode_WaitAnyOnly,
+            .callback = captureMapCallback,
+        });
+        var wait = [_]wgpu.FutureWaitInfo{.{ .future = future }};
+        if (wgpu.wgpuInstanceWaitAny(self.instance, 1, &wait, 1_000_000_000) != wgpu.WaitStatus_Success) {
+            log.warn("frame capture: map wait timed out", .{});
+            return;
+        }
+        const mapped = wgpu.wgpuBufferGetConstMappedRange(buf, 0, bpr * height) orelse return;
+        defer wgpu.wgpuBufferUnmap(buf);
+
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var file = std.Io.Dir.cwd().createFile(io, std.mem.span(path), .{}) catch |err| {
+            log.err("frame capture open failed: {s}", .{@errorName(err)});
+            return;
+        };
+        defer file.close(io);
+        var header: [64]u8 = undefined;
+        const head = std.fmt.bufPrint(&header, "P6\n{d} {d}\n255\n", .{ width, height }) catch return;
+        std.Io.File.writeStreamingAll(file, io, head) catch |err| {
+            log.err("frame capture header write failed: {s}", .{@errorName(err)});
+            return;
+        };
+        const bytes: [*]const u8 = @ptrCast(mapped);
+        var y: usize = 0;
+        while (y < height) : (y += 1) {
+            // BGRA8 swapchain -> RGB for the PPM reader.
+            const row = bytes[y * bpr ..][0 .. width * 4];
+            var rgb: [3 * 8192]u8 = undefined;
+            if (width * 3 > rgb.len) return;
+            var x: usize = 0;
+            while (x < width) : (x += 1) {
+                const src_i = x * 4;
+                const dst_i = x * 3;
+                rgb[dst_i] = row[src_i + 2];
+                rgb[dst_i + 1] = row[src_i + 1];
+                rgb[dst_i + 2] = row[src_i];
+            }
+            std.Io.File.writeStreamingAll(file, io, rgb[0 .. width * 3]) catch |err| {
+                log.err("frame capture write failed: {s}", .{@errorName(err)});
+                return;
+            };
+        }
+        std.Io.File.sync(file, io) catch |err| {
+            log.err("frame capture sync failed: {s}", .{@errorName(err)});
+        };
+        log.info("frame capture wrote {s} ({d}x{d})", .{ std.mem.span(path), width, height });
+    }
+
+    fn drawUiOverlay(ptr: *anyopaque, source: render.UiDrawSource) void {
+        const self: *Backend = @ptrCast(@alignCast(ptr));
+        self.ui_source = source;
+        const texture = self.surface_texture orelse return;
+        const view = wgpu.wgpuTextureCreateView(texture, null) orelse return;
+        defer wgpu.wgpuTextureViewRelease(view);
+        const encoder = wgpu.wgpuDeviceCreateCommandEncoder(self.device, null) orelse return;
+        defer wgpu.wgpuCommandEncoderRelease(encoder);
+        self.drawUi(encoder, view);
+        const cmd = wgpu.wgpuCommandEncoderFinish(encoder, null) orelse return;
+        defer wgpu.wgpuCommandBufferRelease(cmd);
+        wgpu.wgpuQueueSubmit(self.queue, 1, @ptrCast(&cmd));
+    }
+
+    fn setUiSource(ptr: *anyopaque, source: render.UiDrawSource) void {
+        const self: *Backend = @ptrCast(@alignCast(ptr));
+        self.ui_source = source;
+    }
+
+    fn drawUi(self: *Backend, encoder: wgpu.WGPUCommandEncoder, view: wgpu.WGPUTextureView) void {
+        const src = &self.ui_source;
+        const count_fn = src.command_count orelse return;
+        const data_fn = src.command_data orelse return;
+        const vcount_fn = src.vertex_count orelse return;
+        const vdata_fn = src.vertex_data orelse return;
+        const count = count_fn(src.ctx);
+        if (count == 0) return;
+        const raw_cmds = data_fn(src.ctx) orelse return;
+        const cmds: [*]const render.UiCommand = @ptrCast(@alignCast(raw_cmds));
+        const raw_vertices = vdata_fn(src.ctx) orelse return;
+        const vertex_count = vcount_fn(src.ctx);
+        if (vertex_count == 0 or vertex_count > self.ui_vertex_capacity) return;
+        const vertices: [*]const render.UiVertex = @ptrCast(@alignCast(raw_vertices));
+
+        // One bounded upload, no allocation; the buffer was sized at boot.
+        wgpu.wgpuQueueWriteBuffer(
+            self.queue, self.ui_vertex_buf, 0,
+            @ptrCast(vertices), vertex_count * @sizeOf(render.UiVertex),
+        );
+
+        const attachment = wgpu.RenderPassColorAttachment{
+            .view = view,
+            .loadOp = wgpu.LoadOp_Load,
+            .storeOp = wgpu.StoreOp_Store,
+            .clearValue = .{ .r = 0, .g = 0, .b = 0, .a = 0 },
+        };
+        var pass_desc = wgpu.RenderPassDescriptor{
+            .colorAttachmentCount = 1,
+            .colorAttachments = @ptrCast(&attachment),
+        };
+        const pass = wgpu.wgpuCommandEncoderBeginRenderPass(encoder, &pass_desc) orelse return;
+        wgpu.wgpuRenderPassEncoderSetPipeline(pass, self.ui_pipeline);
+        // Per-draw atlas: font glyphs and images get their own bind group;
+        // untextured geometry uses the boot-time white texture.
+        var last_bind: ?wgpu.WGPUBindGroup = null;
+        wgpu.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, self.ui_vertex_buf, 0, vertex_count * @sizeOf(render.UiVertex));
+
+        ui_log_tick += 1;
+        if (ui_log_tick % 30 == 0) {
+            log.info("ui pass: {d} cmds, {d} verts, first scissor {d},{d} {d}x{d}, target {d}x{d}", .{
+                count, vertex_count, cmds[0].scissor_x, cmds[0].scissor_y,
+                cmds[0].scissor_w, cmds[0].scissor_h, self.width, self.height,
+            });
+        }
+        for (cmds[0..count]) |cmd| {
+            if (cmd.vertex_count == 0) continue;
+            // A zero-sized scissor means "no scissor" in RmlUi; draw full target.
+            if (cmd.scissor_w > 0 and cmd.scissor_h > 0) {
+                // RmlUi's context can be a frame behind a window resize; a
+                // scissor outside the render target invalidates the whole
+                // command buffer (and blanks the frame), so clamp here.
+                const sx: i32 = @min(@max(cmd.scissor_x, 0), @as(i32, @intCast(self.width)));
+                const sy: i32 = @min(@max(cmd.scissor_y, 0), @as(i32, @intCast(self.height)));
+                const sw: i32 = @min(cmd.scissor_w, @as(i32, @intCast(self.width)) - sx);
+                const sh: i32 = @min(cmd.scissor_h, @as(i32, @intCast(self.height)) - sy);
+                if (sw > 0 and sh > 0) {
+                    wgpu.wgpuRenderPassEncoderSetScissorRect(
+                        pass,
+                        @intCast(sx), @intCast(sy), @intCast(sw), @intCast(sh),
+                    );
+                }
+            }
+            const bind = if (cmd.texture_id < self.ui_bind_groups.len)
+                (self.ui_bind_groups[cmd.texture_id] orelse self.ui_bind_group)
+            else
+                self.ui_bind_group;
+            if (last_bind == null or last_bind.? != bind) {
+                wgpu.wgpuRenderPassEncoderSetBindGroup(pass, 0, bind, 0, null);
+                last_bind = bind;
+            }
+            wgpu.wgpuRenderPassEncoderDraw(
+                pass, cmd.vertex_count, 1, cmd.vertex_offset, 0,
+            );
+        }
+        wgpu.wgpuRenderPassEncoderEnd(pass);
+        wgpu.wgpuRenderPassEncoderRelease(pass);
+        self.stats_data.draw_calls += count;
+        self.stats_data.render_passes += 1;
+    }
+
     fn endScene(ptr: *anyopaque, enable_smaa: bool, smaa_quality: render.SMAAQuality) void {
         const self: *Backend = @ptrCast(@alignCast(ptr));
         const o = self.scene_target orelse return;
@@ -2840,6 +3226,10 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
             (self.runPost(encoder, o) orelse o.lit_view.?)
         else
             o.lit_view.?;
+
+        // M14R: UI after post (so fog/bloom do not touch it), before SMAA so
+        // text gets the same edge treatment as the rest of the frame.
+        self.drawUi(encoder, source_view);
 
         if (enable_smaa and self.smaa_enabled) {
             self.runSmaa(encoder, o, surface_view, &texture, source_view);
@@ -3972,6 +4362,17 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
         wgpu.wgpuBufferRelease(self.particle_params_buf);
         wgpu.wgpuBufferRelease(self.particle_sim_uniform_buf);
         wgpu.wgpuSamplerRelease(self.sampler);
+        // M14R: RmlUI UI pass, everything created at boot.
+        wgpu.wgpuRenderPipelineRelease(self.ui_pipeline);
+        wgpu.wgpuPipelineLayoutRelease(self.ui_layout);
+        wgpu.wgpuBindGroupRelease(self.ui_bind_group);
+        wgpu.wgpuBindGroupLayoutRelease(self.ui_bgl);
+        wgpu.wgpuBufferRelease(self.ui_uniform);
+        wgpu.wgpuBufferRelease(self.ui_vertex_buf);
+        for (&self.ui_bind_groups) |*bind| if (bind.*) |b| wgpu.wgpuBindGroupRelease(b);
+        for (&self.ui_views) |*view| if (view.*) |v| wgpu.wgpuTextureViewRelease(v);
+        for (&self.ui_textures) |*tex| if (tex.*) |t| wgpu.wgpuTextureRelease(t);
+        wgpu.wgpuShaderModuleRelease(self.ui_shader);
         // M2 SMAA
         wgpu.wgpuRenderPipelineRelease(self.smaa_pipeline_edge);
         wgpu.wgpuRenderPipelineRelease(self.smaa_pipeline_weights);

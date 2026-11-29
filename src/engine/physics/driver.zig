@@ -102,6 +102,10 @@ pub const null_backend = struct {
     pub var angular_damping_sets: u32 = 0;
     pub var fixed_rotation_sets: u32 = 0;
     pub var bullet_sets: u32 = 0;
+    /// World-level settings, for the same reason as the body options above:
+    /// a test must be able to see that a config apply actually crossed the port.
+    pub var gravity: physics.Gravity = .{};
+    pub var solver_iterations: u32 = 4;
 
     fn createWorld(g: physics.Gravity) ?*anyopaque {
         _ = g;
@@ -149,6 +153,22 @@ pub const null_backend = struct {
         _ = ctx;
         _ = id;
         _ = scale;
+    }
+    fn nopSetGravity(ctx: *anyopaque, g: physics.Gravity) void {
+        _ = ctx;
+        gravity = g;
+    }
+    fn nopGetGravity(ctx: *anyopaque) physics.Gravity {
+        _ = ctx;
+        return gravity;
+    }
+    fn nopSetSolverIterations(ctx: *anyopaque, n: u32) void {
+        _ = ctx;
+        solver_iterations = n;
+    }
+    fn nopGetSolverIterations(ctx: *anyopaque) u32 {
+        _ = ctx;
+        return solver_iterations;
     }
     fn nopAwake(ctx: *anyopaque, id: physics.BodyId, awake: bool) void {
         _ = ctx;
@@ -356,6 +376,10 @@ fn nopOverlapCircle(
     pub const vtable = physics.VTable{
         .createWorld = createWorld,
         .destroyWorld = destroyWorld,
+        .setGravity = nopSetGravity,
+        .getGravity = nopGetGravity,
+        .setSolverIterations = nopSetSolverIterations,
+        .getSolverIterations = nopGetSolverIterations,
         .createBody = nopBody,
         .destroyBody = nopBodyId,
         .setBodyType = nopBodyType,

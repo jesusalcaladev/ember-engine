@@ -380,6 +380,19 @@ actor.set_rotation(self, actor.angle_to(self, other))  -- face the player
 
 Action-based input queries. Input actions are named strings defined by the game.
 
+The names come from `project.config [input_map]` (or the three built-in actions
+`move_left`, `move_right`, `jump`). Device names such as `"KEY_A"` and `JOY_A`
+are resolved once at boot and on every config reload; the frame pump ORs all
+bound keys AND gamepad buttons into one action's held/edge state BEFORE any
+script updates, so these queries see the same frame's input as the simulation.
+Gamepad 1 is polled every frame, including button edges. Unknown actions are
+inert, never errors.
+
+An edge belongs to ONE fixed step: when a frame runs several catch-up steps,
+only the first sees `is_action_pressed`. The edge is re-asserted for the
+variable-step `update` afterwards, so both callback kinds agree on what a press
+means. Without this, one keypress on a hitch frame could fire a jump twice.
+
 ### `input.is_action_pressed(name)`
 
 | | |

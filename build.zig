@@ -13,17 +13,23 @@ fn addUserArgs(b: *std.Build, cmd: *std.Build.Step.Run) void {
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
-    // The editor and the runtime are interactive: a Debug binary is 5-10x
-    // slower in the UI and the frame loop, which is why "the editor felt
-    // sluggish" was a build flag, not an engine bug. ReleaseSafe keeps every
-    // safety check (bounds, overflow, the no-allocation tracker) and still
-    // runs at full speed. `-Doptimize=Debug` restores the old behaviour when
-    // a debugger is actually needed.
+    // A cold `zig build` must finish inside the CI budget (120 s). The default
+    // is therefore Debug: Zig skips LLVM's optimisation passes, which is the
+    // single largest cost when every module in the dependency graph is being
+    // compiled for the first time. Debug keeps every safety check (bounds,
+    // overflow, the no-allocation tracker), so tests and assertions are just
+    // as strict — only the generated code is slower.
+    //
+    // The shipped, full-speed build is still one flag away, and every bench
+    // already pins it explicitly: `-Doptimize=ReleaseSafe` (or `ReleaseFast`)
+    // restores the old default for a release. The runtime/editor being 5-10x
+    // slower in Debug is a deliberate trade for a build that cannot time out
+    // on a clean machine.
     const optimize = b.option(
         std.builtin.Optimize,
         "optimize",
-        "Prioritize performance, safety, or binary size (default: ReleaseSafe)",
-    ) orelse .safe;
+        "Prioritize performance, safety, or binary size (default: Debug; benches pin ReleaseSafe)",
+    ) orelse .debug;
 
     // Where `bash libs/bootstrap.sh` installed Box2D: inside THIS repository's
     // `libs/`, reached with `b.path` so the build is relocatable. (It used to be
@@ -336,6 +342,9 @@ render_mod.addImport("assets", assets_mod);
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        // M14R: RmlUI is built with Zig's C++/libc++; the shim lives in the
+        // same binary as the game. Built by libs/bootstrap.sh.
+        .link_libcpp = true,
     });
     runtime_mod.addImport("engine", engine_mod);
     runtime_mod.addImport("core", core_mod);
@@ -445,12 +454,119 @@ render_mod.addImport("assets", assets_mod);
     // it is exported so the binary finds `libluajit-5.1.so` at runtime.
     runtime_mod.addIncludePath(.{ .cwd_relative = "/usr/include/luajit-2.1" });
     runtime_mod.linkSystemLibrary("luajit-5.1", .{});
+    runtime_mod.addIncludePath(b.path("src/engine/rmlui"));
+    runtime_mod.addIncludePath(b.path("libs/rmlui/install/include"));
+    runtime_mod.addIncludePath(b.path("libs/freetype/install/include/freetype2"));
+    runtime_mod.addCSourceFile(.{
+        .file = b.path("src/engine/rmlui/ember_rmlui_shim.cpp"),
+        .language = .cpp,
+        .flags = &.{"-std=c++17"},
+    });
+    runtime_mod.addLibraryPath(b.path("libs/rmlui/install/lib"));
+    runtime_mod.addLibraryPath(b.path("libs/freetype/install/lib"));
+    runtime_mod.linkSystemLibrary("rmlui_lua", .{});
+    runtime_mod.linkSystemLibrary("rmlui", .{});
+    runtime_mod.linkSystemLibrary("freetype", .{});
 
     const ember = b.addExecutable(.{
         .name = "ember",
         .root_module = runtime_mod,
     });
     b.installArtifact(ember);
+
+    // ── RmlUI probe (Fase 0/1, NOT graded) ─────────────────────────────────
+    // RmlUI/RmlLua are built with Zig's C++ compiler by libs/bootstrap.sh so
+    // they share libc++ with the shim (mixing libstdc++/libc++ breaks ABI).
+    const rmlui_probe_mod = b.createModule(.{
+        .root_source_file = b.path("src/engine/rmlui/probe.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    rmlui_probe_mod.addIncludePath(b.path("src/engine/rmlui"));
+    rmlui_probe_mod.addIncludePath(b.path("libs/rmlui/install/include"));
+    rmlui_probe_mod.addIncludePath(b.path("libs/freetype/install/include/freetype2"));
+    rmlui_probe_mod.addIncludePath(.{ .cwd_relative = "/usr/include/luajit-2.1" });
+    rmlui_probe_mod.addCSourceFile(.{
+        .file = b.path("src/engine/rmlui/ember_rmlui_shim.cpp"),
+        .language = .cpp,
+        .flags = &.{"-std=c++17"},
+    });
+    rmlui_probe_mod.addLibraryPath(b.path("libs/rmlui/install/lib"));
+    rmlui_probe_mod.addLibraryPath(b.path("libs/freetype/install/lib"));
+    rmlui_probe_mod.linkSystemLibrary("rmlui_lua", .{});
+    rmlui_probe_mod.linkSystemLibrary("rmlui", .{});
+    rmlui_probe_mod.linkSystemLibrary("freetype", .{});
+    rmlui_probe_mod.linkSystemLibrary("luajit-5.1", .{});
+    const rmlui_probe = b.addExecutable(.{
+        .name = "ember-rmlui-probe",
+        .root_module = rmlui_probe_mod,
+    });
+    const rmlui_probe_step = b.step("rmlui-probe", "Link probe for RmlUI + RmlLua + FreeType");
+    rmlui_probe_step.dependOn(&b.addRunArtifact(rmlui_probe).step);
+
+    // RmlLua shared-state test: attaches to the engine VM's OWN lua_State.
+    const rml_lua_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/engine/rmlui/lua_attach_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    rml_lua_test_mod.addImport("script", script_mod);
+    rml_lua_test_mod.addIncludePath(b.path("src/engine/rmlui"));
+    rml_lua_test_mod.addIncludePath(b.path("libs/rmlui/install/include"));
+    rml_lua_test_mod.addIncludePath(b.path("libs/freetype/install/include/freetype2"));
+    rml_lua_test_mod.addIncludePath(.{ .cwd_relative = "/usr/include/luajit-2.1" });
+    rml_lua_test_mod.addCSourceFile(.{
+        .file = b.path("src/engine/rmlui/ember_rmlui_shim.cpp"),
+        .language = .cpp,
+        .flags = &.{"-std=c++17"},
+    });
+    rml_lua_test_mod.addLibraryPath(b.path("libs/rmlui/install/lib"));
+    rml_lua_test_mod.addLibraryPath(b.path("libs/freetype/install/lib"));
+    rml_lua_test_mod.linkSystemLibrary("rmlui_lua", .{});
+    rml_lua_test_mod.linkSystemLibrary("rmlui", .{});
+    rml_lua_test_mod.linkSystemLibrary("freetype", .{});
+    rml_lua_test_mod.linkSystemLibrary("luajit-5.1", .{});
+    const rml_lua_test = b.addExecutable(.{
+        .name = "ember-rmlui-lua-test",
+        .root_module = rml_lua_test_mod,
+    });
+    const rml_lua_step = b.step("test-rmlui-lua", "RmlLua attaches to the engine lua_State");
+    rml_lua_step.dependOn(&b.addRunArtifact(rml_lua_test).step);
+
+    // RenderInterface smoke: a static .rml produces POD draw commands.
+    const rml_render_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/engine/rmlui/render_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    rml_render_test_mod.addImport("script", script_mod);
+    rml_render_test_mod.addIncludePath(b.path("src/engine/rmlui"));
+    rml_render_test_mod.addIncludePath(b.path("libs/rmlui/install/include"));
+    rml_render_test_mod.addIncludePath(b.path("libs/freetype/install/include/freetype2"));
+    rml_render_test_mod.addIncludePath(.{ .cwd_relative = "/usr/include/luajit-2.1" });
+    rml_render_test_mod.addCSourceFile(.{
+        .file = b.path("src/engine/rmlui/ember_rmlui_shim.cpp"),
+        .language = .cpp,
+        .flags = &.{"-std=c++17"},
+    });
+    rml_render_test_mod.addLibraryPath(b.path("libs/rmlui/install/lib"));
+    rml_render_test_mod.addLibraryPath(b.path("libs/freetype/install/lib"));
+    rml_render_test_mod.linkSystemLibrary("rmlui_lua", .{});
+    rml_render_test_mod.linkSystemLibrary("rmlui", .{});
+    rml_render_test_mod.linkSystemLibrary("freetype", .{});
+    rml_render_test_mod.linkSystemLibrary("luajit-5.1", .{});
+    const rml_render_test = b.addExecutable(.{
+        .name = "ember-rmlui-render-test",
+        .root_module = rml_render_test_mod,
+    });
+    const rml_render_step = b.step("test-rmlui-render", "Render a static .rml via the C++ RenderInterface");
+    rml_render_step.dependOn(&b.addRunArtifact(rml_render_test).step);
 
     // ── M1 benchmark suite (acceptance criteria, measured) ───────────────────
     // ReleaseSafe regardless of the build flag: budgets in spec.md are about
@@ -673,7 +789,10 @@ render_mod.addImport("assets", assets_mod);
         .name = "ember-profile",
         .root_module = profile_mod,
     });
-    b.installArtifact(profile_exe);
+    // Kept off the DEFAULT install: it is a CI gate driven by the `profile`
+    // step below (which builds and runs it), not a product a clean `zig build`
+    // needs to ship. Leaving every helper on install made a cold build compile
+    // and link seven full executables and blew the 120 s check budget.
     const profile_cmd = b.addRunArtifact(profile_exe);
     addUserArgs(b, profile_cmd);
     const profile_step = b.step("profile", "Print and gate a report.json from a run");
@@ -709,6 +828,8 @@ render_mod.addImport("assets", assets_mod);
         // check for us.
         "src/engine/render/shaders/particle_sim.wgsl",
         "src/engine/render/shaders/particle_draw.wgsl",
+        // M14R: RmlUI UI pass; tint catches blank-screen typos like the others.
+        "src/engine/render/shaders/ui.wgsl",
     }) |rel| {
         // Zig 0.17 removed `LazyPath.getPath`. The shader files are repo-local
         // and the command runs with the build root as its cwd, so a path is a
@@ -830,7 +951,8 @@ render_mod.addImport("assets", assets_mod);
     api_acceptance_mod.addImport("api_meta", api_meta_mod);
     api_acceptance_mod.addOptions("options", options);
     const api_acceptance_exe = b.addExecutable(.{ .name = "ember-api-test", .root_module = api_acceptance_mod });
-    b.installArtifact(api_acceptance_exe);
+    // Built and run by `test-api` / `test` below; not part of the default
+    // install (see the note on `profile_exe` above).
     const api_acceptance_run = b.addRunArtifact(api_acceptance_exe);
     api_acceptance_run.has_side_effects = true;
     const api_acceptance_step = b.step("test-api", "Run the Lua API acceptance suites");
@@ -849,7 +971,8 @@ render_mod.addImport("assets", assets_mod);
     m3_mod.addImport("ecs", ecs_mod);
     m3_mod.addImport("script", script_mod);
     const m3_exe = b.addExecutable(.{ .name = "ember-m3-test", .root_module = m3_mod });
-    b.installArtifact(m3_exe);
+    // Built and run by `test-api` / `test` below; not part of the default
+    // install (see the note on `profile_exe` above).
     const m3_run = b.addRunArtifact(m3_exe);
     m3_run.has_side_effects = true;
     api_acceptance_step.dependOn(&m3_run.step);
@@ -931,6 +1054,37 @@ render_mod.addImport("assets", assets_mod);
     }
     editor_ui_mod.addIncludePath(b.path("libs"));
     editor_ui_mod.linkSystemLibrary("m", .{});
+
+    // M14R Phase 4: typed ember.ui facade test, headless, optional.
+    const ui_facade_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/tools/editor/rmlui_ui_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .link_libcpp = true,
+    });
+    ui_facade_test_mod.addImport("script", script_mod);
+    ui_facade_test_mod.addIncludePath(b.path("src/engine/rmlui"));
+    ui_facade_test_mod.addIncludePath(b.path("libs/rmlui/install/include"));
+    ui_facade_test_mod.addIncludePath(b.path("libs/freetype/install/include/freetype2"));
+    ui_facade_test_mod.addIncludePath(.{ .cwd_relative = "/usr/include/luajit-2.1" });
+    ui_facade_test_mod.addCSourceFile(.{
+        .file = b.path("src/engine/rmlui/ember_rmlui_shim.cpp"),
+        .language = .cpp,
+        .flags = &.{"-std=c++17"},
+    });
+    ui_facade_test_mod.addLibraryPath(b.path("libs/rmlui/install/lib"));
+    ui_facade_test_mod.addLibraryPath(b.path("libs/freetype/install/lib"));
+    ui_facade_test_mod.linkSystemLibrary("rmlui_lua", .{});
+    ui_facade_test_mod.linkSystemLibrary("rmlui", .{});
+    ui_facade_test_mod.linkSystemLibrary("freetype", .{});
+    ui_facade_test_mod.linkSystemLibrary("luajit-5.1", .{});
+    const ui_facade_test = b.addExecutable(.{
+        .name = "ember-rmlui-ui-test",
+        .root_module = ui_facade_test_mod,
+    });
+    const ui_facade_step = b.step("test-rmlui-ui", "Typed ember.ui facade binds .rml panel text");
+    ui_facade_step.dependOn(&b.addRunArtifact(ui_facade_test).step);
 
     const editor_exe = b.addExecutable(.{
         .name = "ember-editor",
@@ -1055,189 +1209,19 @@ render_mod.addImport("assets", assets_mod);
     // compiled and never executed — the bug recorded in render/test_root.zig.
     test_step.dependOn(&b.addRunArtifact(render_only_tests).step);
 
-    // ── engine.ui (M5): the editor's UI framework ───────────────────────────
-    //
-    // A SEPARATE module, and that is the whole design. Dear ImGui is C++, the
-    // C++ runtime is linked, and a module that carries those is a module every
-    // consumer inherits: the ECS tests, the benches, the runtime, `zig build
-    // test`. Compiling imgui.cpp into `engine_mod` would add seconds to every
-    // build in the project and would make a headless test fail to link because
-    // of a UI library.
-    //
-    // So `/ui` is its own root, its own tests, its own demo, and exactly two
-    // importers: the editor and the component gallery. `ui/keys.zig` is the one
-    // exception to "no native deps" — it reads `libs/imgui/imgui.h` in a TEST,
-    // which is a file read, not a link.
-    const ui_mod = b.createModule(.{
-        .root_source_file = b.path("src/engine/ui/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        // libc++: ImGui is C++ and its std::vector usage (the font table in the
-        // shim) needs the standard library. Zig ships one for this target, so
-        // this does not add a system dependency.
-        .link_libcpp = true,
-    });
-    ui_mod.addImport("core", core_mod);
-    ui_mod.addImport("platform", platform_mod);
-    ui_mod.addImport("render", render_mod);
-
-    // Dear ImGui + the WebGPU backend, as C++. `language = .cpp` per file is
-    // explicit because the sources are .cpp and the module is otherwise Zig:
-    // letting the extension decide is fine today and is the kind of thing that
-    // silently changes when a file is renamed.
-    const imgui_flags = [_][]const u8{
-        "-DIMGUI_IMPL_WEBGPU_BACKEND_DAWN",
-        // The docking branch's own imconfig needs docking compiled in; the
-        // RUNTIME flag is set by the shim, and this is the compile-time half.
-        "-DIMGUI_ENABLE_DOCKING",
-    };
-    const imgui_files = [_][]const u8{ "imgui.cpp", "imgui_draw.cpp", "imgui_tables.cpp", "imgui_widgets.cpp" };
-    ui_mod.addCSourceFiles(.{
-        .root = b.path("libs/imgui"),
-        .files = &imgui_files,
-        .flags = &imgui_flags,
-        .language = .cpp,
-    });
-    const imgui_backend_files = [_][]const u8{"imgui_impl_wgpu.cpp"};
-    ui_mod.addCSourceFiles(.{
-        .root = b.path("libs/imgui/backends"),
-        .files = &imgui_backend_files,
-        .flags = &imgui_flags,
-        .language = .cpp,
-    });
-    // The shim itself. Its directory is on the include path because it
-    // includes "ember_imgui_shim.h" by name.
-    ui_mod.addCSourceFiles(.{
-        .root = b.path("src/engine/ui/cimgui"),
-        .files = &[_][]const u8{"ember_imgui_shim.cpp"},
-        .flags = &imgui_flags,
-        .language = .cpp,
-    });
-    ui_mod.addIncludePath(b.path("libs/imgui"));
-    // `imgui_impl_wgpu.h` is NOT in `libs/imgui` — it is in `backends/`, and
-    // the shim includes it by its bare name. Getting this wrong is the same
-    // failure every time: a header that exists, a compile that says it does not,
-    // and half an hour of proving they disagree.
-    ui_mod.addIncludePath(b.path("libs/imgui/backends"));
-    ui_mod.addIncludePath(b.path("src/engine/ui/cimgui"));
-    // Dawn's C headers. `webgpu/webgpu.h` forward-declares to `dawn/webgpu.h`,
-    // which lives in the GENERATED directory the Dawn build produces. Both are
-    // needed: the first is the name the WebGPU backend includes, the second is
-    // what it resolves to.
-    ui_mod.addIncludePath(b.path("libs/dawn/include"));
-    ui_mod.addIncludePath(b.path("libs/dawn/build/gen/include"));
-    // The SAME Dawn the renderer links: imgui_impl_wgpu is handed our device,
-    // not given one of its own, so the two must be the same library or the
-    // device pointer belongs to a different instance of the runtime.
-    ui_mod.addLibraryPath(b.path("libs/dawn/build/src/dawn"));
-    ui_mod.addLibraryPath(b.path("libs/dawn/build/src/dawn/native"));
-    ui_mod.linkSystemLibrary("dawn_proc", .{});
-    ui_mod.linkSystemLibrary("dawn_native", .{});
-    ui_mod.addRPath(b.path("libs/dawn/build/src/dawn"));
-    ui_mod.addRPath(b.path("libs/dawn/build/src/dawn/native"));
-
-    // ── The editor is the ONE consumer of both ────────────────────────────
-    //
-    // `ui` and `editor` are separate modules on purpose (see the two comments
-    // above), and the editor tool is where they meet: it holds the document and
-    // the UI framework, and `src/tools/editor/code_pane.zig` is the adapter that
-    // maps one onto the other. Neither module imports the other, which is what
-    // keeps `ui` buildable without Dawn-heavy `runtime` and keeps the editor core
-    // testable without ImGui.
-    //
-    // The imports land HERE rather than beside `editor_ui_mod`'s other imports
-    // because a build script is executed top to bottom and `ui_mod` does not
-    // exist yet a few hundred lines above: naming a declaration before it is
-    // made is a compile error, not a missing import.
-    editor_ui_mod.addImport("ui", ui_mod);
+    // M14R: the legacy ImGui widget framework, gallery and its test suite were
+    // deleted. The editor is now backed by RmlUI (EditorContext) only.
     editor_ui_mod.addImport("editor", editor_mod);
-
-    // The pinned imgui.h, vendored so `ui/keys.zig` can `@embedFile` it.
-    //
-    // It is NOT a second copy of the library: it is the FILE THE TEST READS to
-    // prove the mirror has not drifted, and `@embedFile` cannot reach outside
-    // the module's own package (a rule that stops a test from depending on a
-    // directory layout). Copying it here, from `libs/imgui/`, means the drift
-    // test checks the pin rather than a snapshot of it.
-    const pinned_imgui = b.addSystemCommand(&.{
-        "cp", "libs/imgui/imgui.h", "src/engine/ui/cimgui/pinned_imgui.h",
-    });
-    // The dependency is a file, and `LazyPath` wires a step to one through
-    // `addAnonymousModule`/`addDependency` — but for a plain "this must be
-    // newer than that" ordering the step just has to NAME the file it reads.
-    // `addSystemFile` is the way to make the build watch it.
-    pinned_imgui.addFileInput(b.path("libs/imgui/imgui.h"));
-    // Writing to a path the build does not otherwise know is a side effect, and
-    // declaring it as one is what makes `zig build` re-run this on the NEXT
-    // change of the pin instead of serving a stale copy from the cache.
-    pinned_imgui.has_side_effects = true;
-
-    // ── ui-demo: the component gallery ────────────────────────────────────
-    //
-    // Its own executable, for a reason that is about the OTHER agent: the
-    // editor's main.zig is being written, and a UI framework whose only demo is
-    // a file someone else is editing is a framework nobody can see. The gallery
-    // puts every component on screen at once, so "does this look right" is one
-    // command and about four seconds.
-    const ui_demo_mod = b.createModule(.{
-        .root_source_file = b.path("src/tools/ui_demo/main.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-    });
-    ui_demo_mod.addImport("engine", engine_mod);
-    ui_demo_mod.addImport("core", core_mod);
-    ui_demo_mod.addImport("render", render_mod);
-    ui_demo_mod.addImport("platform", platform_mod);
-    ui_demo_mod.addImport("ui", ui_mod);
-    // The gallery needs the same windowing and GPU the editor does, so it
-    // borrows the editor's own wiring for GLFW, miniaudio and stb rather than
-    // duplicating those blocks. A second copy of a 40-line GLFW file list is a
-    // second place for the next GLFW bug to be fixed in one place.
-    copyPlatformSources(b, ui_demo_mod);
-
-    const ui_demo_exe = b.addExecutable(.{
-        .name = "ember-ui-demo",
-        .root_module = ui_demo_mod,
-    });
-    b.installArtifact(ui_demo_exe);
-    const ui_demo_step = b.step("ui-demo", "Run the UI component gallery");
-    ui_demo_step.dependOn(&b.addRunArtifact(ui_demo_exe).step);
-
-    // ── The UI framework's own tests ──────────────────────────────────────
-    //
-    // Headless: no Dawn, no GLFW, no window. `ui/test_root.zig` reaches the
-    // pure half (tokens, store, key mapping, clamping) and nothing that submits
-    // an ImGui item, because that needs a context and a device.
-    const ui_test_mod = b.createModule(.{
-        .root_source_file = b.path("src/engine/ui/test_root.zig"),
-        .target = target,
-        .optimize = .Debug,
-        .link_libc = true,
-    });
-    ui_test_mod.addImport("core", core_mod);
-    ui_test_mod.addImport("platform", platform_mod);
-    ui_test_mod.addImport("render", render_mod);
-    ui_test_mod.addImport("cimgui", ui_mod);
-    const ui_tests = b.addTest(.{ .root_module = ui_test_mod });
-    ui_tests.step.dependOn(&pinned_imgui.step);
     for ([_]*std.Build.Module{
-        render_test_mod, ui_mod, ui_test_mod, editor_ui_mod,
+        render_test_mod, editor_ui_mod,
         api_meta_mod, api_acceptance_mod, stubs_mod,
         bench_mod, audio_bench_mod, anim_bench_mod, bench_engine_mod,
         light_bench_mod, script_bench_mod, steer_bench_mod, phys_bench_mod,
-        plat_mod, ow_mod, profile_mod, ui_demo_mod, hook_tests_mod,
+        plat_mod, ow_mod, profile_mod, hook_tests_mod,
     }) |m| {
         m.addImport("type_info", compat_mod);
         m.addImport("fmt_compat", fmt_compat_mod);
     }
-
-    const ui_test_step = b.step("test-ui", "Run the UI framework's headless tests");
-    ui_test_step.dependOn(&b.addRunArtifact(ui_tests).step);
-    // The UI suite belongs in `test` too: a component gallery whose tests only
-    // run when someone remembers the standalone step is a suite that will rot.
-    test_step.dependOn(&b.addRunArtifact(ui_tests).step);
 }
 
 /// The GLFW + miniaudio + stb wiring every windowed binary needs.

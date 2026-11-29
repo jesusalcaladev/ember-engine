@@ -725,6 +725,18 @@ pub extern fn wgpuDeviceRelease(device: WGPUDevice) void;
 
 pub extern fn wgpuQueueWriteBuffer(queue: WGPUQueue, buffer: WGPUBuffer, bufferOffset: u64, data: *const anyopaque, size: usize) void;
 pub extern fn wgpuQueueWriteTexture(queue: WGPUQueue, destination: *const TexelCopyTextureInfo, data: *const anyopaque, dataSize: usize, dataLayout: *const TexelCopyBufferLayout, writeSize: *const Extent3D) void;
+
+/// Frame capture: copy a texture into a mapped buffer for screenshots/tests.
+pub const TexelCopyBufferInfo = extern struct {
+    layout: TexelCopyBufferLayout = .{},
+    buffer: WGPUBuffer = undefined,
+};
+pub extern fn wgpuCommandEncoderCopyTextureToBuffer(
+    encoder: WGPUCommandEncoder,
+    source: *const TexelCopyTextureInfo,
+    destination: *const TexelCopyBufferInfo,
+    size: *const Extent3D,
+) void;
 pub extern fn wgpuQueueSubmit(queue: WGPUQueue, commandCount: usize, commands: [*]const WGPUCommandBuffer) void;
 pub extern fn wgpuQueueRelease(queue: WGPUQueue) void;
 
@@ -795,6 +807,9 @@ pub extern fn wgpuRenderPassEncoderSetPipeline(encoder: WGPURenderPassEncoder, p
 pub extern fn wgpuRenderPassEncoderSetBindGroup(encoder: WGPURenderPassEncoder, groupIndex: u32, group: ?WGPUBindGroup, dynamicOffsetCount: usize, dynamicOffsets: ?*const u32) void;
 pub extern fn wgpuRenderPassEncoderSetVertexBuffer(encoder: WGPURenderPassEncoder, slot: u32, buffer: ?WGPUBuffer, offset: u64, size: u64) void;
 pub extern fn wgpuRenderPassEncoderSetIndexBuffer(encoder: WGPURenderPassEncoder, buffer: ?WGPUBuffer, format: c_uint, offset: u64, size: u64) void;
+/// M14R: RmlUI's `RenderInterface::SetScissorRegion` needs a real scissor
+/// rect per draw. Without this binding, clipped panels paint over the world.
+pub extern fn wgpuRenderPassEncoderSetScissorRect(encoder: WGPURenderPassEncoder, x: u32, y: u32, width: u32, height: u32) void;
 pub extern fn wgpuRenderPassEncoderDrawIndexed(encoder: WGPURenderPassEncoder, indexCount: u32, instanceCount: u32, firstIndex: u32, baseVertex: i32, firstInstance: u32) void;
 pub extern fn wgpuRenderPassEncoderDraw(encoder: WGPURenderPassEncoder, vertexCount: u32, instanceCount: u32, firstVertex: u32, firstInstance: u32) void;
 pub extern fn wgpuRenderPassEncoderEnd(encoder: WGPURenderPassEncoder) void;

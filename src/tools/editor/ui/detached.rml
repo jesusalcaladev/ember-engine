@@ -1,0 +1,37 @@
+<rml>
+  <head>
+    <style>
+      body { width: 100%; height: 100%; margin: 0; padding: 0;
+             font-family: Inter; font-size: 13px; color: #dbe3ef;
+             background-color: #0b0f16; }
+      .title { display: block; padding: 10px 12px; background-color: #1d2430;
+               color: #aabbd1; font-size: 13px; }
+      .row { display: block; padding: 5px 12px; color: #c3cedc; font-size: 12px; }
+      .row:hover { background-color: #263040; }
+      .row.selected { background-color: #3a76b4; color: #ffffff; }
+      .foot { display: block; position: absolute; left: 0; bottom: 0; width: 100%;
+              padding: 7px 12px; background-color: #10141c; color: #8493a7;
+              font-size: 11px; }
+    </style>
+  </head>
+  <body>
+    <div id="detached_title" class="title">Hierarchy — detached window</div>
+    <div id="det_row_0" class="row"></div>
+    <div id="det_row_1" class="row"></div>
+    <div id="det_row_2" class="row"></div>
+    <div id="det_row_3" class="row"></div>
+    <div id="det_row_4" class="row"></div>
+    <div id="det_row_5" class="row"></div>
+    <div id="det_row_6" class="row"></div>
+    <div id="det_row_7" class="row"></div>
+    <div id="det_row_8" class="row"></div>
+    <div id="det_row_9" class="row"></div>
+    <div id="det_row_10" class="row"></div>
+    <div id="det_row_11" class="row"></div>
+    <div id="det_row_12" class="row"></div>
+    <div id="det_row_13" class="row"></div>
+    <div id="det_row_14" class="row"></div>
+    <div id="det_row_15" class="row"></div>
+    <div id="det_foot" class="foot">independent RmlUI context / GLFW window</div>
+  </body>
+</rml>

@@ -155,8 +155,10 @@ const driver_src =
     \\    local inst = insts[i]
     \\    local fn = inst.update
     \\    if fn ~= nil then
+    \\      __dbg_self = inst  -- source debugger resolves self.field watches here
     \\      local ok, err = pcall(fn, inst, dt)
     \\      if not ok then
+    \\        if err == "__EMBER_BREAK__" then break end
     \\        errors = errors + 1
     \\        if report ~= nil then report(inst, err) end
     \\      end
@@ -528,9 +530,24 @@ pub const Behaviors = struct {
         world: *World,
         input_snap: *const input.Input,
     ) Error!void {
+        return self.initWithHook(allocator, world, input_snap, null, null);
+    }
+
+    /// Same as `init`, but lets an owner install plugins on the VM BEFORE the
+    /// sandbox removes `debug`, `load*`, etc. M14R uses this to attach RmlLua to
+    /// the game's own lua_State while the Lua APIs are still complete.
+    pub fn initWithHook(
+        self: *Behaviors,
+        allocator: std.mem.Allocator,
+        world: *World,
+        input_snap: *const input.Input,
+        hook_ctx: ?*anyopaque,
+        hook: ?*const fn (?*anyopaque, *vm_mod.Vm) void,
+    ) Error!void {
         self.* = Behaviors{ .vm = undefined, .scripts = undefined, .ctx = undefined, .allocator = allocator, .machines = undefined, .tweens = undefined, .grid = undefined, .steer_ref = no_ref };
         self.vm = try vm_mod.Vm.init(allocator);
         errdefer self.vm.deinit();
+        if (hook) |f| f(hook_ctx, &self.vm);
         self.vm.sandbox();
         // Before `ctx`: the context hands the machine registry to the `sm.*`
         // bindings as its upvalue, and the registry outlives both.
@@ -1488,10 +1505,17 @@ pub const Behaviors = struct {
     fn callMethod(self: *Behaviors, inst: *Instance, nargs: c_int) void {
         const L = self.vm.state().?;
         if (lua.lua_pcall(L, nargs, 0, 0) != 0) {
+            // A debugger break is not a script error: swallow the sentinel and
+            // keep the frame's error count honest.
+            var len: usize = 0;
+            const msg = lua.lua_tolstring(L, -1, &len);
+            const is_break = if (msg) |m| std.mem.eql(u8, std.mem.span(m), "__EMBER_BREAK__") else false;
+            lua.pop(L, 1);
+            if (is_break) return;
             self.errors += 1;
             var buf: [256]u8 = undefined;
-            if (self.vm.readError(&buf)) |msg| {
-                core_log.err("behavior on entity {d}: {s}", .{ inst.entity.index, msg });
+            if (self.vm.readError(&buf)) |text| {
+                core_log.err("behavior on entity {d}: {s}", .{ inst.entity.index, text });
             }
         }
     }

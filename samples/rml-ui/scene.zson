@@ -1,0 +1,13 @@
+zson 1
+
+entity 1 {
+  Name "camera"
+  Transform {position: {x: 480, y: 360}, rotation: 0, scale: {x: 1, y: 1}}
+  Camera2D {_offset: {x: 480, y: 360}}
+}
+
+entity 2 {
+  Name "hud_driver"
+  Transform {position: {x: 480, y: 360}, rotation: 0, scale: {x: 1, y: 1}}
+  Script {script: 1}
+}

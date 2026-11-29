@@ -15,6 +15,10 @@ libs/box2d/
 # libs/imgui.commit and libs/fonts.commit, which ARE tracked.
 libs/imgui/
 libs/fonts/
+# RmlUI + FreeType: single UI toolkit; sources downloaded by bootstrap;
+# pins live in libs/rmlui.commit + libs/freetype.commit, which ARE tracked.
+libs/rmlui/
+libs/freetype/
 # Dawn's generated C headers are not installed by the bootstrap, but the
 # repository checkout carries them: imgui's WebGPU backend includes
 # <webgpu/webgpu.h> and links the SAME Dawn we already build.

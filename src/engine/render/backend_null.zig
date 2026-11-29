@@ -76,6 +76,10 @@ pub const Backend = struct {
         .updateImageInAtlas = updateImageInAtlas,
         .refreshAtlas = refreshAtlas,
         .overlay = drawOverlay,
+        .set_ui_source = setUiSource,
+        .create_ui_texture = createUiTexture,
+        .draw_ui_overlay = drawUiOverlay,
+        .capture_frame = captureFrame,
     };
 
     pub fn renderer(self: *Backend) render.Renderer {
@@ -224,6 +228,23 @@ fn resolveLighting(ptr: *anyopaque) void {
 /// Counting it anyway is the point: a headless test that asserts "the editor
 /// UI costs one pass" has to be able to ask that question of a backend that
 /// draws nothing, or the answer only exists on the machine with a GPU.
+fn captureFrame(ptr: *anyopaque, path: [*:0]const u8) void {
+    _ = ptr; _ = path;
+}
+
+fn drawUiOverlay(ptr: *anyopaque, source: render.UiDrawSource) void {
+    _ = ptr; _ = source;
+}
+
+fn createUiTexture(ptr: *anyopaque, id: u32, width: u32, height: u32, pixels: []const u8) void {
+    _ = ptr; _ = id; _ = width; _ = height; _ = pixels;
+}
+
+fn setUiSource(ptr: *anyopaque, source: render.UiDrawSource) void {
+    _ = ptr;
+    _ = source; // headless: no swapchain, nothing to draw
+}
+
 fn drawOverlay(ptr: *anyopaque, ctx: ?*anyopaque, draw: render.OverlayFn) void {
     const self: *Backend = @ptrCast(@alignCast(ptr));
     _ = ctx;

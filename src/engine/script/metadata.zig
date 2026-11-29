@@ -6048,6 +6048,97 @@ pub const bindings = [_]Binding{
         \\self.title_font = ui.font_load("assets/fonts/Title.ttf", 48)
         ,
     },
+    .{
+        .name = "ui.rml_load",
+        .module = "ui",
+        .signature = "ui.rml_load(path) -> boolean",
+        .summary = "Loads and shows an .rml document in the GameContext. Native ember.ui facade; false when no context exists.",
+        .params = &.{.{ .name = "path", .kind = .string, .doc = ".rml path relative to the project" }},
+        .returns = &.{.{ .kind = .boolean, .doc = "true when the document was loaded" }},
+        .example =
+        \\ui.rml_load("hud.rml")
+        ,
+    },
+    .{
+        .name = "ui.rml_text",
+        .module = "ui",
+        .signature = "ui.rml_text(id, text)",
+        .summary = "Sets an element's inner RML by stable id in the game document.",
+        .params = &.{
+            .{ .name = "id", .kind = .string, .doc = "element id" },
+            .{ .name = "text", .kind = .string, .doc = "replacement markup/text" },
+        },
+        .returns = &.{},
+        .example =
+        \\ui.rml_text("score", "SCORE 42")
+        ,
+    },
+    .{
+        .name = "ui.rml_value",
+        .module = "ui",
+        .signature = "ui.rml_value(id, value)",
+        .summary = "Writes the value of a form control in the game document.",
+        .params = &.{
+            .{ .name = "id", .kind = .string, .doc = "element id" },
+            .{ .name = "value", .kind = .string, .doc = "new value" },
+        },
+        .returns = &.{},
+        .example =
+        \\ui.rml_value("name", player_name)
+        ,
+    },
+    .{
+        .name = "ui.rml_style",
+        .module = "ui",
+        .signature = "ui.rml_style(id, property, value)",
+        .summary = "Sets one RCSS property on a game-document element.",
+        .params = &.{
+            .{ .name = "id", .kind = .string, .doc = "element id" },
+            .{ .name = "property", .kind = .string, .doc = "RCSS property name" },
+            .{ .name = "value", .kind = .string, .doc = "RCSS value" },
+        },
+        .returns = &.{},
+        .example =
+        \\ui.rml_style("health_fill", "width", "180px")
+        ,
+    },
+    .{
+        .name = "ui.rml_class",
+        .module = "ui",
+        .signature = "ui.rml_class(id, class, on)",
+        .summary = "Sets or clears a class on a game-document element.",
+        .params = &.{
+            .{ .name = "id", .kind = .string, .doc = "element id" },
+            .{ .name = "class", .kind = .string, .doc = "class name" },
+            .{ .name = "on", .kind = .boolean, .doc = "true to set, false to clear" },
+        },
+        .returns = &.{},
+        .example =
+        \\ui.rml_class("banner", "warning", hp < 20)
+        ,
+    },
+    .{
+        .name = "ui.rml_click",
+        .module = "ui",
+        .signature = "ui.rml_click(id) -> boolean",
+        .summary = "Consumes one queued click for this element. Use it in update; no Lua callback or allocation is kept.",
+        .params = &.{.{ .name = "id", .kind = .string, .doc = "element id" }},
+        .returns = &.{.{ .kind = .boolean, .doc = "true when a click was waiting" }},
+        .example =
+        \\if ui.rml_click("buy") then buy_item() end
+        ,
+    },
+    .{
+        .name = "ui.rml_pointer",
+        .module = "ui",
+        .signature = "ui.rml_pointer() -> boolean",
+        .summary = "True while the pointer is over an interactive element of the game document.",
+        .params = &.{},
+        .returns = &.{.{ .kind = .boolean, .doc = "true when the HUD owns the pointer" }},
+        .example =
+        \\if ui.rml_pointer() then return end  -- do not attack while clicking the HUD
+        ,
+    },
 };
 
 // ── Numeric constants ──────────────────────────────────────────────────────
