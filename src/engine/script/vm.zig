@@ -203,10 +203,12 @@ pub const Vm = struct {
     ///
     /// Kept: the base functions that cannot escape (`assert`, `error`, `pcall`,
     /// `select`, `type`, `tostring`, `tonumber`, `ipairs`, `pairs`, `next`,
-    /// `unpack`, `setmetatable`, `getmetatable`, `rawget/set/equal`, `print`
-    /// redirected to the engine log). Removed: `io`, `os`, `package`, `debug`,
-    /// `require`, `dofile`, `loadfile`, `load`, `loadstring`, `newproxy`,
-    /// `collectgarbage` (the engine drives the GC step), `module`.
+    /// `unpack`, `setmetatable`, `getmetatable`, `print` redirected to the
+    /// engine log). Removed: `io`, `os`, `package`, `debug`, `require`,
+    /// `dofile`, `loadfile`, `load`, `loadstring`, `newproxy`, `module`,
+    /// `collectgarbage` (the engine drives the GC step), `gcinfo`, and the
+    /// raw table accessors (`rawget`/`rawset`/`rawequal`) — they would let a
+    /// script walk the registry and reach the functions stripped here.
     pub fn sandbox(self: *Vm) void {
         if (self.sandboxed) return;
         const L = self.L.?;
@@ -345,3 +347,32 @@ pub const Vm = struct {
         return present;
     }
 };
+
+
+test "sandbox strips every dynamic-loading and raw-access global" {
+    var vm = try Vm.init(std.testing.allocator);
+    defer vm.deinit();
+    vm.sandbox();
+    vm.sandbox(); // idempotent: a second call must not disturb the env
+
+    const source =
+        \\local dangerous = {
+        \\  "io", "os", "package", "debug", "require", "dofile", "loadfile",
+        \\  "load", "loadstring", "newproxy", "module", "collectgarbage",
+        \\  "rawequal", "rawget", "rawset", "gcinfo",
+        \\}
+        \\for i = 1, #dangerous do
+        \\  if _G[dangerous[i]] ~= nil then return false end
+        \\end
+        \\return type(print) == "function" and type(pairs) == "function"
+        \\
+    ;
+    // A REAL VM, not a string check: the assertion is about what a script can
+    // actually see after `sandbox()` runs.
+    try vm.loadBuffer(source, "sandbox-test");
+    const L = vm.state().?;
+    if (lua.lua_pcall(L, 0, 1, 0) != 0) return error.SandboxCheckFailed;
+    const ok = lua.lua_toboolean(L, -1) != 0;
+    lua.pop(L, 1);
+    try std.testing.expect(ok);
+}

@@ -162,6 +162,10 @@ pub const System = struct {
     /// Set when a body was created or destroyed and the list must be rebuilt.
     list_dirty: bool = true,
 
+    /// Body -> shape, cached at creation. `sweepDead` runs AFTER the ECS row
+    /// is gone, so the Collider2D no longer holds the handle it needs to
+    /// destroy the solver shape and clear `shape_index`.
+    body_shape: std.AutoHashMapUnmanaged(u64, physics.ShapeId) = .empty,
     /// Where every body is filed, so a retune visits cells near the focus
     /// instead of every body in the world (see `sectors.zig`).
     grid: sectors.Grid = sectors.Grid.init(1024),
@@ -265,6 +269,7 @@ pub const System = struct {
         self.active.deinit(self.allocator);
         self.body_index.deinit(self.allocator);
         self.shape_index.deinit(self.allocator);
+        self.body_shape.deinit(self.allocator);
         self.pending.deinit(self.allocator);
         self.world.deinit();
     }
@@ -363,7 +368,19 @@ pub const System = struct {
             const entry = self.active.items[i];
             i += 1;
             if (world.isAlive(entry.entity)) continue;
-            self.removeEntity(world, entry.entity);
+            const bits = bodyBits(entry.body);
+            // `removeEntity` may already have handled this body (the active
+            // list is rebuilt lazily on the next step). Do not destroy twice.
+            if (self.body_index.get(bits) == null) continue;
+            if (self.body_shape.get(bits)) |shape| {
+                _ = self.shape_index.remove(shapeBits(shape));
+                self.world.destroyShape(shape);
+                _ = self.body_shape.remove(bits);
+            }
+            _ = self.body_index.remove(bits);
+            self.world.destroyBody(entry.body);
+            self.dropped += 1;
+            self.list_dirty = true;
         }
     }
 
@@ -374,16 +391,22 @@ pub const System = struct {
         if (!body.isSimulated()) return;
         // `world.get` returns `?*T`, so the capture IS the column pointer:
         // writing through it is how the cleared handle reaches the ECS.
+        //
+        // CAPTURE the shape handle BEFORE clearing `c.shape`. The second
+        // lookup used to run AFTER the clear and removed
+        // `shapeBits(invalid_shape, generation)` instead — a key that was
+        // never inserted. The stale shape -> body entry then survived the
+        // despawn and `shapeOwner` kept naming a body that no longer exists.
         if (world.get(entity, Collider2D)) |c| {
             if (c.isLive()) {
-                self.world.destroyShape(.{ .index = c.shape, .generation = c.generation });
+                const shape = physics.ShapeId{ .index = c.shape, .generation = c.generation };
+                self.world.destroyShape(shape);
                 c.shape = Collider2D.invalid_shape;
+                _ = self.shape_index.remove(shapeBits(shape));
+                _ = self.body_shape.remove(bodyBits(.{ .index = body.body, .generation = body.generation }));
             }
         }
         self.world.destroyBody(.{ .index = body.body, .generation = body.generation });
-        if (world.get(entity, Collider2D)) |cc| {
-            _ = self.shape_index.remove(shapeBits(.{ .index = cc.shape, .generation = cc.generation }));
-        }
         _ = self.body_index.remove(bodyBits(.{
             .index = body.body,
             .generation = body.generation,
@@ -436,6 +459,7 @@ pub const System = struct {
                 shapeBits(shape_id),
                 id,
             ) catch {};
+            self.body_shape.put(self.allocator, bits, shape_id) catch {};
         }
     }
 
@@ -885,8 +909,13 @@ pub const System = struct {
     fn destroyShape(self: *System, world: *World, entity: Entity, maybe_c: ?*Collider2D) void {
         const c = maybe_c orelse world.get(entity, Collider2D) orelse return;
         if (!c.isLive()) return;
-        self.world.destroyShape(.{ .index = c.shape, .generation = c.generation });
+        const shape = physics.ShapeId{ .index = c.shape, .generation = c.generation };
+        self.world.destroyShape(shape);
         c.shape = Collider2D.invalid_shape;
+        _ = self.shape_index.remove(shapeBits(shape));
+        if (world.get(entity, RigidBody2D)) |rb| {
+            _ = self.body_shape.remove(bodyBits(.{ .index = rb.body, .generation = rb.generation }));
+        }
     }
 
     // ── Driving a body from gameplay ─────────────────────────────────────────
@@ -1590,4 +1619,39 @@ test "a live body's damping and fixed rotation reach the backend on the next pus
     try testing.expect(null_world.fixed_rotation);
     try testing.expectEqual(damping_sets + 1, null_world.linear_damping_sets);
     try testing.expectEqual(rotation_sets + 1, null_world.fixed_rotation_sets);
+}
+
+test "despawning a body forgets its shape mapping instead of leaving a ghost" {
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var world = ecs.World.init(allocator);
+    defer world.deinit();
+    var sys = try System.init(allocator, .box2d, .{ .x = 0, .y = 0 });
+    defer sys.deinit();
+
+    const e = try world.spawn(.{
+        Transform{},
+        RigidBody2D{ .body_type = 2 },
+        Collider2D{ .kind = 0, .size = .{ .x = 10, .y = 10 } },
+    });
+    sys.syncLoad(&world);
+    const body_before = sys.bodyFor(&world, e).?;
+    const shape_id = physics.ShapeId{
+        .index = world.get(e, Collider2D).?.shape,
+        .generation = world.get(e, Collider2D).?.generation,
+    };
+    try std.testing.expect(sys.shapeOwner(shape_id) != null);
+    try std.testing.expectEqual(@as(usize, 1), sys.body_index.count());
+
+    _ = world.despawn(e);
+    sys.sweepDead(&world);
+
+    // Both indexes must forget the dead actor: a query or a contact lookup
+    // that still resolves the old shape would name a body Box2D destroyed.
+    try std.testing.expect(sys.shapeOwner(shape_id) == null);
+    try std.testing.expectEqual(@as(usize, 0), sys.body_index.count());
+    try std.testing.expectEqual(@as(usize, 0), sys.shape_index.count());
+    _ = body_before;
 }

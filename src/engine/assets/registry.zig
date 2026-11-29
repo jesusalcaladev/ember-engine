@@ -364,8 +364,11 @@ pub const AssetRegistry = struct {
     /// Remove an asset (editor deletion).
     pub fn remove(self: *AssetRegistry, guid: AssetGUID) void {
         if (self.entries.remove(guid)) |entry| {
-            self.allocator.free(@constCast(entry.source_path));
+            // Remove the map key BEFORE freeing it: `StringHashMap.remove`
+            // hashes the key bytes, and doing it afterwards is a use-after-free
+            // that only shows up under a poisoned/poison-detecting allocator.
             self.path_to_guid.remove(entry.source_path);
+            self.allocator.free(@constCast(entry.source_path));
         }
     }
 };

@@ -78,3 +78,8 @@ The one audio-specific thing an editor still needs is the audition path:
 `audio.play_file(path, opts)` from Lua, or `Audio.playFile` from Zig, both of
 which decode on demand and are therefore preview-only. Gameplay plays a resolved
 bank slot — see [audio-emitters](audio-emitters.md).
+
+
+The resampler rejects non-finite pitch (`resampleStep` returns 0 for NaN/±inf):
+`NaN <= 0` is false, so without that check a NaN pitch poisoned every sample a
+voice produced with no error and no silence to explain it.

@@ -118,6 +118,18 @@ pub const ParticleHooks = struct {
 /// The script layer cannot import `behavior.zig` — the dependency runs the
 /// other way — so the two calls that need the Behaviors cross as function
 /// pointers, the same way every other optional system in this file does.
+/// The hook behind `actor.spawn3d`. When an EDITOR owns the world (a prefab
+/// drop, a scripted edit during Play), it installs this so a Lua spawn goes
+/// through the Model's act stack and is undoable. With no hook the binding
+/// still spawns directly into the world — the gameplay runtime, which has no
+/// editor history, keeps working unchanged.
+pub const Spawn3DHooks = struct {
+    ctx: ?*anyopaque,
+    /// Returns the entity BITS, or null on failure. `with_camera` selects the
+    /// second boot-reserved component set.
+    spawn: *const fn (ctx: ?*anyopaque, x: f32, y: f32, z: f32, name: []const u8, with_camera: bool) ?u64,
+};
+
 pub const ActorHooks = struct {
     ctx: ?*anyopaque,
     /// Attaches the behavior whose PROJECT INDEX is `index` to the actor
@@ -378,6 +390,8 @@ pub const Context = struct {
     /// that has no behaviors wired: the two bindings then report failure
     /// rather than spawning an actor nothing can drive.
     actor_hooks: ?*const ActorHooks = null,
+    /// Optional editor-owned 3D spawn path (see `Spawn3DHooks`).
+    spawn3d_hooks: ?*const Spawn3DHooks = null,
 
     /// The tween pool, behind the `tween.*` bindings. Null in a harness that
     /// never wires one: the `tween.*` bindings then report failure rather

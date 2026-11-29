@@ -26,6 +26,12 @@ pub const signals = @import("signals.zig");
 pub const collision_layers = @import("collision_layers.zig");
 pub const timer = @import("timer.zig");
 pub const camera = @import("camera.zig");
+/// Frustum culling — the engine-boundary entry point for 2D bounds today and
+/// 3D meshes later. Pure planes; it does not depend on a camera type.
+pub const frustum = @import("frustum.zig");
+/// Headless 3D transform/camera system — resolution and view-projection for
+/// the parked 3D data, without touching the 2D renderer or the registry.
+pub const transform3d_system = @import("transform3d_system.zig");
 pub const animation = @import("animation.zig");
 pub const actor = @import("actor.zig");
 /// M15: the tile store — the chunks of every tile layer in the world.
@@ -62,4 +68,12 @@ test {
     // this module's tests in this root rather than in a façade's test block.
     _ = @import("tilemap.zig");
     _ = @import("components/tilemap.zig");
+    // Parked 3D camera: not in the registry, but its projection/picking/frustum
+    // contract must still be checked on every `zig build test`.
+    _ = @import("components/camera3d.zig");
+    _ = @import("components/transform3d.zig");
+    _ = @import("frustum.zig");
+    _ = @import("transform3d_system.zig");
+    _ = @import("components/light3d.zig");
+    _ = @import("components/motion3d.zig");
 }

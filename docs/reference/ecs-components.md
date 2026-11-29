@@ -123,6 +123,11 @@ interpolate without touching simulation state.
 | `prev_rotation` | `f32` | `0` | Previous tick's rotation. |
 | `prev_scale` | `Vec2` | `(1, 1)` | Previous tick's scale. |
 
+Both `World.spawn` and `World.add` seed the `prev_*` snapshot from the written
+value. A Transform added to an existing entity at x=120 whose snapshot stayed
+at (0,0) made the renderer slide it in from the origin on the first frame; a
+regression test in `src/engine/ecs/world.zig` pins both paths.
+
 #### Methods
 
 | Method | Signature | Description |

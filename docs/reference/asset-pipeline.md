@@ -147,7 +147,17 @@ try hr.watch("sprites/hero.png");
 if (try hr.reloadPath("sprites/hero.png")) |change| {
     // change.image is a decoded RGBA image, valid for the callback only
 }
+
+// A coarse-timestamp filesystem can replace bytes without moving mtime or
+// size. `verify` reads and hashes unconditionally, then publishes through the
+// SAME callback + registry path as `reloadPath`.
+if (try hr.verify("sprites/hero.png")) |change| { /* ... */ }
 ```
+
+`watch()` seeds its hash from the **file**, not from the registry's memory of
+it: an importer can populate the registry from an older revision, and trusting
+that stale hash would swallow the first real edit. Both cases have regression
+tests in `src/engine/assets/hot_reload.zig`.
 
 - **`reloadPath` is the event-driven path.** Call it when the watcher says a
   name changed; no syscalls happen on frames without an event.
@@ -233,3 +243,22 @@ update until it is first set.
 `zig build test-light` runs `render/asset_reload.zig`, which asserts the reload
 half end to end (a real edited PNG on disk, through the reload manager, onto an
 atlas page).
+
+
+## Pak paths are sandboxed too
+
+A `.pak` is read BEFORE the filesystem VFS guard, so `pack.Archive.init`
+rejects entries with an empty, absolute or `..`-containing path with
+`error.UnsafePath`; `pack.writeAlloc` refuses the same sources. Otherwise a
+pak entry named `../secret` would let a script read outside the project root
+even though `VFS.resolve` rejects the identical path on disk.
+
+
+## Audio stream windows
+
+`Bank.refillSlot` follows the device cursor and seeks the file when the cursor
+leaves the prefetched window. If the backend's `streamSeek` fails, the bank now
+publishes an EMPTY window (`base_frame = consumed`, silence on read) instead of
+refilling from an unknown file position and labelling those frames as the ones
+the device is playing. A regression test forces the seek to fail and checks the
+silence.

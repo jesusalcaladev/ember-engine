@@ -53,6 +53,8 @@ typedef struct EmberUiDrawCmd {
 
 /* Smoke-test / link probe. */
 const char* ember_rmlui_version(void);
+/* Debug: id of the topmost element under a point (empty string when none). */
+const char* ember_rmlui_element_at(EmberUiContext* ctx, int x, int y);
 
 /* Native Lua: attach RmlUI/RmlLua to the engine's EXISTING lua_State so game
  * logic and UI documents share one state. `replace_print` is disabled.

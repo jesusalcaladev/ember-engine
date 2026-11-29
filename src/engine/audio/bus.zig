@@ -52,6 +52,10 @@ pub const Registry = struct {
 
     /// Returns the bus index by name, or null if the name is not registered.
     pub fn idOfName(self: *const Self, name: []const u8) ?u8 {
+        // Empty names are the DEFAULT state of buses 1..15, not identifiers.
+        // Without this, `audio.bus_id("")` silently returned bus 1 and a
+        // typo'd name routed a voice to an unnamed, unducked bus.
+        if (name.len == 0) return null;
         for (self.buses, 0..) |bus, i| {
             if (std.mem.eql(u8, bus.name, name)) return @intCast(i);
         }
@@ -89,6 +93,10 @@ pub const Registry = struct {
 
     /// Sets a bus's gain. Bus 0's gain IS the master volume.
     pub fn setGain(self: *Self, id: u8, gain: f32) MutateError!void {
+        // `clamp` on NaN returns NaN: a script that divided by zero while
+        // computing a fade then set the music bus gain would poison every
+        // sample that bus mixes, with no error and no silence to notice.
+        if (!std.math.isFinite(gain)) return error.InvalidArgument;
         const bus = try self.getMut(id);
         bus.gain = std.math.clamp(gain, 0, 10);
     }
@@ -172,4 +180,27 @@ test "lock/unlock cycle allows editor mutations at load time" {
     r.unlock();
     try r.setGain(1, 0.3);
     try testing.expectEqual(@as(f32, 0.3), r.effectiveGain(1));
+}
+
+
+test "an empty bus name never resolves to an unnamed bus" {
+    var r = Registry.init();
+    // Bus 1 has the DEFAULT empty name until someone names it. Looking up
+    // "" used to return 1 — a script with a typo got a real but unnamed bus.
+    try testing.expect(r.idOfName("") == null);
+    try r.setName(1, "music");
+    try testing.expectEqual(@as(?u8, 1), r.idOfName("music"));
+    // Clear it again: still not an addressable name.
+    try r.setName(1, "");
+    try testing.expect(r.idOfName("") == null);
+}
+
+test "a non-finite bus gain is refused instead of poisoning the mix" {
+    var r = Registry.init();
+    try testing.expectError(error.InvalidArgument, r.setGain(1, std.math.nan(f32)));
+    try testing.expectError(error.InvalidArgument, r.setGain(0, std.math.inf(f32)));
+    try testing.expectEqual(@as(f32, 1), r.effectiveGain(1));
+    try testing.expectEqual(@as(f32, 1), r.effectiveGain(0));
+    try r.setGain(1, 0.25);
+    try testing.expectEqual(@as(f32, 0.25), r.effectiveGain(1));
 }

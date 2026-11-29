@@ -15,6 +15,10 @@ pub const trace = @import("trace.zig");
 pub const report = @import("report.zig");
 pub const loop = @import("loop.zig");
 pub const math = @import("math.zig");
+/// 3D-ready primitives (Vec3, Quat, Aabb3, Ray3, frustum + full Mat4 ops).
+/// They stay separate from the 2D `math` so the renderer's hot path and the
+/// `.zson` component ids are untouched — the 3D door is open, not walked through.
+pub const math3d = @import("math3d.zig");
 pub const random = @import("random.zig");
 pub const noise = @import("noise.zig");
 pub const global_noise = @import("global_noise.zig");

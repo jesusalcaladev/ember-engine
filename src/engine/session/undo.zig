@@ -212,6 +212,14 @@ pub fn UndoStack(comptime Ctx: type) type {
             return act.label;
         }
 
+        /// Drops every act at or after the cursor — the redo tail. The caller
+        /// frees the payloads it owns; this stack only owns the command records.
+        /// Keeping this here means a new act cannot forget to invalidate redo
+        /// (a forgotten invalidation replays a sequence that no longer exists).
+        pub fn dropRedo(self: *Self) void {
+            self.acts.shrinkRetainingCapacity(self.at);
+        }
+
         pub fn clear(self: *Self, allocator: std.mem.Allocator) void {
             self.acts.clearRetainingCapacity();
             self.at = 0;
@@ -444,4 +452,29 @@ test "undo and redo report nothing rather than lying" {
     try testing.expect(s.redo() == null);
     try testing.expect(!s.canUndo());
     try testing.expect(!s.canRedo());
+}
+
+test "dropRedo invalidates only the undone tail, not applied history" {
+    const a = testing.allocator;
+    var ledger = Ledger{};
+    var s = Stack.init();
+    defer s.deinit(a);
+
+    var one: Set = undefined;
+    var two: Set = undefined;
+    try s.push(a, set(&ledger, &one, 1, "one"));
+    try s.push(a, set(&ledger, &two, 2, "two"));
+    try testing.expect(!s.canRedo()); // both acts are applied; nothing to redo
+    try testing.expectEqualStrings("two", s.undoLabel().?);
+
+    _ = s.undo();
+    try testing.expect(s.canRedo());
+    s.dropRedo();
+    try testing.expect(!s.canRedo());
+    try testing.expectEqual(@as(usize, 1), s.depth());
+    try testing.expect(s.undoLabel() != null);
+    try testing.expect(s.redoLabel() == null);
+    // Undoing what is still applied keeps working — only the future was cut.
+    try testing.expectEqualStrings("one", s.undo().?);
+    try testing.expectEqual(@as(i32, 0), ledger.value);
 }

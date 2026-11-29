@@ -29,6 +29,11 @@ const batcher_mod = @import("batcher.zig");
 const ecs = @import("ecs");
 
 const World = ecs.World;
+// The culler lives in ecs (pure planes, no camera type, no GPU). The 2D rect
+// stays the fast path; this import lets a caller hand the SAME culling entry
+// point a 3D-style view-projection will use later to the 2D instance loop.
+const frustum = ecs.frustum;
+const math3d = core.math3d;
 const components = ecs.components;
 const Sprite = components.Sprite;
 const Transform = components.Transform;
@@ -99,6 +104,16 @@ pub const ViewRect = struct {
         if (x + half_w < self.min_x or x - half_w > self.max_x) return false;
         if (y + half_h < self.min_y or y - half_h > self.max_y) return false;
         return true;
+    }
+
+    /// The same rectangle as a 3D-ready frustum. An orthographic
+    /// view-projection over `[min_x, max_x] × [min_y, max_y]` with depth
+    /// `[0, 1]` produces planes whose inside IS this rectangle, so a caller
+    /// can use `ecs.frustum.Culler` in the 2D path without changing what is
+    /// drawn. Z is allowed [-1, 1], which covers every sprite's flat quad.
+    pub fn culler(self: ViewRect) frustum.Culler {
+        const vp = math3d.ortho(self.min_x, self.max_x, self.min_y, self.max_y, 0, 1);
+        return frustum.Culler.init(vp);
     }
 };
 
@@ -230,6 +245,31 @@ pub const Renderer2D = struct {
         view: ?ViewRect,
         resident: ?*const [4]u64,
     ) void {
+        self.collectImpl(world, alpha, view, resident, null);
+    }
+
+    /// The 3D-ready entry point into the SAME instance loop: a caller that has
+    /// a `frustum.Culler` (from `ViewRect.culler()` today, from a perspective
+    /// camera later) can cull with planes without a second render path. When
+    /// `culler` is null this is exactly `collectFiltered(world, alpha, null, resident)`.
+    pub fn collectWithCuller(
+        self: *Renderer2D,
+        world: *World,
+        alpha: f32,
+        culler: ?*const frustum.Culler,
+        resident: ?*const [4]u64,
+    ) void {
+        self.collectImpl(world, alpha, null, resident, culler);
+    }
+
+    fn collectImpl(
+        self: *Renderer2D,
+        world: *World,
+        alpha: f32,
+        view: ?ViewRect,
+        resident: ?*const [4]u64,
+        culler: ?*const frustum.Culler,
+    ) void {
         var q = world.query(.{ Transform, Sprite });
 
         while (q.nextBatch()) |batch| {
@@ -269,6 +309,18 @@ pub const Renderer2D = struct {
                     const half_w = @abs(sprite.size.x * t.scale.x) * 0.5;
                     const half_h = @abs(sprite.size.y * t.scale.y) * 0.5;
                     if (!v.sees(t.position.x, t.position.y, half_w, half_h)) {
+                        self.stats.culled += 1;
+                        continue;
+                    }
+                } else if (culler) |c| {
+                    // The same quad, expressed as an Aabb3 in the plane test.
+                    // Keeping it in the same place as the rect fast path means
+                    // the two cannot drift into different definitions of
+                    // "visible" — the equivalence is a test below.
+                    const t = &transforms[i];
+                    const half_w = @abs(sprite.size.x * t.scale.x) * 0.5;
+                    const half_h = @abs(sprite.size.y * t.scale.y) * 0.5;
+                    if (!c.containsFlatRect(t.position.x, t.position.y, half_w, half_h)) {
                         self.stats.culled += 1;
                         continue;
                     }
@@ -735,6 +787,7 @@ test "a sprite off the view is culled and a sprite on it is not" {
     try r.reserve(16);
 
     const view = ViewRect.around(0, 0, 100, 100, 0);
+    r.beginFrame();
     r.collectInView(&world, 0.0, view);
 
     try testing.expectEqual(@as(u32, 1), r.stats.instances);
@@ -806,6 +859,114 @@ test "a scaled sprite is culled by its scaled size, not its base one" {
     // matters here: without it, the two above would pop at the screen edge.
     try testing.expect(!tight.sees(20, 0, 5, 5));
     try testing.expect(!tight.sees(0, 30, 5, 5));
+}
+
+test "ViewRect.culler() draws exactly what the 2D rect fast path draws" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+
+    var world = World.init(allocator);
+    defer world.deinit();
+
+    // Inside, outside, hanging off each edge, a scaled giant background and
+    // a scaled small sprite. The two culling paths must agree on ALL of them.
+    const cases = [_]struct { x: f32, y: f32, size: f32, scale: f32 }{
+        .{ .x = 0, .y = 0, .size = 10, .scale = 1 },
+        .{ .x = 98, .y = 0, .size = 10, .scale = 1 },
+        .{ .x = 120, .y = 0, .size = 10, .scale = 1 },
+        .{ .x = 0, .y = -130, .size = 10, .scale = 1 },
+        .{ .x = 0, .y = 0, .size = 100, .scale = 4 }, // background
+        .{ .x = 500, .y = 500, .size = 2, .scale = 1 },
+    };
+    for (cases) |c| {
+        _ = try world.spawn(.{
+            Transform{ .position = .{ .x = c.x, .y = c.y }, .scale = .{ .x = c.scale, .y = c.scale } },
+            Sprite{ .size = .{ .x = c.size, .y = c.size } },
+        });
+    }
+
+    var r = Renderer2D.init(allocator);
+    defer r.deinit();
+    try r.reserve(cases.len + 1);
+
+    const view = ViewRect.around(0, 0, 100, 100, 0);
+    r.collectInView(&world, 0.0, view);
+    const rect_instances = r.stats.instances;
+    const rect_culled = r.stats.culled;
+
+    const culler = view.culler();
+    r.beginFrame();
+    r.collectWithCuller(&world, 0.0, &culler, null);
+    try testing.expectEqual(rect_instances, r.stats.instances);
+    try testing.expectEqual(rect_culled, r.stats.culled);
+    // The test is only useful if it actually culled something.
+    try testing.expect(rect_culled > 0);
+}
+
+test "50k sprites: the 3D-ready Culler path stays within its 2D budget" {
+    // A budget, not a feeling (spec §0 / AGENT.md §3). `zig build test` runs in
+    // Debug, where absolute milliseconds are meaningless; the gate that holds
+    // in EVERY build mode is the COST RELATIVE TO the established 2D rect path
+    // on the identical 50k scene. A 3D camera reusing this entry point must
+    // not turn into a frame-time regression when the renderer gains a Z axis.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const count: usize = 50_000;
+
+    var world = World.init(allocator);
+    defer world.deinit();
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const f: f32 = @floatFromInt(i);
+        _ = try world.spawn(.{
+            Transform{ .position = .{ .x = @mod(f * 7.0, 4000.0) - 2000.0, .y = @mod(f * 13.0, 4000.0) - 2000.0 } },
+            Sprite{ .size = .{ .x = 16, .y = 16 } },
+        });
+    }
+
+    var r = Renderer2D.init(allocator);
+    defer r.deinit();
+    try r.reserve(count);
+    r.lock();
+
+    const view = ViewRect.around(0, 0, 640, 360, 32);
+    const culler = view.culler();
+    var rect_ms: [16]f64 = undefined;
+    var cull_ms: [16]f64 = undefined;
+
+    // Warm up both paths so the first-touch page faults are not in the sample.
+    var warm: usize = 0;
+    while (warm < 4) : (warm += 1) {
+        r.beginFrame();
+        r.collectInView(&world, 0.0, view);
+        r.beginFrame();
+        r.collectWithCuller(&world, 0.0, &culler, null);
+    }
+    for (0..rect_ms.len) |frame| {
+        r.beginFrame();
+        const rect_start = core.time.monotonicNs();
+        r.collectInView(&world, 0.0, view);
+        rect_ms[frame] = @as(f64, @floatFromInt(core.time.monotonicNs() -% rect_start)) / @as(f64, @floatFromInt(std.time.ns_per_ms));
+
+        r.beginFrame();
+        const cull_start = core.time.monotonicNs();
+        r.collectWithCuller(&world, 0.0, &culler, null);
+        cull_ms[frame] = @as(f64, @floatFromInt(core.time.monotonicNs() -% cull_start)) / @as(f64, @floatFromInt(std.time.ns_per_ms));
+    }
+    std.mem.sort(f64, &rect_ms, {}, std.sort.asc(f64));
+    std.mem.sort(f64, &cull_ms, {}, std.sort.asc(f64));
+    const rect_p50 = rect_ms[rect_ms.len / 2];
+    const cull_p50 = cull_ms[cull_ms.len / 2];
+    std.debug.print("render2d 50k cull budget: rect p50 {d:.3} ms, Culler p50 {d:.3} ms ({d:.2}x), visible {d}, culled {d}\n", .{
+        rect_p50, cull_p50, cull_p50 / rect_p50, r.stats.instances, r.stats.culled,
+    });
+    try testing.expect(r.stats.culled > 0);
+    try testing.expect(r.stats.instances > 0);
+    // The plane path may cost more than four compares, but not arbitrarily
+    // more: 4x is the ceiling that keeps it viable for a 60 FPS frame.
+    try testing.expect(cull_p50 <= rect_p50 * 4.0);
 }
 
 test "a sprite on an evicted atlas page is skipped, not drawn" {

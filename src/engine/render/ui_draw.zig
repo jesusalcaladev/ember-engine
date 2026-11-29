@@ -269,6 +269,9 @@ fn drawPanel(em: *Emitter, e: ecs.Entity, rect: Rect2, layer: u8) void {
 fn drawProgress(em: *Emitter, e: ecs.Entity, rect: Rect2, layer: u8) void {
     const bar = em.world.get(e, components.UiProgressBar) orelse return;
     em.fill(rect, bar.bg_color, layer);
+    // `clamp` on NaN returns NaN, which would become a NaN half-extent in the
+    // GPU instance: the bar vanishes and the whole draw run looks corrupt.
+    if (!std.math.isFinite(bar.value)) return;
     const v = std.math.clamp(bar.value, 0, 1);
     if (v > 0) {
         em.fill(.{
@@ -585,4 +588,22 @@ test "an invisible widget emits nothing" {
     const stats = runFrame(&r2d, &world, .{});
     try testing.expectEqual(@as(usize, 0), stats.quads);
     try testing.expectEqual(@as(usize, 0), r2d.instanceSlice().len);
+}
+
+
+test "a non-finite progress value draws only the background, never NaN quads" {
+    var world = World.init(testing.allocator);
+    defer world.deinit();
+    _ = try world.spawn(.{components.UiProgressBar{
+        .layout = .{ .anchor = .top_left, .size = .{ .x = 100, .y = 10 } },
+        .value = std.math.nan(f32),
+    }});
+
+    var r2d = testR2D();
+    defer r2d.deinit();
+    const stats = runFrame(&r2d, &world, .{});
+    try testing.expectEqual(@as(usize, 1), stats.quads); // background only
+    for (r2d.instances[0..r2d.count]) |inst| {
+        for (inst.half) |half| try testing.expect(std.math.isFinite(half));
+    }
 }

@@ -100,14 +100,14 @@ pub const HotReload = struct {
         }
         const stat = try self.statOf(path);
 
-        // Seed from the registry when it already knows the asset (no second
-        // read); otherwise read the file once. A file that cannot be read seeds
-        // a 0 hash, which only means its first successful read counts as a
-        // change — the safe direction for a reload.
-        const seeded_hash: u64 = if (self.registry.getByPath(path)) |guid|
-            (if (self.registry.get(guid)) |e| e.content_hash else self.readHash(path) catch 0)
-        else
-            self.readHash(path) catch 0;
+        // Trust the FILE, never the registry's memory of it. The registry can
+        // be populated by an importer from a different revision of the file;
+        // seeding from that stale hash makes the first real edit compare equal
+        // to the seed and silently emit no change. One read at registration
+        // is cheap — the event-driven path still does zero I/O per frame.
+        // An unreadable file seeds 0: its first successful read counts as a
+        // change, which is the safe direction for a reload.
+        const seeded_hash: u64 = self.readHash(path) catch 0;
 
         const path_copy = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(path_copy);
@@ -124,6 +124,27 @@ pub const HotReload = struct {
     pub fn reloadPath(self: *HotReload, path: []const u8) !?Outcome {
         for (self.watched.items) |*w| {
             if (std.mem.eql(u8, w.path, path)) return self.checkOne(w);
+        }
+        return null;
+    }
+
+    /// Force a content check of one path, IGNORING the mtime/size prefilter.
+    /// Filesystems with coarse timestamps (or a copy that preserves them) can
+    /// replace bytes without moving either stat field; `reloadPath` would then
+    /// never look at the file. A directory watcher that fired but saw no
+    /// change, or a tool that suspects a stale texture, calls this instead.
+    /// The publish path is shared with `reloadPath`, so the callback and the
+    /// registry update cannot disagree between the two entry points.
+    pub fn verify(self: *HotReload, path: []const u8) !?Outcome {
+        for (self.watched.items) |*w| {
+            if (!std.mem.eql(u8, w.path, path)) continue;
+            const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, w.path, self.allocator, .limited(1 << 31)) catch |err| switch (err) {
+                error.FileNotFound => return null,
+                else => return err,
+            };
+            defer self.allocator.free(bytes);
+            const stat = self.statOf(w.path) catch null;
+            return self.publish(w, bytes, stat);
         }
         return null;
     }
@@ -155,8 +176,16 @@ pub const HotReload = struct {
         };
         defer self.allocator.free(bytes);
 
-        w.mtime_ns = stat.mtime.nanoseconds;
-        w.size = stat.size;
+        return self.publish(w, bytes, stat);
+    }
+
+    /// The one place a changed file becomes an observable change: hash, update
+    /// the watch record, refresh the registry and notify the consumer.
+    fn publish(self: *HotReload, w: *Watched, bytes: []const u8, stat: ?std.Io.File.Stat) !?Outcome {
+        if (stat) |now| {
+            w.mtime_ns = now.mtime.nanoseconds;
+            w.size = now.size;
+        }
 
         const hash = registry.hashBytes(bytes);
         if (hash == w.content_hash) return null; // touched, not edited
@@ -351,4 +380,78 @@ test "watching the same path twice keeps one entry, and still reloads" {
     // The single surviving entry still sees the edit.
     try testing.expect((try hr.reloadPath(path)) != null);
     try testing.expect((try hr.reloadPath(path)) == null);
+}
+
+// ── Hardening regressions ───────────────────────────────────────────────────
+
+test "verify catches a same-size rewrite that the mtime prefilter misses" {
+    const io = testIo();
+    var path_buf: [160]u8 = undefined;
+    const path = tempPath(&path_buf, "coarse-mtime.lua");
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    const before = "local x = 1\n";
+    const after = "local x = 2\n"; // SAME length, different bytes
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = before });
+
+    var reg = registry.AssetRegistry.init(testing.allocator);
+    defer reg.deinit();
+    var hr = HotReload.init(testing.allocator, io, &reg);
+    defer hr.deinit();
+    var rec = Recorder{};
+    hr.callback = Recorder.onChange;
+    hr.ctx = &rec;
+
+    try hr.watch(path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = after });
+
+    // Simulate a filesystem whose mtime granularity is coarser than the edit:
+    // the stat fields say "unchanged", so the event-driven fast path is blind.
+    const stat = try hr.statOf(path);
+    hr.watched.items[0].mtime_ns = stat.mtime.nanoseconds;
+    hr.watched.items[0].size = stat.size;
+    try testing.expect((try hr.reloadPath(path)) == null);
+    try testing.expectEqual(@as(usize, 0), rec.calls);
+
+    // The explicit content check reads the bytes anyway and publishes through
+    // the SAME path a normal edit uses.
+    const outcome = (try hr.verify(path)) orelse return error.ExpectedChange;
+    try testing.expectEqual(registry.hashBytes(after), outcome.content_hash);
+    try testing.expectEqual(@as(usize, 1), rec.calls);
+    try testing.expect((try hr.verify(path)) == null); // idempotent
+    try testing.expectEqual(@as(usize, 1), rec.calls);
+}
+
+test "watch seeds from the file, not a stale registry hash" {
+    const io = testIo();
+    var path_buf: [160]u8 = undefined;
+    const path = tempPath(&path_buf, "stale-registry.lua");
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    const old_bytes = "return 1\n";
+    const new_bytes = "return 2\n";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = old_bytes });
+
+    var reg = registry.AssetRegistry.init(testing.allocator);
+    defer reg.deinit();
+    // The registry claims the NEW content while the file still holds the OLD
+    // one — exactly what a save that updated the registry but failed to write
+    // (or an importer pointed at an older revision) leaves behind.
+    const stale_guid = try reg.register(.script, path, 7, registry.hashBytes(new_bytes));
+
+    var hr = HotReload.init(testing.allocator, io, &reg);
+    defer hr.deinit();
+    var rec = Recorder{};
+    hr.callback = Recorder.onChange;
+    hr.ctx = &rec;
+
+    try hr.watch(path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = new_bytes });
+
+    // With the old registry-seeded hash the edit compared EQUAL to the seed
+    // and vanished. Now it fires, and the registry's record is corrected.
+    const outcome = (try hr.verify(path)) orelse return error.ExpectedChange;
+    try testing.expectEqual(@as(usize, 1), rec.calls);
+    try testing.expectEqual(stale_guid, outcome.guid);
+    try testing.expectEqual(registry.hashBytes(new_bytes), reg.get(stale_guid).?.content_hash);
 }

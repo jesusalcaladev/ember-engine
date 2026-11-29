@@ -256,6 +256,9 @@ pub const ValidationError = error{
     EmptyProjectName,
     EmptyVersion,
     OutOfRange,
+    /// NaN and infinity pass BOTH `< min` and `> max` — a gravity of `nan`
+    /// used to validate clean and then poison the solver silently.
+    NonFinite,
     InvalidColor,
     TooManyLayers,
     EmptyLayerName,
@@ -408,6 +411,13 @@ fn asF64(value: anytype) f64 {
 }
 
 fn checkRange(diag: ?*parser.Diagnostics, section: []const u8, field: []const u8, meta: Field, value: f64) !void {
+    // `value < min` and `value > max` are BOTH false for NaN, and infinity is
+    // not caught by a bounded check written on one side only. The parser
+    // accepts `nan`/`inf`/`1e999` as float literals (std.fmt.parseFloat), so
+    // this is reachable from a normal project.config — not a synthetic struct.
+    if (!std.math.isFinite(value)) {
+        return fail(diag, section, field, ValidationError.NonFinite, "'{s}.{s}' must be a finite number, not {s}", .{ section, field, if (std.math.isNan(value)) "nan" else "inf" });
+    }
     if (meta.min) |min| {
         if (value < min) return fail(diag, section, field, ValidationError.OutOfRange, "{d} is below the minimum of {d}", .{ value, min });
     }

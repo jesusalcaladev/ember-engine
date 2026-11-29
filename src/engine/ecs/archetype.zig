@@ -115,11 +115,36 @@ pub const Archetype = struct {
         const current = self.capacity();
         if (n <= current) return;
         const wanted = @max(n, current + current / 2 + 1);
+        const old_entities = self.entities;
         const new_entities = try allocator.alloc(Entity, wanted);
-        @memcpy(new_entities[0..self.len], self.entities[0..self.len]);
-        if (self.entities.len > 0) allocator.free(self.entities);
+        @memcpy(new_entities[0..self.len], old_entities[0..self.len]);
         self.entities = new_entities;
-        for (self.columns) |*column| {
+
+        // ALL-OR-NOTHING. Growing column by column used to commit the new
+        // buffer before allocating the next one; a failure on column 2 left
+        // `capacity()` (from `entities.len`) claiming `wanted` rows while
+        // column 2 still held only the OLD bytes. Any write past the old
+        // stride was then out of bounds, with no error anywhere. Keep the old
+        // slices and unwind every committed column if a later allocation fails.
+        const olds = allocator.alloc([]u8, self.columns.len) catch {
+            self.entities = old_entities;
+            allocator.free(new_entities);
+            return error.OutOfMemory;
+        };
+        defer allocator.free(olds);
+        var grown: usize = 0;
+        errdefer {
+            // The NEW buffer is the one currently committed; free it and put
+            // the old one back, whatever its size was.
+            allocator.free(new_entities);
+            self.entities = old_entities;
+            for (0..grown) |i| {
+                const column = &self.columns[i];
+                allocator.rawFree(column.data, column.alignment(), @returnAddress());
+                column.data = olds[i];
+            }
+        }
+        for (self.columns, 0..) |*column, i| {
             const new_bytes = wanted * column.stride;
             // Runtime alignment: the allocator API takes comptime alignment
             // and columns are type-erased on purpose. rawAlloc/rawFree are the
@@ -127,11 +152,15 @@ pub const Archetype = struct {
             const raw = allocator.rawAlloc(new_bytes, column.alignment(), @returnAddress()) orelse
                 return error.OutOfMemory;
             const buf = raw[0..new_bytes];
+            olds[i] = column.data;
             const old_bytes = self.len * column.stride;
             if (old_bytes > 0) @memcpy(buf[0..old_bytes], column.data[0..old_bytes]);
             if (column.data.len > 0) allocator.rawFree(column.data, column.alignment(), @returnAddress());
             column.data = buf;
+            grown += 1;
         }
+        // Success: the old slices are no longer reachable from the archetype.
+        if (old_entities.len > 0) allocator.free(old_entities);
     }
 
     /// Appends a row for `e`; component bytes are undefined and the caller
@@ -253,4 +282,32 @@ test "archetype: mask matching with exclusions" {
     var transform_excluded = Mask.empty;
     transform_excluded.set(1);
     try std.testing.expect(!arch.matches(required, transform_excluded));
+}
+
+
+test "archetype growth is atomic when an allocator fails midway" {
+    const alloc = std.testing.allocator;
+    var arch = try Archetype.init(alloc, &.{ 1, 3, 4 }); // three columns
+    defer arch.deinit(alloc);
+    try arch.ensureCapacity(alloc, 4);
+    const e0 = entity.Entity{ .index = 0, .generation = 1 };
+    _ = try arch.pushRow(alloc, e0);
+    const before_capacity = arch.capacity();
+    const before_lens = [_]usize{ arch.columns[0].data.len, arch.columns[1].data.len, arch.columns[2].data.len };
+
+    // The first two allocations succeed (entities + column 0), the THIRD
+    // (column 1) fails. Nothing may be committed.
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 2 });
+    try std.testing.expectError(error.OutOfMemory, arch.ensureCapacity(failing.allocator(), 64));
+    try std.testing.expectEqual(before_capacity, arch.capacity());
+    try std.testing.expectEqual(before_lens[0], arch.columns[0].data.len);
+    try std.testing.expectEqual(before_lens[1], arch.columns[1].data.len);
+    try std.testing.expectEqual(before_lens[2], arch.columns[2].data.len);
+
+    // Still usable: a normal grow succeeds and the original row survives.
+    try arch.ensureCapacity(alloc, 64);
+    const e1 = entity.Entity{ .index = 1, .generation = 1 };
+    _ = try arch.pushRow(alloc, e1);
+    try std.testing.expectEqual(e0, arch.entities[0]);
+    try std.testing.expectEqual(e1, arch.entities[1]);
 }

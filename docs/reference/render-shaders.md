@@ -2,7 +2,7 @@
 
 **Sources:** `src/engine/render/shaders/*.wgsl`, `src/engine/render/backend_dawn.zig`
 
-The engine uses three WGSL shader modules, all embedded at compile time via `@embedFile`:
+WGSL modules are embedded at compile time via `@embedFile` and validated by Dawn's `tint` in `zig build shaders`:
 
 ```zig
 const quad_wgsl = @embedFile("shaders/quad.wgsl");
@@ -434,3 +434,17 @@ const GPU_TIMESTAMP_PERIOD_NS: f64 = 1.0;
 ```
 
 Instrumented passes: scene, smaa_edge, smaa_weights, smaa_blend, present-composite.
+
+
+## Mesh shader (`mesh3d.wgsl`)
+
+The 3D-ready instanced mesh pass. One 80-byte instance carries a column-major
+model matrix (`Transform3D.toMat4()`) plus a packed RGBA tint; the 36 cube
+corners come from `@builtin(vertex_index)`, so the CPU uploads matrices only.
+It reuses the scene camera uniform's first 64 bytes and writes three colour
+attachments: the scene colour (alpha-blended), the wildcard light layer, and a
+flat normal placeholder. Pipeline: `TriangleList`, one instance draw per batch,
+boot-created instance buffer (up to 8192 meshes).
+
+Source: `src/engine/render/shaders/mesh3d.wgsl`, resources in
+`src/engine/render/backend_dawn.zig`.

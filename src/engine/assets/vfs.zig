@@ -120,13 +120,24 @@ pub const VFS = struct {
     /// Builds `root/path` into `scratch`. Returns null (never overflows) when
     /// the joined path cannot fit.
     fn resolve(self: *const VFS, scratch: []u8, path: []const u8) ?[]const u8 {
-        // "." means "relative to cwd", so joining would only add a "./" prefix
-        // that no caller benefits from.
+        // A VFS is a SANDBOX, not a string joiner. Scripts and prefabs hand us
+        // paths; without this, `../` escapes the project root and an absolute
+        // path ignores it entirely — an asset read becomes an arbitrary file
+        // read. Reject both before touching the filesystem. A name like
+        // `a..b` is fine: only a whole `..` segment is dangerous.
+        var it = std.mem.splitScalar(u8, path, '/');
+        while (it.next()) |part| {
+            if (std.mem.eql(u8, part, "..")) return null;
+        }
+        // "." means "relative to cwd": a dev/open-root mode used by tools and
+        // tests, where an absolute temp path is legitimate. A VFS with a REAL
+        // root is a sandbox, so an absolute path would silently escape it.
         if (std.mem.eql(u8, self.root, ".")) {
             if (path.len > scratch.len) return null;
             @memcpy(scratch[0..path.len], path);
             return scratch[0..path.len];
         }
+        if (path.len > 0 and (path[0] == '/' or path[0] == '\\')) return null;
         return std.fmt.bufPrint(scratch, "{s}/{s}", .{ self.root, path }) catch null;
     }
 
@@ -227,4 +238,23 @@ test "a mounted pak serves entries and shadows the filesystem" {
     // A path the archive does not have falls through to the filesystem.
     try testing.expect(!vfs.exists("not/in/the/pak"));
     try testing.expectError(error.FileNotFound, vfs.readFileAlloc(testing.allocator, "not/in/the/pak"));
+}
+
+
+test "the VFS refuses paths that escape its root" {
+    var vfs = try VFS.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), "/tmp/opencode/ember-vfs-root", 16);
+    defer vfs.deinit();
+    var scratch: [max_path]u8 = undefined;
+
+    try testing.expect(vfs.resolve(&scratch, "assets/hero.png") != null);
+    try testing.expect(vfs.resolve(&scratch, "assets/./hero.png") != null);
+    try testing.expect(vfs.resolve(&scratch, "a..b/hero.png") != null); // not a parent segment
+    try testing.expect(vfs.resolve(&scratch, "../secret") == null);
+    try testing.expect(vfs.resolve(&scratch, "assets/../../secret") == null);
+    try testing.expect(vfs.resolve(&scratch, "/etc/passwd") == null);
+
+    // All three public entry points fail closed through `resolve`.
+    try testing.expectError(error.NameTooLong, vfs.readFileAlloc(testing.allocator, "../secret"));
+    try testing.expect(!vfs.exists("../secret"));
+    try testing.expect(vfs.fileSize("../secret") == null);
 }

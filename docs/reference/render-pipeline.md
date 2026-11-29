@@ -383,3 +383,20 @@ r2d.beginFrame();
 r2d.collect(&world, alpha);
 r2d.submit(renderer);
 ```
+
+## 3D-ready geometry (headless today)
+
+`render.Mesh3DInstance` is a 64-byte column-major model matrix plus a packed
+RGBA tint. `render.mesh3DFromTransform(&Transform3D, color)` builds one from a
+registered 3D transform, and `Renderer.drawMeshes3D(instances, count)` submits
+a whole batch through the renderer interface. The null backend consumes it
+today: one draw call, 36 vertices per box, bytes uploaded accounted like the
+sprite path, and non-finite matrices counted rather than silently drawn.
+Dawn has a real WGSL `mesh3d.wgsl` pipeline: boot-created shader/bind group/
+instance buffer, one `TriangleList` instanced draw of 36 generated cube
+corners, reusing the scene camera uniform. Its WGSL is validated by
+`zig build shaders` on every build.
+
+Source: `src/engine/render/render.zig`, `src/engine/render/backend_null.zig`.
+A regression test drives real `beginScene` → `drawMeshes3D` → `endScene` calls,
+and a measured gate covers 10k model-matrix uploads per frame.

@@ -10,6 +10,8 @@ pub const Context = opaque {};
 pub const Document = u64;
 pub const Element = u64;
 
+extern fn ember_rmlui_update(ctx: ?*Context, dt: f32) void;
+extern fn ember_rmlui_element_at(ctx: ?*Context, x: c_int, y: c_int) ?[*:0]const u8;
 extern fn ember_rmlui_element(ctx: ?*Context, doc: Document, id: [*:0]const u8) Element;
 extern fn ember_rmlui_set_style(ctx: ?*Context, el: Element, prop: [*:0]const u8, value: [*:0]const u8) void;
 extern fn ember_rmlui_get_value(ctx: ?*Context, el: Element) ?[*:0]const u8;
@@ -134,6 +136,14 @@ pub const DocumentView = struct {
 
     pub fn setAttribute(self: DocumentView, el: Element, name: [*:0]const u8, value: [*:0]const u8) bool {
         return ember_rmlui_set_attr(self.ctx, self.doc, el, name, value) != 0;
+    }
+
+    pub fn update(self: DocumentView) void {
+        ember_rmlui_update(self.ctx, 0);
+    }
+
+    pub fn elementAt(self: DocumentView, x: c_int, y: c_int) ?[*:0]const u8 {
+        return ember_rmlui_element_at(self.ctx, x, y);
     }
 
     pub fn box(self: DocumentView, id: [*:0]const u8) ?Box {

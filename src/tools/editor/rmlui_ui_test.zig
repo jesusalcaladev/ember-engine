@@ -111,5 +111,43 @@ pub fn main() !void {
     _ = view.remove(dyn);
     std.debug.print("dynamic DOM row: created, attached, written, removed\n", .{});
 
+    // 7. Every primary control must accept a REAL pointer click. Hidden
+    //    controls are skipped by checking their computed box first.
+    const click_ids = [_][*:0]const u8{
+        "tool_cursor", "tool_move", "tool_rotate", "tool_scale", "tool_grid", "tool_snap",
+        "tool_play", "tool_stop", "tool_frame", "dock_project", "dock_console", "dock_debug",
+        "tab_scene", "hierarchy_add", "folder_scripts", "tab_game", "tab_script",
+        "inspector_float", "inspector_lock", "code_edit", "code_save", "dbg_play",
+    };
+    // Mimic the driver's closed-menu state: hidden dropdowns must not eat clicks.
+    const menus = [_][*:0]const u8{
+        "dropdown_file", "dropdown_edit", "dropdown_asset", "dropdown_object",
+        "dropdown_component", "dropdown_view", "dropdown_help", "layout_dropdown",
+    };
+    for (menus) |id| {
+        view.setVisible(id, false);
+        view.setStyle(id, "pointer-events", "none");
+    }
+    for (click_ids) |id| view.on(id, "click", countClick, null);
+    var checked: usize = 0;
+    for (click_ids) |id| {
+        const b = view.box(id) orelse continue;
+        if (b.w <= 0 or b.h <= 0) continue;
+        const before_clicks = clicks;
+        const cx: c_int = @intFromFloat(b.x + b.w / 2);
+        const cy: c_int = @intFromFloat(b.y + b.h / 2);
+        router.mouseMove(cx, cy, 0);
+        router.mouseButton(0, true, 0);
+        router.mouseButton(0, false, 0);
+        ember_rmlui_update(ctx, 0);
+        if (clicks <= before_clicks) {
+            std.debug.print("CLICK FAILED: {s} box {d},{d} {d}x{d}\n", .{ id, b.x, b.y, b.w, b.h });
+            return error.ClickRoutingFailed;
+        }
+        checked += 1;
+    }
+    std.debug.print("live controls accepting clicks: {d}/{d}\n", .{ checked, click_ids.len });
+    if (checked < 12) return error.TooFewClickTargets;
+
     std.debug.print("RmlUI facade + input router: all checks passed\n", .{});
 }

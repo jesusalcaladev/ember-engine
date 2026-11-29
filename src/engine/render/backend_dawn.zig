@@ -39,6 +39,7 @@ const lit_wgsl = @embedFile("shaders/lit.wgsl");
 const particle_sim_wgsl = @embedFile("shaders/particle_sim.wgsl");
 const particle_draw_wgsl = @embedFile("shaders/particle_draw.wgsl");
 const ui_wgsl = @embedFile("shaders/ui.wgsl");
+const mesh3d_wgsl = @embedFile("shaders/mesh3d.wgsl");
 
 // ── M9: the GPU particle pool's measures ────────────────────────────────────
 //
@@ -418,6 +419,15 @@ pub const Backend = struct {
     /// atlas turns N alternating runs into at most 256 draws without a
     /// comparison sort or a per-frame allocation.
     sort_scratch: []render.SpriteInstance = &.{},
+    // ── 3D-ready mesh pipeline (WGSL) ─────────────────────────────────────
+    mesh_shader: wgpu.WGPUShaderModule,
+    mesh_bgl: wgpu.WGPUBindGroupLayout,
+    mesh_layout: wgpu.WGPUPipelineLayout,
+    mesh_bind_group: wgpu.WGPUBindGroup,
+    mesh_pipeline: wgpu.WGPURenderPipeline,
+    mesh_instance_buf: wgpu.WGPUBuffer,
+    mesh_capacity: u32,
+
     sampler: wgpu.WGPUSampler,
     /// Fallback 1x1 white texture so a sprite with no atlas still draws.
     white_tex: wgpu.WGPUTexture,
@@ -519,6 +529,8 @@ pub const Backend = struct {
     /// slot(1) + shape(1) + layer(1) + pad(1) + rot(4) = 36 bytes, exactly
     /// @sizeOf(render.SpriteInstance) — which asserts it at compile time.
     const SpriteInstanceBytes: u32 = 36;
+    /// 64 B model matrix + 4 B tint + 12 B pad, matching render.Mesh3DInstance.
+    const MeshInstanceBytes: u32 = @sizeOf(render.Mesh3DInstance);
     /// `Globals` in light.wgsl: mat4(64) + vec2 + vec2 + vec4(16) = 96. The
     /// ambient colour is here rather than in the instance because it is the
     /// same for every light in the frame, and per-instance means per-vertex.
@@ -557,6 +569,7 @@ pub const Backend = struct {
         .setClearColor = setClearColor,
         .endScene = endScene,
         .drawSprites = drawSprites,
+        .drawMeshes3D = drawMeshes3D,
         .gpuParticlesSimulate = gpuParticlesSimulate,
         .gpuParticlesDraw = gpuParticlesDraw,
         .drawLights = drawLights,
@@ -1578,6 +1591,71 @@ pub const Backend = struct {
         }) orelse return error.PipelineCreationFailed;
         resources_created += 1;
 
+        // ── 3D-ready mesh pipeline ──────────────────────────────────────────
+        // The camera uniform is the SAME 96-byte `sprite_uniform_buf` written
+        // by `beginScene`; the mesh shader reads only its first 64 bytes (the
+        // column-major view-projection). Boot-created, zero frame allocation.
+        const mesh_shader = try createShader(device, mesh3d_wgsl, "mesh3d.wgsl");
+        resources_created += 1;
+        const mesh_bgl = try createBindGroupLayout(device, &[_]wgpu.BindGroupLayoutEntry{.{
+            .binding = 0,
+            .visibility = wgpu.ShaderStage_Vertex,
+            .buffer_type = wgpu.BufferBindingType_Uniform,
+            .buffer_minBindingSize = 64,
+        }}, "mesh3d.bgl");
+        resources_created += 1;
+        const mesh_layout = try createPipelineLayout(device, &[_]wgpu.WGPUBindGroupLayout{mesh_bgl}, "mesh3d.layout");
+        resources_created += 1;
+        const mesh_bind_group = try createBindGroup(device, mesh_bgl, &[_]wgpu.BindGroupEntry{.{
+            .binding = 0,
+            .buffer = sprite_uniform_buf,
+            .offset = 0,
+            .size = 64,
+        }}, "mesh3d.bg");
+        resources_created += 1;
+        const mesh_capacity: u32 = @min(options.max_sprites, 8192);
+        const mesh_instance_buf = wgpu.wgpuDeviceCreateBuffer(device, &.{
+            .label = wgpu.StringView.from("mesh3d.instances"),
+            .usage = wgpu.BufferUsage_Vertex | wgpu.BufferUsage_CopyDst,
+            .size = @as(u64, mesh_capacity) * MeshInstanceBytes,
+        }) orelse return error.BufferCreationFailed;
+        resources_created += 1;
+        const mesh_attrs = [_]wgpu.VertexAttribute{
+            .{ .format = wgpu.VertexFormat_Float32x4, .offset = 0, .shaderLocation = 0 },
+            .{ .format = wgpu.VertexFormat_Float32x4, .offset = 16, .shaderLocation = 1 },
+            .{ .format = wgpu.VertexFormat_Float32x4, .offset = 32, .shaderLocation = 2 },
+            .{ .format = wgpu.VertexFormat_Float32x4, .offset = 48, .shaderLocation = 3 },
+            .{ .format = wgpu.VertexFormat_Unorm8x4, .offset = 64, .shaderLocation = 4 },
+        };
+        const mesh_vlayout = wgpu.VertexBufferLayout{
+            .stepMode = wgpu.VertexStepMode_Instance,
+            .arrayStride = MeshInstanceBytes,
+            .attributeCount = 5,
+            .attributes = &mesh_attrs,
+        };
+        const mesh_target = [_]wgpu.ColorTargetState{
+            .{ .format = format, .blend = @ptrCast(&blend) },
+            .{ .format = wgpu.TextureFormat_R8Unorm },
+            .{ .format = wgpu.TextureFormat_RGBA8Unorm },
+        };
+        const mesh_fragment = wgpu.FragmentState{
+            .module = mesh_shader,
+            .entryPoint = wgpu.StringView.from("fs_main"),
+            .targetCount = 3,
+            .targets = &mesh_target,
+        };
+        const mesh_pipeline = wgpu.wgpuDeviceCreateRenderPipeline(device, &.{
+            .label = wgpu.StringView.from("mesh3d.instanced"),
+            .layout = mesh_layout,
+            .primitive_topology = wgpu.PrimitiveTopology_TriangleList,
+            .vertex_module = mesh_shader,
+            .vertex_entryPoint = wgpu.StringView.from("vs_main"),
+            .vertex_bufferCount = 1,
+            .vertex_buffers = @ptrCast(&mesh_vlayout),
+            .fragment = &mesh_fragment,
+        }) orelse return error.PipelineCreationFailed;
+        resources_created += 1;
+
         // ── M2 SMAA resources ───────────────────────────────────────────────
         const smaa_shader = try createShader(device, smaa_wgsl, "smaa.wgsl");
         resources_created += 1;
@@ -1885,6 +1963,13 @@ pub const Backend = struct {
             .quad_vertex_buf = vertex_buf,
             .quad_index_buf = index_buf,
             .sprite_shader = sprite_shader,
+            .mesh_shader = mesh_shader,
+            .mesh_bgl = mesh_bgl,
+            .mesh_layout = mesh_layout,
+            .mesh_bind_group = mesh_bind_group,
+            .mesh_pipeline = mesh_pipeline,
+            .mesh_instance_buf = mesh_instance_buf,
+            .mesh_capacity = mesh_capacity,
             .particle_buf = particle_buf,
             .particle_state_buf = particle_state_buf,
             .particle_params_buf = particle_params_buf,
@@ -3845,6 +3930,53 @@ fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopa
     }
 
 
+    /// A real Dawn instanced draw: upload model matrices, bind the scene's
+    /// camera uniform and draw 36 generated cube corners per instance. The
+    /// layer/normal attachments are LOAD (the sprites already wrote them);
+    /// a mesh writes the wildcard layer for the pixels it covers.
+    fn drawMeshes3D(ptr: *anyopaque, instances: []const render.Mesh3DInstance, count: usize) void {
+        const self: *Backend = @ptrCast(@alignCast(ptr));
+        if (count == 0 or !self.scene_active) return;
+        const o = self.scene_target orelse return;
+        const n = @min(count, self.mesh_capacity);
+        if (n == 0) return;
+
+        const bytes: usize = @as(usize, n) * MeshInstanceBytes;
+        wgpu.wgpuQueueWriteBuffer(self.queue, self.mesh_instance_buf, 0, instances.ptr, bytes);
+        self.stats_data.upload_bytes += bytes;
+
+        const encoder = wgpu.wgpuDeviceCreateCommandEncoder(self.device, null) orelse return;
+        defer wgpu.wgpuCommandEncoderRelease(encoder);
+        const attachments = [_]wgpu.RenderPassColorAttachment{
+            .{ .view = o.color_view.?, .loadOp = wgpu.LoadOp_Load, .storeOp = wgpu.StoreOp_Store },
+            .{ .view = o.layer_view.?, .loadOp = wgpu.LoadOp_Load, .storeOp = wgpu.StoreOp_Store },
+            .{ .view = o.normal_view.?, .loadOp = wgpu.LoadOp_Load, .storeOp = wgpu.StoreOp_Store },
+        };
+        var pass_desc = wgpu.RenderPassDescriptor{
+            .colorAttachmentCount = 3,
+            .colorAttachments = @ptrCast(&attachments),
+        };
+        var timestamp_writes = self.timestampWrites();
+        if (timestamp_writes) |*tw| pass_desc.timestampWrites = tw;
+        const pass = wgpu.wgpuCommandEncoderBeginRenderPass(encoder, &pass_desc) orelse return;
+        defer wgpu.wgpuRenderPassEncoderRelease(pass);
+        self.stats_data.render_passes += 1;
+
+        wgpu.wgpuRenderPassEncoderSetPipeline(pass, self.mesh_pipeline);
+        self.stats_data.pipeline_changes += 1;
+        wgpu.wgpuRenderPassEncoderSetBindGroup(pass, 0, self.mesh_bind_group, 0, null);
+        self.stats_data.bind_group_changes += 1;
+        wgpu.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, self.mesh_instance_buf, 0, bytes);
+        wgpu.wgpuRenderPassEncoderDraw(pass, 36, @intCast(n), 0, 0);
+        self.stats_data.draw_calls += 1;
+        self.stats_data.vertex_count += @as(u64, n) * 36;
+
+        wgpu.wgpuRenderPassEncoderEnd(pass);
+        const cmd = wgpu.wgpuCommandEncoderFinish(encoder, null) orelse return;
+        defer wgpu.wgpuCommandBufferRelease(cmd);
+        wgpu.wgpuQueueSubmit(self.queue, 1, @ptrCast(&cmd));
+    }
+
     fn drawSprites(ptr: *anyopaque, instances: []const render.SpriteInstance, count: usize) void {
         const self: *Backend = @ptrCast(@alignCast(ptr));
         if (count == 0 or !self.scene_active) return;
@@ -4347,6 +4479,13 @@ fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopa
         wgpu.wgpuShaderModuleRelease(self.sprite_shader);
         wgpu.wgpuBufferRelease(self.sprite_uniform_buf);
         wgpu.wgpuBufferRelease(self.sprite_instance_buf);
+        // 3D-ready mesh pipeline
+        wgpu.wgpuRenderPipelineRelease(self.mesh_pipeline);
+        wgpu.wgpuBindGroupRelease(self.mesh_bind_group);
+        wgpu.wgpuPipelineLayoutRelease(self.mesh_layout);
+        wgpu.wgpuBindGroupLayoutRelease(self.mesh_bgl);
+        wgpu.wgpuShaderModuleRelease(self.mesh_shader);
+        wgpu.wgpuBufferRelease(self.mesh_instance_buf);
         // M9: the GPU particle resources.
         wgpu.wgpuBindGroupRelease(self.particle_sim_bind_group);
         wgpu.wgpuBindGroupRelease(self.particle_draw_bind_group);

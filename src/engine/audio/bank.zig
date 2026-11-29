@@ -32,6 +32,7 @@
 
 const std = @import("std");
 const audio = @import("audio.zig");
+const mix = @import("mixer.zig");
 
 const Pcm = audio.Pcm;
 
@@ -389,6 +390,17 @@ pub const Bank = struct {
                 st.window_start = consumed;
                 st.window_frames = 0;
                 st.eof = false;
+            } else {
+                // A failed seek leaves the FILE cursor somewhere unknown while
+                // `consumed` belongs to a different position. Continuing to
+                // read would publish frames 128.. under absolute label 400:
+                // the voice plays the right samples at the wrong time. The
+                // honest answer is silence for the rest of this stream.
+                st.window_start = consumed;
+                st.window_frames = 0;
+                st.eof = true;
+                self.publishWindow(slot);
+                return;
             }
         } else {
             const drop = consumed - st.window_start;
@@ -499,6 +511,7 @@ const testing = std.testing;
 /// the bank's budgeting and eviction can be tested with no device and no files.
 const FakeBackend = struct {
     var last_len_frames: u32 = 0;
+    var fail_seek: bool = false;
 
     fn createDevice(_: audio.DeviceDesc, _: audio.MixCallback, _: ?*anyopaque) ?*anyopaque {
         return null;
@@ -549,6 +562,7 @@ const FakeBackend = struct {
         return n;
     }
     fn streamSeek(handle: ?*anyopaque, frame: u32) bool {
+        if (fail_seek) return false;
         const s: *FakeStream = @ptrCast(@alignCast(handle.?));
         s.cursor = @min(frame, s.frames);
         return true;
@@ -729,4 +743,26 @@ test "an out-of-range slot reads as null rather than indexing past the table" {
     defer bank.deinit();
     try testing.expect(bank.get(9999) == null);
     try testing.expect(bank.get(0) == null); // free slot
+}
+
+
+test "a failed stream seek goes silent instead of playing wrong frames" {
+    const alloc = testing.allocator;
+    var bank = try Bank.init(alloc, 2, 1 << 20);
+    defer bank.deinit();
+    FakeBackend.fail_seek = false;
+    defer FakeBackend.fail_seek = false;
+
+    const slot = try bank.openStream(FakeBackend.device(), "seek:1000", 8);
+    try testing.expectEqual(@as(u32, 8), bank.peek(slot).?.windowFrames());
+
+    // The device jumps outside the prefetched window and the file cannot seek.
+    FakeBackend.fail_seek = true;
+    bank.noteStreamCursor(slot, 400);
+    bank.refillSlot(slot);
+    const p = bank.peek(slot).?;
+    try testing.expectEqual(@as(u32, 0), p.windowFrames());
+    try testing.expectEqual(@as(u32, 400), p.base_frame);
+    // Silence is the only safe answer; stale frames would be audible garbage.
+    try testing.expectEqual(@as(f32, 0), mix.sampleAt(p, 400, 0));
 }

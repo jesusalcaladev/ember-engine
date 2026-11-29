@@ -14,6 +14,7 @@ const std = @import("std");
 const engine = @import("engine");
 const physics = engine.physics;
 const core = engine.core;
+const math3d = engine.math3d;
 const platform = engine.platform;
 const render = engine.render;
 const render2d = engine.render2d;
@@ -32,6 +33,7 @@ const backend_dawn = engine.render.backend_dawn;
 const ecs = engine.ecs;
 const script = engine.script;
 const project = engine.project;
+const session = engine.session;
 /// M-project → M8: the one file that can see `project.config` AND `audio`.
 const project_hook = @import("project_hook.zig");
 const assets = engine.assets;
@@ -479,6 +481,12 @@ const Args = struct {
     scene: []const u8 = "",
     /// M14R: an optional .rml document to load into the GameContext.
     ui: []const u8 = "",
+    /// Attach an editor-style undo Model to the LIVE gameplay world so Lua's
+    /// `actor.spawn3d` acts can be replayed every frame (headless demo).
+    undo_demo: bool = false,
+    /// Drive the 3D-ready resolver + Camera3D from the REAL frame loop and
+    /// draw with it. Opt-in: 2D stays the default, the 3D door stays open.
+    camera3d: bool = false,
 };
 
 fn parseArgs(init: std.process.Init.Minimal) Args {
@@ -519,6 +527,10 @@ fn parseArgs(init: std.process.Init.Minimal) Args {
             if (it.next()) |v| args.scene = v;
         } else if (std.mem.eql(u8, arg, "--ui")) {
             if (it.next()) |v| args.ui = v;
+        } else if (std.mem.eql(u8, arg, "--camera3d")) {
+            args.camera3d = true;
+        } else if (std.mem.eql(u8, arg, "--undo-demo")) {
+            args.undo_demo = true;
         }
     }
     return args;
@@ -601,6 +613,176 @@ var lighting_hooks = script.context.LightingHooks{
             return @intCast(n);
         }
     }.f,
+};
+
+/// The 3D-ready camera driver — a REAL runtime frame path, not a parked type.
+///
+/// `zig build run -- --camera3d --headless --frames 3` resolves a two-node
+/// scene every frame, derives the view-projection from the parented Camera3D,
+/// counts what its frustum sees and draws with that camera. The 2D path is
+/// untouched unless the flag is given: 3D is a door, not a default.
+const Camera3DDriver = struct {
+    resolver: ecs.transform3d_system.Resolver,
+    nodes: [2]ecs.transform3d_system.Node,
+    camera: components.Camera3D,
+    tick: u64 = 0,
+    visible_points: usize = 0,
+    /// Scene marker: an entity named `camera3d` opts the SCENE into this path.
+    /// Found once at load (`findByName` is O(n)); the frame only does an O(1)
+    /// liveness check, so a 50k-actor level pays nothing per frame.
+    marker: ?ecs.Entity = null,
+    from_scene: bool = false,
+    /// Computed once per frame by `step`, reused by the draw call. Stepping at
+    /// draw time as well would advance the orbit twice and derive a SECOND
+    /// camera from a different tick — exactly the cull/draw divergence the
+    /// runtime's camera contract exists to prevent.
+    last_camera: render.Camera = .{},
+    /// Boot-sized stack of mesh instances for the 3D scene preview. No frame
+    /// allocation: the array lives in the driver for the whole session.
+    mesh_instances: [256]render.Mesh3DInstance = undefined,
+    meshes_drawn_total: u64 = 0,
+
+    fn init(allocator: std.mem.Allocator, aspect: f32) !Camera3DDriver {
+        var self = Camera3DDriver{
+            .resolver = try ecs.transform3d_system.Resolver.init(allocator, 2),
+            .nodes = undefined,
+            .camera = .{},
+        };
+        errdefer self.resolver.deinit();
+        self.nodes[0] = .{ .transform = .{ .position = .{ .x = 0, .y = 0, .z = 10 } } };
+        self.nodes[1] = .{ .transform = .{}, .parent = 0 };
+        self.camera.setPerspective(@as(f32, std.math.pi) / 3, aspect, 0.1, 1000);
+        return self;
+    }
+
+    fn deinit(self: *Camera3DDriver) void {
+        self.resolver.deinit();
+    }
+
+    /// Called once, after the scene is loaded. The marker's Transform is the
+    /// camera's world anchor: a level opts in through SCENE DATA, not a dev
+    /// flag, which is what makes this a first-class scene path.
+    fn bindScene(self: *Camera3DDriver, world: *ecs.World) void {
+        // PRIMARY: a registered `Camera3D` component — scene DATA, typed and
+        // serialized, not a magic name. The first camera in slot order wins,
+        // the same rule `Camera2D` uses.
+        var q = world.query(.{components.Camera3D});
+        if (q.next()) |row| {
+            const entity = row.entity();
+            self.marker = entity;
+            self.camera = world.get(entity, components.Camera3D).?.*;
+            self.from_scene = self.camera.enabled;
+            if (world.get(entity, components.Transform3D)) |t3| {
+                self.nodes[0].transform = t3.*;
+            } else if (world.get(entity, components.Transform)) |t2| {
+                self.nodes[0].transform.position.x = t2.position.x;
+                self.nodes[0].transform.position.y = t2.position.y;
+            }
+            if (self.from_scene) log.info("camera3d: scene declares a Camera3D component; 3D-ready path is active", .{});
+            return;
+        }
+        // COMPATIBILITY: scenes written before the component was registered
+        // can still opt in with an entity named `camera3d`.
+        self.marker = world.findByName("camera3d");
+        self.from_scene = self.marker != null;
+        if (self.from_scene) log.info("camera3d: scene declares a legacy 'camera3d' marker; 3D-ready path is active", .{});
+    }
+
+    /// Advances the scene, resolves the parent chain, and returns the camera
+    /// the frame will DRAW with. The frustum count goes into the frame report
+    /// so a headless run proves the camera really sees something.
+    fn step(self: *Camera3DDriver, world: *ecs.World, width: u32, height: u32) render.Camera {
+        if (self.marker) |e| {
+            if (world.isAlive(e)) {
+                if (world.get(e, components.Transform3D)) |t| {
+                    self.nodes[0].transform.position.x = t.position.x;
+                    self.nodes[0].transform.position.y = t.position.y;
+                } else if (world.get(e, components.Transform)) |t| {
+                    self.nodes[0].transform.position.x = t.position.x;
+                    self.nodes[0].transform.position.y = t.position.y;
+                }
+                self.from_scene = true;
+            } else {
+                self.from_scene = false;
+            }
+        }
+        self.tick += 1;
+        const angle = @as(f32, @floatFromInt(self.tick % 240)) * (std.math.pi / 120.0);
+        self.nodes[0].transform.position.x = @sin(angle) * 6.0;
+        _ = self.resolver.resolve(&self.nodes);
+
+        const cam = render.makeCamera3D(&self.camera, self.resolver.worldMatrix(1), width, height);
+        const planes = math3d.frustumPlanes(.{ .m = cam.vp });
+        const probes = [_]math3d.Vec3{ .{}, .{ .x = 2, .y = 0, .z = 0 }, .{ .x = 500, .y = 0, .z = 0 } };
+        var visible: usize = 0;
+        for (probes) |point| {
+            var inside = true;
+            for (planes) |plane| {
+                if (plane.signedDistance(point) < 0) {
+                    inside = false;
+                    break;
+                }
+            }
+            if (inside) visible += 1;
+        }
+        self.visible_points = visible;
+        self.last_camera = cam;
+        return cam;
+    }
+
+    /// Draws the scene's registered Transform3D rows as boxes through the
+    /// real mesh pipeline. Only called for a scene that opted into 3D via a
+    /// Camera3D component, so every existing 2D scene is unaffected.
+    fn drawMeshes(self: *Camera3DDriver, renderer: render.Renderer, world: *ecs.World) void {
+        // Scene lighting: the first enabled Light3D rows feed the lambert term.
+        var lights: [8]render.lighting3d.Directional = undefined;
+        var light_count: usize = 0;
+        var lq = world.query(.{components.Light3D});
+        while (lq.next()) |row| {
+            const light = row.get(components.Light3D);
+            if (!light.enabled or light_count >= lights.len) continue;
+            lights[light_count] = .{
+                .direction = light.direction,
+                .color = light.color,
+                .intensity = light.intensity,
+            };
+            light_count += 1;
+        }
+        var count: usize = 0;
+        var q = world.query(.{components.Transform3D});
+        while (q.next()) |row| {
+            if (count >= self.mesh_instances.len) break;
+            const entity = row.entity();
+            const t = world.get(entity, components.Transform3D).?;
+            const base = if (world.get(entity, components.Camera3D) != null)
+                [4]u8{ 255, 190, 60, 255 }
+            else
+                [4]u8{ 70, 150, 255, 255 };
+            const color = if (light_count == 0)
+                base
+            else
+                render.lighting3d.shade(
+                    t.rotation.rotate(math3d.Vec3.up),
+                    .{ .x = 0.15, .y = 0.15, .z = 0.2 },
+                    lights[0..light_count],
+                );
+            self.mesh_instances[count] = render.mesh3DFromTransform(t, color);
+            count += 1;
+        }
+        if (count > 0) {
+            renderer.drawMeshes3D(self.mesh_instances[0..count], count);
+            self.meshes_drawn_total += count;
+        }
+    }
+
+    /// The same camera, with the viewport fields patched for a framebuffer
+    /// that differs from the logical view. Matrices are NOT recomputed here.
+    fn cameraFor(self: *const Camera3DDriver, width: u32, height: u32) render.Camera {
+        var cam = self.last_camera;
+        cam.viewport_w = width;
+        cam.viewport_h = height;
+        return cam;
+    }
 };
 
 fn sceneCamera(view: ?ecs.camera.View, width: u32, height: u32) render.Camera {
@@ -1326,6 +1508,11 @@ fn loadBehaviorScripts(
 /// standing answer to "you allocated in the frame". A game that needs more
 /// raises this.
 const spawn_reserve = 4096;
+/// The 3D slice's ground: a finite box so a sphere can land and slide on it.
+const ground3d = [_]math3d.Aabb3{.{
+    .min = .{ .x = -200, .y = -10, .z = -200 },
+    .max = .{ .x = 200, .y = 0, .z = 200 },
+}};
 
 /// Everything that has to be re-established when the scene changes.
 ///
@@ -1342,6 +1529,19 @@ const SceneWiring = struct {
     behaviors: *script.Behaviors,
     physics: *physics.System,
     nav: *engine.script.nav.Grid,
+    /// Optional editor Model attached to the live world (--undo-demo).
+    model: ?*session.model.Model = null,
+    spawn_hooks: ?script.context.Spawn3DHooks = null,
+
+    fn spawnThroughModel(ctx: ?*anyopaque, x: f32, y: f32, z: f32, name: []const u8, with_camera: bool) ?u64 {
+        const m: *session.model.Model = @ptrCast(@alignCast(ctx orelse return null));
+        const position = math3d.Vec3{ .x = x, .y = y, .z = z };
+        const e = if (with_camera)
+            m.spawnCamera3D(position, name, .{}) catch return null
+        else
+            m.spawn3D(position, name) catch return null;
+        return @bitCast(ecs.Entity.toBits(e));
+    }
 
     fn reload(ctx: ?*anyopaque, world: *ecs.World) void {
         const self: *SceneWiring = @ptrCast(@alignCast(ctx orelse return));
@@ -1362,6 +1562,32 @@ const SceneWiring = struct {
         world.reserve(.{components.Transform, components.Name, components.Script}, spawn_reserve) catch |err| {
             log.warn("scene: could not reserve the scripted archetype ({s})", .{@errorName(err)});
         };
+        // `actor.spawn3d` has TWO fixed shapes: a 3D transform, optionally with
+        // a Camera3D. Reserved here so a Lua spawn during Play cannot allocate.
+        world.reserve(.{components.Transform3D, components.Name}, spawn_reserve) catch |err| {
+            log.warn("scene: could not reserve the 3D spawn archetype ({s})", .{@errorName(err)});
+        };
+        world.reserve(.{components.Transform3D, components.Name, components.Camera3D}, spawn_reserve) catch |err| {
+            log.warn("scene: could not reserve the 3D camera spawn archetype ({s})", .{@errorName(err)});
+        };
+        // The 3D gameplay slice: Lua-spawned actors carry Motion3D too.
+        world.reserve(.{components.Transform3D, components.Name, components.Motion3D}, spawn_reserve) catch |err| {
+            log.warn("scene: could not reserve the 3D motion spawn archetype ({s})", .{@errorName(err)});
+        };
+        world.reserve(.{components.Transform3D, components.Name, components.Camera3D, components.Motion3D}, spawn_reserve) catch |err| {
+            log.warn("scene: could not reserve the 3D camera+motion archetype ({s})", .{@errorName(err)});
+        };
+        // Scene validation is a LOAD-TIME report, never a frame cost: a broken
+        // light or a camera with no transform would silently draw nothing.
+        var problems: [16]session.scene_validation.Problem = undefined;
+        const bad = session.scene_validation.validate(world, &problems);
+        if (bad.len > 0) log.warn("scene validation: {d} problem(s), first kind {s}", .{ bad.len, @tagName(bad[0].kind) });
+
+        if (self.model) |m| {
+            // Route Lua 3D spawns through the editor's act stack.
+            self.spawn_hooks = .{ .ctx = m, .spawn = SceneWiring.spawnThroughModel };
+            self.behaviors.ctx.spawn3d_hooks = &self.spawn_hooks.?;
+        }
         // The archetypes `actor.add_component` can need: adding a component to
         // an actor that does not have it yet means a NEW archetype, and a new
         // archetype is an allocation the frame is not allowed to make.
@@ -1863,6 +2089,38 @@ pub fn main(init: std.process.Init.Minimal) !void {
     //
     // The built-in canonical scene is the default: `--scene game.zson` is how
     // a project ships its own.
+    // The scene's wiring, as a RELOAD HOOK.
+    //
+    // The scene load REPLACES the world, and everything wired to the old one
+    // goes with it: the signal queue's capacity (back to zero, so the first
+    // event PANICKED the process), the collision bridge's subscription (so the
+    // events had nowhere to arrive), the entity slots, the archetypes a spawn
+    // needs, the solver's bodies and the navigation grid.
+    //
+    // This is the ONE place that knows the list. It is registered once, here,
+    // and the world's reload path runs it every time — so there is no "did you
+    // remember to re-wire it?" left to get wrong.
+    // A borrowed Model records the same world the runtime draws — the editor
+    // and gameplay see ONE document, not two copies of it.
+    var editor_model: ?session.model.Model = if (args.undo_demo)
+        session.model.Model.initBorrowed(boot_alloc, &world)
+    else
+        null;
+    defer if (editor_model) |*m| m.deinit();
+    var wiring = SceneWiring{
+        .behaviors = &behaviors,
+        .physics = &physics_sys,
+        .nav = &nav_grid,
+        .model = if (editor_model) |*m| m else null,
+    };
+    world.onReload(.{ .ctx = @ptrCast(&wiring), .run = SceneWiring.reload }) catch |err| {
+        log.warn("could not register the scene reload hook: {s}", .{@errorName(err)});
+    };
+    // The world is replaced by the scene load below, so the hook runs right
+    // after it. Running it once here as well is harmless (it is idempotent) and
+    // covers the case of no scene at all: the built-in one needs the wiring too.
+    SceneWiring.reload(&wiring, &world);
+
     if (args.scene.len != 0) {
         loadScene(&behaviors, &world, &physics_sys, args.scene, boot_alloc);
     }
@@ -1875,29 +2133,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
     //
     // So the two archetypes a spawned actor can need, and the slots for the
     // actors, are reserved HERE — at load time, where allocating is allowed.
-    // The scene's wiring, as a RELOAD HOOK.
-    //
-    // The scene load REPLACES the world, and everything wired to the old one
-    // goes with it: the signal queue's capacity (back to zero, so the first
-    // event PANICKED the process), the collision bridge's subscription (so the
-    // events had nowhere to arrive), the entity slots, the archetypes a spawn
-    // needs, the solver's bodies and the navigation grid.
-    //
-    // This is the ONE place that knows the list. It is registered once, here,
-    // and the world's reload path runs it every time — so there is no "did you
-    // remember to re-wire it?" left to get wrong.
-    var wiring = SceneWiring{
-        .behaviors = &behaviors,
-        .physics = &physics_sys,
-        .nav = &nav_grid,
-    };
-    world.onReload(.{ .ctx = @ptrCast(&wiring), .run = SceneWiring.reload }) catch |err| {
-        log.warn("could not register the scene reload hook: {s}", .{@errorName(err)});
-    };
-    // The world is replaced by the scene load below, so the hook runs right
-    // after it. Running it once here as well is harmless (it is idempotent) and
-    // covers the case of no scene at all: the built-in one needs the wiring too.
-    SceneWiring.reload(&wiring, &world);
 
     // ── M9: the scene-transition fader. Owned by the runtime like the camera:
     // it is engine state that outlives a script, and the `scene.*` bindings
@@ -2296,6 +2531,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // `null` means the scene has no enabled Camera2D, and that is not an error:
     // the culler then draws everything, exactly as it did before M4.5.
     var camera_view: ?ecs.camera.View = null;
+    var stats3d: physics.system3d.Stats = .{};
+    // Optional 3D-ready driver. Allocated at boot, stepped inside the frame,
+    // and deallocated with the runtime — no frame-loop allocation.
+    // FIRST-CLASS: the 3D scene graph is part of every runtime scene, not a
+    // debug flag. It is constructed, resolved and reported each frame; a scene
+    // opts into drawing with it by declaring an entity named "camera3d".
+    var camera3d_driver = try Camera3DDriver.init(boot_alloc, @as(f32, @floatFromInt(view_w)) / @as(f32, @floatFromInt(view_h)));
+    defer camera3d_driver.deinit();
+    camera3d_driver.bindScene(&world);
+    if (args.camera3d) camera3d_driver.from_scene = true; // headless override
 
     // ── M14: the UI button → Lua signal sink.
     // A completed click reaches Lua as `on_signal("ui_pressed", { id, entity })`
@@ -2642,6 +2887,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // Actor.worldPosition() in a parented scene reads uninitialised scratch
         // and the renderer ignores the chain entirely.
         if (steps > 0 and world.hierarchy.enabled) world.hierarchy.resolve(&world);
+        if (steps > 0) physics.system3d.step(&world, fixed_dt * @as(f32, @floatFromInt(steps)), &ground3d, &stats3d);
         // ── M4.5: the Camera2D system, once per fixed window (not per step).
         // The camera is what the player LOOKS at, so it belongs to the rendered
         // frame, and stepping it once per sub-step would advance follow and
@@ -2652,6 +2898,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             @floatFromInt(view_w),
             @floatFromInt(view_h),
         );
+        _ = camera3d_driver.step(&world, view_w, view_h);
         // The physics FOCUS: the camera's centre. The activity tiers decide
         // how much physics a body gets from its distance to the focus, so a
         // focus that never moves tiers the whole world by its distance to the
@@ -2833,8 +3080,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
         if (has_window) {
             const fb = window.framebufferSize();
-            renderer.beginScene(target, sceneCamera(camera_view, fb.w, fb.h));
+            const draw_camera = if (camera3d_driver.from_scene) camera3d_driver.cameraFor(fb.w, fb.h) else sceneCamera(camera_view, fb.w, fb.h);
+            renderer.beginScene(target, draw_camera);
             r2d.submit(renderer);
+            if (camera3d_driver.from_scene) camera3d_driver.drawMeshes(renderer, &world);
             // The GPU particles are their own pass, between the sprites and
             // the light: the light has to reach them, or they would glow.
             gpu_particles.draw();
@@ -2844,8 +3093,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
         } else {
             // Headless: still exercise the whole M2 path against the null
             // backend so CI measures draw calls and batching for real.
-            renderer.beginScene(target, sceneCamera(camera_view, view_w, view_h));
+            const draw_camera = if (camera3d_driver.from_scene) camera3d_driver.cameraFor(view_w, view_h) else sceneCamera(camera_view, view_w, view_h);
+            renderer.beginScene(target, draw_camera);
             r2d.submit(renderer);
+            if (camera3d_driver.from_scene) camera3d_driver.drawMeshes(renderer, &world);
             gpu_particles.draw();
             lighting_drawn = lighting.render(&world, &r2d, renderer, lighting_env, frame_index);
             pumpUi(ui_context, real_dt);
@@ -2867,6 +3118,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
         frame_arena.endFrame();
         tracker.endFrame(); // end of the forbidden zone
+        if (editor_model) |*m| {
+            // Editor-runtime-gameplay loop on the SAME document: every act a
+            // Lua behavior recorded through `spawn3d` is undone and redone.
+            const acts = m.historyLen();
+            while (m.canUndo()) _ = m.undo();
+            while (m.canRedo()) _ = m.redo();
+            if (frame_count == 0) log.info("undo-demo: replayed {d} Lua-authored acts", .{acts});
+        }
         z.end(); // close the zone that wraps the frame
         prof.endFrame(); // records duration and drains zones
         if (has_window) window.input.endFrame();
@@ -2879,6 +3138,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // ── Acceptance report (M2)
     const st = renderer.stats();
     core.log.info("frames rendered: {d}", .{frame_count});
+    if (stats3d.bodies > 0) {
+        core.log.info("3d sim: {d} bodies, {d} contacts, {d} grounded", .{ stats3d.bodies, stats3d.contacts, stats3d.grounded });
+    }
+    if (camera3d_driver.from_scene) {
+        core.log.info("camera3d: {d} mesh instances drawn through the render pipeline", .{camera3d_driver.meshes_drawn_total});
+    }
     // The sprite count was a literal `0` with a TODO beside it, printed in a line
     // that reads as a measurement. So the canonical scene reported "0 sprites ->
     // N draw calls" and nobody could tell from the output whether the world had

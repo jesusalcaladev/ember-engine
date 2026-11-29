@@ -43,6 +43,11 @@ pub const Backend = struct {
     /// end-to-end test can then tell "the new lighting model was assembled" from
     /// "the lights were gathered and nothing ever consumed them".
     light_resolves: u32 = 0,
+    /// 3D geometry path: instance count and the number of NON-FINITE model
+    /// matrices seen (a NaN matrix would produce an invisible mesh on a real
+    /// backend; here it is counted so a caller can detect it).
+    meshes_drawn: u64 = 0,
+    mesh_nan_models: u64 = 0,
     /// M5: one pass when an editor overlay drew, 0 otherwise.
     overlay_passes: u32 = 0,
     stats_data: render.FrameStats = .{},
@@ -61,6 +66,7 @@ pub const Backend = struct {
         .setClearColor = setClearColor,
         .endScene = endScene,
         .drawSprites = drawSprites,
+        .drawMeshes3D = drawMeshes3D,
         .gpuParticlesSimulate = gpuParticlesSimulate,
         .gpuParticlesDraw = gpuParticlesDraw,
         .drawLights = drawLights,
@@ -269,6 +275,29 @@ fn drawSprites(ptr: *anyopaque, instances: []const render.SpriteInstance, count:
     /// The null backend has no GPU, so the simulation is a no-op and the draw
     /// counts what a real one would have drawn. The metrics stay comparable
     /// between the two backends, which is the point of the null backend.
+    /// The 3D-ready geometry path, headless: validate the model matrices and
+    /// account for the uploads a Dawn instanced draw would perform. One draw
+    /// per batch, 36 vertices per box — the same accounting discipline as the
+    /// sprite path, so the budget gate means the same thing here.
+    fn drawMeshes3D(ptr: *anyopaque, instances: []const render.Mesh3DInstance, count: usize) void {
+        const self: *Backend = @ptrCast(@alignCast(ptr));
+        const n = @min(count, instances.len);
+        if (n == 0) return;
+        for (instances[0..n]) |inst| {
+            for (inst.model) |v| {
+                if (!std.math.isFinite(v)) {
+                    self.mesh_nan_models += 1;
+                    break;
+                }
+            }
+        }
+        self.meshes_drawn += @intCast(n);
+        self.stats_data.draw_calls += 1;
+        self.stats_data.render_passes += 1;
+        self.stats_data.vertex_count += @intCast(n * 36);
+        self.stats_data.upload_bytes += n * @sizeOf(render.Mesh3DInstance);
+    }
+
     fn gpuParticlesSimulate(ptr: *anyopaque, dt: f32, params: []const u8, emitter_count: u32) void {
         _ = dt;
         _ = params;

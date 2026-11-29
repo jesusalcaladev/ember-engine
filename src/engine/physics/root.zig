@@ -71,6 +71,11 @@ pub const DebugQuad = debug.DebugQuad;
 /// M15: the tilemap's colliders — the tiles a level stands on ✓.
 pub const tilemap = @import("tilemap.zig");
 
+/// 3D narrow-phase primitives (spheres, boxes, rays) for the 3D scene path.
+pub const collision3d = @import("collision3d.zig");
+pub const system3d = @import("system3d.zig");
+pub const System3D = system3d;
+
 /// Creates a world on the chosen backend.
 ///
 /// `backend` is a comptime tag rather than a string so a typo is a compile

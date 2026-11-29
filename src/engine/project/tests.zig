@@ -507,6 +507,50 @@ test "project.config: validation diagnostics name the section and field" {
     try std.testing.expect(std.mem.indexOf(u8, diag.text(), "physics.gravity") != null);
 }
 
+test "project.config: NaN and infinity are rejected instead of passing range checks" {
+    var cfg = Config{};
+    defer cfg.deinit();
+
+    // Both comparisons in `checkRange` are false for NaN, so without the
+    // explicit finite check a physics gravity of nan validated clean and
+    // poisoned every body on the next fixed step.
+    cfg.physics.gravity = std.math.nan(f64);
+    var diag: parser.Diagnostics = .{};
+    try std.testing.expectError(schema.ValidationError.NonFinite, schema.validateDiag(&cfg, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.text(), "physics.gravity") != null);
+    try std.testing.expect(std.mem.indexOf(u8, diag.text(), "finite") != null);
+
+    cfg.physics.gravity = 9.8;
+    cfg.lighting.bleed = std.math.inf(f64);
+    try std.testing.expectError(schema.ValidationError.NonFinite, schema.validate(&cfg));
+    cfg.lighting.bleed = -std.math.inf(f64);
+    try std.testing.expectError(schema.ValidationError.NonFinite, schema.validate(&cfg));
+    cfg.lighting.bleed = 0.35;
+    try schema.validate(&cfg); // normal values still pass
+}
+
+test "project.config: a nan literal is refused at parse time, non-finite in memory at validation" {
+    // Two gates, on purpose. The tokenizer only accepts numeric characters,
+    // so `gravity nan` never reaches parseFloat. But `std.fmt.parseFloat`
+    // itself WOULD accept it, and a config can also be built in memory (a UI
+    // slider, a migration, a script) with a NaN that no parser saw. That is
+    // the case `validate` now closes.
+    const text =
+        \\project "Broken"
+        \\version "1"
+        \\physics {
+        \\  gravity nan
+        \\}
+        \\
+    ;
+    try std.testing.expectError(error.TypeMismatch, parser.parse(std.testing.allocator, text));
+
+    var cfg = Config{};
+    defer cfg.deinit();
+    cfg.physics.gravity = @floatCast(std.math.inf(f64));
+    try std.testing.expectError(schema.ValidationError.NonFinite, schema.validate(&cfg));
+}
+
 // ── Leniency the format promises ────────────────────────────────────────────
 
 test "project.config: comments and blank lines are accepted" {

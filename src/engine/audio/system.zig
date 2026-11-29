@@ -430,12 +430,17 @@ pub const Audio = struct {
     }
 
     pub fn setMasterGain(self: *Self, gain: f32) void {
+        // `clamp` on NaN returns NaN, and the device multiplies EVERY mixed
+        // sample by this value: one bad slider value silences/poisons the whole
+        // game with no error. Ignore the request instead.
+        if (!std.math.isFinite(gain)) return;
         self.master_gain = std.math.clamp(gain, 0, 4);
     }
 
     /// Sets a bus gain by id. Applied by the device at the next buffer.
     pub fn setBusGain(self: *Self, id: u8, gain: f32) void {
         if (id >= bus_mod.bus_count) return;
+        if (!std.math.isFinite(gain)) return;
         self.bus_gain[id] = std.math.clamp(gain, 0, 10);
     }
 
@@ -1059,4 +1064,20 @@ test "reloading a path the bank does not know loads it" {
     // without knowing whether it is resident.
     try sys.reload("fresh:100");
     try testing.expect(sys.bank.find("fresh:100") != null);
+}
+
+
+test "non-finite gains are ignored by the live audio system" {
+    const alloc = testing.allocator;
+    const sys = try testSystem(alloc, 8);
+    defer sys.destroy();
+
+    sys.setMasterGain(1);
+    sys.setMasterGain(std.math.nan(f32));
+    sys.setMasterGain(std.math.inf(f32));
+    try testing.expectEqual(@as(f32, 1), sys.master_gain);
+
+    sys.setBusGain(1, 0.5);
+    sys.setBusGain(1, -std.math.inf(f32));
+    try testing.expectEqual(@as(f32, 0.5), sys.busGain(1));
 }

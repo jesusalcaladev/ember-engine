@@ -295,27 +295,32 @@ pub const Graph = struct {
     /// stack and a seen list, bounded: a graph is allowed to have a cycle, and a
     /// cycle through a recursive walk is a stack overflow.
     pub fn reachable(self: *const Graph, from: NodeId, target: NodeId) bool {
-        var stack = @as([max_walk]NodeId, @splat(0));
-        var seen = @as([max_walk]NodeId, @splat(0));
+        if (from == target) return true;
+        // A stack entry per node and a BITSET for seen, not a linear array scan:
+        // validation calls this once per node, so an O(n²) scan or a 512-node
+        // ceiling made a large state machine both slow and WRONG (every node
+        // past the old limit was reported unreachable).
+        var stack: [max_walk]NodeId = undefined;
+        var seen = std.StaticBitSet(max_walk + 1).empty;
         var depth: usize = 0;
-        var counted: usize = 0;
+
         stack[depth] = from;
         depth += 1;
+        seen.set(@intCast(from));
+
         while (depth > 0) {
             depth -= 1;
             const at = stack[depth];
             if (at == target) return true;
-            var known = false;
-            for (seen[0..counted]) |s| {
-                if (s == at) known = true;
-            }
-            if (known) continue;
-            if (counted < seen.len) {
-                seen[counted] = at;
-                counted += 1;
-            }
             for (self.edges.items) |e| {
                 if (e.from != at) continue;
+                if (e.to == target) return true;
+                if (seen.isSet(@intCast(e.to))) continue;
+                seen.set(@intCast(e.to));
+                // Marking on PUSH (not on pop) means no node is ever queued
+                // twice, so the stack bound is the node bound — not the number
+                // of edges. The guard stays for a caller that raised max_nodes
+                // past `max_walk` by hand.
                 if (depth >= stack.len) return false;
                 stack[depth] = e.to;
                 depth += 1;
@@ -458,7 +463,10 @@ pub const Graph = struct {
     }
 };
 
-const max_walk = 512;
+/// The walk bound matches the graph's default node ceiling (4096). It is a
+/// compile-time array size, so a caller that raises `max_nodes` beyond it still
+/// gets a bounded walk rather than a stack overflow.
+const max_walk = 4096;
 
 /// A length-prefixed reader: the same rule the writer uses, so a document is
 /// exactly what it was.
@@ -747,3 +755,51 @@ test "a document that is not a graph is refused, not half read" {
     try testing.expectError(error.BadFormat, decode(a, "zgraph 1\ngraph 5:brain\nnode 0\n"));
 }
 
+
+
+test "reachability and validation stay correct past the old 512-node ceiling" {
+    // A 600-state chain is well inside `max_nodes` (4096) but was beyond the
+    // old `max_walk` (512): `reachable` returned false for states that ARE on
+    // the path, and `validate` reported each of them as unreachable — a false
+    // diagnostic on a perfectly good machine.
+    var g = try Graph.init(testing.allocator, "long");
+    defer g.deinit();
+    const entry = try g.addNode(.entry, "start", 0, 0, "", "");
+    var prev = entry;
+    var last = entry;
+    var i: usize = 0;
+    while (i < 600) : (i += 1) {
+        const buf = try std.fmt.allocPrint(g.arena.allocator(), "state{d}", .{i});
+        const next = try g.addNode(.state, buf, @intCast(i), 0, "", "");
+        _ = try g.addEdge(prev, next, .transition, "", 1);
+        prev = next;
+        last = next;
+    }
+    try testing.expect(g.reachable(entry, last));
+    try testing.expect(!g.reachable(last, entry));
+
+    var problems: [64]Graph.Problem = undefined;
+    const found = g.validate(problems[0..]);
+    for (found) |problem| {
+        try testing.expect(problem.kind != .unreachable_state);
+    }
+    // The tail really has no way out: one legitimate dead end, nothing else.
+    try testing.expectEqual(@as(usize, 1), found.len);
+    try testing.expectEqual(Graph.ProblemKind.dead_end, found[0].kind);
+}
+
+test "a wide fan-out cannot overflow the walk stack" {
+    // Seen is marked on PUSH: 600 outgoing edges from one node used to grow
+    // the stack past its old 512 bound and return false for reachable targets.
+    var g = try Graph.init(testing.allocator, "wide");
+    defer g.deinit();
+    const entry = try g.addNode(.entry, "start", 0, 0, "", "");
+    var last = entry;
+    var i: usize = 0;
+    while (i < 600) : (i += 1) {
+        const buf = try std.fmt.allocPrint(g.arena.allocator(), "branch{d}", .{i});
+        last = try g.addNode(.state, buf, 0, @intCast(i), "", "");
+        _ = try g.addEdge(entry, last, .transition, "", 1);
+    }
+    try testing.expect(g.reachable(entry, last));
+}

@@ -373,14 +373,16 @@ test "an empty prefix offers the whole vocabulary" {
 
 test "after a dot, the members of that table" {
     const a = testing.allocator;
-    const src = "actor.get_posi";
+    // `get_position3d` now exists too, so use a prefix with exactly one match:
+    // the test is about NOT padding the list, not about this specific member.
+    const src = "actor.get_rotati";
     const items = try completeOf(src, @intCast(src.len), a);
     defer a.free(items);
     // Only one member matches this prefix, and the popup should say so rather
     // than padding the list.
     try testing.expectEqual(@as(usize, 1), items.len);
     const first = items[0];
-    try testing.expectEqualStrings("get_position", first.label);
+    try testing.expectEqualStrings("get_rotation", first.label);
     try testing.expectEqual(Kind.function, first.kind);
     // The detail and the doc come from the registry, so the popup can show a
     // signature without a second query.

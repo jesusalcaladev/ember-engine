@@ -333,7 +333,9 @@ pub const World = struct {
         // The moved row carries the default baseline for `id`: set the value.
         var dst = &self.archetypes.items[dst_index];
         const col = dst.findColumn(id).?;
-        dst.cellPtr(T, col, self.slots.items[e.index].row).* = value;
+        const cell = dst.cellPtr(T, col, self.slots.items[e.index].row);
+        cell.* = value;
+        if (comptime hasPreviousState(T)) seedPrevious(cell);
     }
 
     /// Removes one component. Returns false when the entity never had it.
@@ -566,16 +568,26 @@ pub const World = struct {
             // entity at the ORIGIN and it slides in from there (the previous
             // snapshot of a fresh Transform is (0,0,0,1) by default).
             if (comptime hasPreviousState(T)) {
-                arch.cellPtr(T, col, row).capturePrevious();
+                seedPrevious(arch.cellPtr(T, col, row));
             }
         }
+    }
+
+    /// Seeds the interpolation snapshot of a freshly written interpolating
+    /// component. Both `fillRow` (spawn) and `add` (a component that did not
+    /// exist on the row yet) must call it: a Transform added at x=100 whose
+    /// `prev` is still (0,0) makes the renderer slide it in from the origin
+    /// on its first frame, exactly the bug `fillRow` was written to prevent.
+    fn seedPrevious(value: anytype) void {
+        value.capturePrevious();
     }
 
     /// True for components whose `prev_*` snapshot must be seeded on creation.
     /// Kept as an explicit list rather than duck typing so adding a component
     /// with a different convention is a deliberate, reviewable line.
     fn hasPreviousState(comptime T: type) bool {
-        return T == components.Transform;
+        // The 3D transform has the same snapshot contract once registered.
+        return T == components.Transform or T == components.Transform3D;
     }
 
     /// Archetype for a key, creating it if this is the first time the world
@@ -836,4 +848,28 @@ test "add/remove across a wide archetype key uses the heap" {
     try std.testing.expect(world.has(e, components.Parent));
     try std.testing.expect(world.has(e, components.Velocity));
     try std.testing.expect(world.has(e, components.Transform));
+}
+
+test "adding a Transform seeds its interpolation snapshot like a spawn does" {
+    var world = World.init(std.testing.allocator);
+    defer world.deinit();
+
+    const e = try world.spawn(.{components.Name.init("player")});
+    // Adding the component LATER is a different code path from spawning with
+    // it (`add` writes a default-filled destination cell). Both must seed.
+    try world.add(e, components.Transform{
+        .position = .{ .x = 120, .y = -45 },
+        .rotation = 0.75,
+        .scale = .{ .x = 2, .y = 3 },
+    });
+    const t = world.get(e, components.Transform).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 120), t.prev_position.x, 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, -45), t.prev_position.y, 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.75), t.prev_rotation, 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 2), t.prev_scale.x, 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 3), t.prev_scale.y, 0.0001);
+    // A spawned Transform still gets the same treatment (the existing path).
+    const born = try world.spawn(.{components.Transform{ .position = .{ .x = 7, .y = 9 } }});
+    const born_t = world.get(born, components.Transform).?;
+    try std.testing.expectApproxEqAbs(@as(f32, 7), born_t.prev_position.x, 0.0001);
 }

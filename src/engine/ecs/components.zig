@@ -62,6 +62,13 @@ pub const ShaderMaterial = registry.ShaderMaterial;
 pub const Script = registry.Script;
 pub const StateMachine = registry.StateMachine;
 pub const Camera2D = registry.Camera2D;
+/// 3D-ready components are now REGISTERED (appended at the end of the list),
+/// so they have dense ids and canonical `.zson` names like every other type.
+pub const Camera3D = registry.Camera3D;
+pub const Camera3DProjection = registry.Camera3DProjection;
+pub const Transform3D = registry.Transform3D;
+pub const Light3D = registry.Light3D;
+pub const Motion3D = registry.Motion3D;
 pub const Timer = registry.Timer;
 pub const TimerType = registry.TimerType;
 pub const RigidBody2D = registry.RigidBody2D;

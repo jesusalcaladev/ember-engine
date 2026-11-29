@@ -51,6 +51,7 @@ const Transform = context_mod.Transform;
 const Sprite = context_mod.components.Sprite;
 const components = context_mod.components;
 const core_math = @import("core").math;
+const core_math3d = @import("core").math3d;
 const ShaderMaterial = context_mod.components.ShaderMaterial;
 /// The M8 emitter component the `sound.*` bindings read and write.
 const SoundEmitter2D = components.SoundEmitter2D;
@@ -186,6 +187,131 @@ fn lua_get_position(L: ?*lua_State) callconv(.c) c_int {
     lua.pushF32(L, t.position.x);
     lua.pushF32(L, t.position.y);
     return 2;
+}
+
+/// `spawn3d(x, y, z, opts?)` — the 3D sibling of `actor.spawn`. The component
+/// set is FIXED for the same reason as the 2D spawn: a new archetype allocates,
+/// and the runtime reserves both 3D sets at boot. A camera flag in `opts`
+/// produces the {Transform3D, Name, Camera3D} set, also reserved.
+fn lua_actor_spawn3d(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const x = lua.toF32(L, 1);
+    const y = lua.toF32(L, 2);
+    const z = lua.toF32(L, 3);
+    var name: []const u8 = "";
+    var with_camera = false;
+    var script_index: u32 = 0;
+    if (lua.isTable(L, 4)) {
+        lua.getField(L, 4, "name");
+        if (lua.isString(L, -1)) name = lua.toString(L, -1);
+        lua.pop(L, 1);
+        lua.getField(L, 4, "camera");
+        with_camera = lua.lua_toboolean(L, -1) != 0;
+        lua.pop(L, 1);
+        lua.getField(L, 4, "script");
+        if (lua.isNumber(L, -1)) script_index = @intFromFloat(@max(lua.toF32(L, -1), 0));
+        lua.pop(L, 1);
+    }
+    // Editor-owned worlds install a hook so a scripted spawn is recorded as
+    // an act. The gameplay runtime has no hook and takes the direct path.
+    if (ctx.spawn3d_hooks) |hooks| {
+        const bits = hooks.spawn(hooks.ctx, x, y, z, name, with_camera) orelse {
+            lua.pushNil(L);
+            return 1;
+        };
+        const hooked = Entity.fromBits(bits);
+        lua.lua_createtable(L, 0, 1);
+        stampEntity(L, hooked);
+        return 1;
+    }
+    var n = components.Name{};
+    n.set(name);
+    const t3 = components.Transform3D{ .position = .{ .x = x, .y = y, .z = z } };
+    // Same rule as `actor.spawn`: the SCRIPT is attached through the hook,
+    // not stored as a component here. That keeps the component set to exactly
+    // two reserved shapes, so a spawn never allocates a new archetype.
+    const motion = components.Motion3D{};
+    const e = (if (with_camera)
+        ctx.world.spawn(.{ t3, n, components.Camera3D{}, motion })
+    else
+        ctx.world.spawn(.{ t3, n, motion })) catch {
+        lua.pushNil(L);
+        return 1;
+    };
+    if (script_index != 0) {
+        if (ctx.actor_hooks) |hooks| {
+            _ = hooks.attach(hooks.ctx, @bitCast(Entity.toBits(e)), script_index);
+        }
+    }
+    lua.lua_createtable(L, 0, 1);
+    stampEntity(L, e);
+    return 1;
+}
+
+// ── actor: the registered 3D components ────────────────────────────────────
+// Transform3D and Camera3D are real registry entries now, so gameplay can
+// reach them through the Actor facade like any other component. Reads/writes
+// are one `world.get` and three or four number pushes: no table allocation.
+
+/// `set_velocity3d(self, x, y, z)` — gameplay's handle on the 3D slice.
+fn lua_actor_set_velocity3d(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const entity = entityOf(L, 1) orelse return 0;
+    const motion = ctx.world.get(entity, components.Motion3D) orelse return 0;
+    motion.velocity = .{ .x = lua.toF32(L, 2), .y = lua.toF32(L, 3), .z = lua.toF32(L, 4) };
+    return 0;
+}
+
+fn lua_actor_get_velocity3d(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const entity = entityOf(L, 1) orelse return 0;
+    const motion = ctx.world.get(entity, components.Motion3D) orelse return 0;
+    lua.pushF32(L, motion.velocity.x);
+    lua.pushF32(L, motion.velocity.y);
+    lua.pushF32(L, motion.velocity.z);
+    return 3;
+}
+
+fn lua_actor_get_position3d(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const entity = entityOf(L, 1) orelse return 0;
+    const t = ctx.world.get(entity, components.Transform3D) orelse {
+        lua.pushF32(L, 0);
+        lua.pushF32(L, 0);
+        lua.pushF32(L, 0);
+        return 3;
+    };
+    lua.pushF32(L, t.position.x);
+    lua.pushF32(L, t.position.y);
+    lua.pushF32(L, t.position.z);
+    return 3;
+}
+
+fn lua_actor_set_position3d(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const entity = entityOf(L, 1) orelse return 0;
+    const t = ctx.world.get(entity, components.Transform3D) orelse return 0;
+    t.position = .{ .x = lua.toF32(L, 2), .y = lua.toF32(L, 3), .z = lua.toF32(L, 4) };
+    return 0;
+}
+
+fn lua_actor_get_camera3d(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const entity = entityOf(L, 1) orelse return 0;
+    const cam = ctx.world.get(entity, components.Camera3D) orelse return 0;
+    lua.pushF32(L, cam.fov_y);
+    lua.pushF32(L, cam.aspect);
+    lua.pushF32(L, cam.near);
+    lua.pushF32(L, cam.far);
+    return 4;
+}
+
+fn lua_actor_set_camera3d(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const entity = entityOf(L, 1) orelse return 0;
+    const cam = ctx.world.get(entity, components.Camera3D) orelse return 0;
+    cam.setPerspective(lua.toF32(L, 2), lua.toF32(L, 3), lua.toF32(L, 4), lua.toF32(L, 5));
+    return 0;
 }
 
 // ── actor: spatial queries between actors ───────────────────────────────────
@@ -1556,6 +1682,7 @@ fn lua_actor_destroy(L: ?*lua_State) callconv(.c) c_int {
 
 const actor_regs = [_]luaL_Reg{
     .{ .name = "spawn", .func = lua_actor_spawn },
+    .{ .name = "spawn3d", .func = lua_actor_spawn3d },
     .{ .name = "find_by_name", .func = lua_actor_find_by_name },
     .{ .name = "destroy", .func = lua_actor_destroy },
     .{ .name = "entity_bits", .func = lua_actor_entity_bits },
@@ -1570,6 +1697,13 @@ const actor_regs = [_]luaL_Reg{
     .{ .name = "set_rotation", .func = lua_set_rotation },
     .{ .name = "get_name", .func = lua_get_name },
     .{ .name = "emit", .func = lua_emit },
+    // 3D-ready components (registered, not parked).
+    .{ .name = "get_position3d", .func = lua_actor_get_position3d },
+    .{ .name = "set_position3d", .func = lua_actor_set_position3d },
+    .{ .name = "get_camera3d", .func = lua_actor_get_camera3d },
+    .{ .name = "set_velocity3d", .func = lua_actor_set_velocity3d },
+    .{ .name = "get_velocity3d", .func = lua_actor_get_velocity3d },
+    .{ .name = "set_camera3d", .func = lua_actor_set_camera3d },
     // The batch pair: one call to write position+rotation+scale, one to read
     // every component back. Both exist because of the measured per-binding cost
     // (spec §2), and both are documented in `metadata.zig` like everything else
@@ -6509,6 +6643,116 @@ fn lua_audio_stats(L: ?*lua_State) callconv(.c) c_int {
 
 
 /// The `audio` table.
+// ── vec3: the 3D-ready spatial set ──────────────────────────────────────────
+// Same contract as vec2: `vec3.new` is the allocating table form for state;
+// every other function takes plain numbers and returns numbers, so a per-frame
+// calculation costs one C call and zero Lua allocations. The maths is
+// `core.math3d`, already used by the parked Camera3D — no duplicate formulas.
+
+const vec3_regs = [_]luaL_Reg{
+    .{ .name = "new", .func = lua_vec3_new },
+    .{ .name = "length", .func = lua_vec3_length },
+    .{ .name = "normalized", .func = lua_vec3_normalized },
+    .{ .name = "dot", .func = lua_vec3_dot },
+    .{ .name = "cross", .func = lua_vec3_cross },
+    .{ .name = "distance", .func = lua_vec3_distance },
+    .{ .name = "direction", .func = lua_vec3_direction },
+    .{ .name = "lerp", .func = lua_vec3_lerp },
+    .{ .name = null, .func = null },
+};
+
+/// A `{x=, y=, z=}` table OR three numbers, so callers may mix state tables
+/// with scalar registers freely — exactly how `vec2.*` behaves.
+fn readVec3Or3(L: ?*lua_State, idx: c_int) core_math3d.Vec3 {
+    if (lua.lua_type(L, idx) == lua.TTABLE) {
+        lua.getField(L, idx, "x");
+        const x = lua.toF32(L, -1);
+        lua.getField(L, idx, "y");
+        const y = lua.toF32(L, -1);
+        lua.getField(L, idx, "z");
+        const z = lua.toF32(L, -1);
+        lua.pop(L, 3);
+        return .{ .x = x, .y = y, .z = z };
+    }
+    return .{ .x = lua.toF32(L, idx), .y = lua.toF32(L, idx + 1), .z = lua.toF32(L, idx + 2) };
+}
+
+fn nextVec3(L: ?*lua_State, cursor: *c_int) core_math3d.Vec3 {
+    const v = readVec3Or3(L, cursor.*);
+    cursor.* += if (lua.lua_type(L, cursor.*) == lua.TTABLE) 1 else 3;
+    return v;
+}
+
+fn pushVec3(L: ?*lua_State, v: core_math3d.Vec3) void {
+    _ = lua.lua_createtable(L, 0, 3); // [v]
+    lua.pushF32(L, v.x);
+    lua.setField(L, -2, "x");
+    lua.pushF32(L, v.y);
+    lua.setField(L, -2, "y");
+    lua.pushF32(L, v.z);
+    lua.setField(L, -2, "z");
+}
+
+fn pushVec3Scalars(L: ?*lua_State, v: core_math3d.Vec3) c_int {
+    lua.pushF32(L, v.x);
+    lua.pushF32(L, v.y);
+    lua.pushF32(L, v.z);
+    return 3;
+}
+
+fn lua_vec3_new(L: ?*lua_State) callconv(.c) c_int {
+    pushVec3(L, readVec3Or3(L, 1));
+    return 1;
+}
+
+fn lua_vec3_length(L: ?*lua_State) callconv(.c) c_int {
+    var cursor: c_int = 1;
+    pushF32(L, nextVec3(L, &cursor).len());
+    return 1;
+}
+
+fn lua_vec3_normalized(L: ?*lua_State) callconv(.c) c_int {
+    var cursor: c_int = 1;
+    return pushVec3Scalars(L, nextVec3(L, &cursor).normalized());
+}
+
+fn lua_vec3_dot(L: ?*lua_State) callconv(.c) c_int {
+    var cursor: c_int = 1;
+    const a = nextVec3(L, &cursor);
+    const b = nextVec3(L, &cursor);
+    pushF32(L, a.dot(b));
+    return 1;
+}
+
+fn lua_vec3_cross(L: ?*lua_State) callconv(.c) c_int {
+    var cursor: c_int = 1;
+    const a = nextVec3(L, &cursor);
+    const b = nextVec3(L, &cursor);
+    return pushVec3Scalars(L, a.cross(b));
+}
+
+fn lua_vec3_distance(L: ?*lua_State) callconv(.c) c_int {
+    var cursor: c_int = 1;
+    const a = nextVec3(L, &cursor);
+    const b = nextVec3(L, &cursor);
+    pushF32(L, a.distance(b));
+    return 1;
+}
+
+fn lua_vec3_direction(L: ?*lua_State) callconv(.c) c_int {
+    var cursor: c_int = 1;
+    const a = nextVec3(L, &cursor);
+    const b = nextVec3(L, &cursor);
+    return pushVec3Scalars(L, b.sub(a).normalized());
+}
+
+fn lua_vec3_lerp(L: ?*lua_State) callconv(.c) c_int {
+    var cursor: c_int = 1;
+    const a = nextVec3(L, &cursor);
+    const b = nextVec3(L, &cursor);
+    return pushVec3Scalars(L, a.lerp(b, lua.toF32(L, cursor)));
+}
+
 const audio_regs = [_]luaL_Reg{
     .{ .name = "play_file", .func = lua_audio_play_file },
     .{ .name = "play_stream", .func = lua_audio_play_stream },
@@ -7148,6 +7392,10 @@ pub const registered_names = [_][]const u8{
     "actor.translate",           "actor.move_by",
     "actor.get_rotation",        "actor.set_rotation",
     "actor.get_name",            "actor.emit",
+    "actor.spawn3d",
+    "actor.get_position3d",      "actor.set_position3d",
+    "actor.get_camera3d",        "actor.set_camera3d",
+    "actor.set_velocity3d",      "actor.get_velocity3d",
     "actor.get_half_size",       "actor.distance_to",
     "actor.distance_to_point",   "actor.distance_squared_to",
     "actor.is_within_radius",    "actor.is_within_radius_of_point",
@@ -7191,6 +7439,11 @@ pub const registered_names = [_][]const u8{
     "vec2.damp",                 "vec2.project",
     "vec2.reject",               "vec2.snap",
     "vec2.closest_point_on_segment",
+    // vec3: the 3D-ready set from core.math3d
+    "vec3.new",                  "vec3.length",
+    "vec3.normalized",           "vec3.dot",
+    "vec3.cross",                "vec3.distance",
+    "vec3.direction",            "vec3.lerp",
     // input / log
               "input.is_action_pressed",
     "input.is_action_down",      "input.get_axis",
@@ -7561,6 +7814,7 @@ pub fn registerAll(L: ?*lua_State, ctx: *Context) void {
     installConstants(L);
     installModule(L, ctx, "audio", &audio_regs);
     installModule(L, ctx, "vec2", &vec2_regs);
+    installModule(L, ctx, "vec3", &vec3_regs);
     installModule(L, ctx, "input", &input_regs);
     installModule(L, ctx, "log", &log_regs);
     installModule(L, ctx, "globals", &globals_regs);
@@ -7697,6 +7951,8 @@ test "every binding in a module table is in the registry" {
         .{ .module = "actor", .names = &.{
             "get_position", "set_position", "translate", "move_by", "get_rotation",
             "set_rotation", "get_name", "emit", "set_transform", "get_all",
+            "get_position3d", "set_position3d", "get_camera3d", "set_camera3d", "spawn3d",
+            "set_velocity3d", "get_velocity3d",
             "distance_to", "distance_to_point", "distance_squared_to",
             "is_within_radius", "is_within_radius_of_point", "direction_to",
             "angle_to", "get_half_size", "set_linear_velocity", "get_linear_velocity",
@@ -7798,6 +8054,10 @@ test "every binding in a module table is in the registry" {
             "direction", "lerp", "dot", "cross", "angle", "angle_between", "rotate",
             "perpendicular", "clamp_length", "reflect", "from_angle", "to_vec",
             "clamped",
+        } },
+        .{ .module = "vec3", .names = &.{
+            "new", "length", "normalized", "dot", "cross", "distance",
+            "direction", "lerp",
         } },
         .{ .module = "audio", .names = &.{
             "play_file", "play_stream", "stop", "stop_all", "set_volume",

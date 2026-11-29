@@ -339,3 +339,15 @@ test "bakeAlloc imports, validates and packs in one call" {
     defer testing.allocator.free(lua);
     try testing.expectEqualStrings("function update() end", lua);
 }
+
+test "a truncated image is detected but refused at import, not half-loaded" {
+    const allocator = std.testing.allocator;
+    // The magic is enough for `detect`, but the decoder must reject a file
+    // that ends before IHDR. Returning a half-image would poison the atlas.
+    const header = one_px_png[0..8];
+    try testing.expect(detect("trunc.png", header) == .png);
+    try testing.expectError(error.InvalidImage, importOne(allocator, "trunc.png", header));
+    const full = try importOne(allocator, "full.png", &one_px_png);
+    defer if (full.image) |img| allocator.free(img.pixels);
+    try testing.expect(full.format == .png);
+}

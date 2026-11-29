@@ -213,6 +213,12 @@ pub const System = struct {
         self.stats.slab_denied = 0;
         self.stats.live = 0;
 
+        // The clock normally hands us a fixed positive dt, but a corrupted
+        // replay or a scripted time override can produce NaN. Integrating it
+        // would turn every live particle position into NaN — invisible, and
+        // impossible to tell from "the emitter produced nothing".
+        if (!std.math.isFinite(dt) or dt <= 0) return;
+
         var q = world.query(.{ Transform, Emitter });
         while (q.nextBatch()) |batch| {
             const transforms = batch.slice(Transform);
@@ -953,3 +959,32 @@ test "burst emits immediately and clear() empties without touching the recipe" {
     try testing.expect(em.playing);
 }
 
+
+
+test "a non-finite tick leaves particles finite and simulates nothing" {
+    const a = testing.allocator;
+    var sys = try testSystem(a, .{ .max_particles = 128, .max_emitters = 4 });
+    defer sys.deinit();
+    var w = try testWorldWithEmitter(a, Emitter{ .rate = 10, .capacity = 32 });
+    defer w.world.deinit();
+
+    // Seed a real particle first (rate 10/s = one every six 60 Hz ticks),
+    // then feed a poisoned delta.
+    var seed: usize = 0;
+    while (seed < 6) : (seed += 1) sys.fixedUpdate(&w.world, 1.0 / 60.0);
+    try testing.expect(sys.getStats().live > 0);
+    sys.fixedUpdate(&w.world, std.math.nan(f32));
+    const stats = sys.getStats();
+    try testing.expectEqual(@as(usize, 0), stats.emitters);
+    try testing.expectEqual(@as(usize, 0), stats.live);
+    const slab = slabOf(&sys, &w.world, w.entity);
+    var k: usize = 0;
+    while (k < slab.count) : (k += 1) {
+        try testing.expect(std.math.isFinite(sys.px[slab.first + @as(usize, k)]));
+        try testing.expect(std.math.isFinite(sys.py[slab.first + @as(usize, k)]));
+    }
+    // Valid ticks afterwards still work — the guard is not a latch.
+    seed = 0;
+    while (seed < 6) : (seed += 1) sys.fixedUpdate(&w.world, 1.0 / 60.0);
+    try testing.expect(sys.getStats().live > 0);
+}

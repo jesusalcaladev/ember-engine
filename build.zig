@@ -401,6 +401,7 @@ render_mod.addImport("assets", assets_mod);
     engine_mod.addImport("platform", platform_mod);
     engine_mod.addImport("audio", audio_mod);
     engine_mod.addImport("assets", assets_mod);
+    engine_mod.addImport("session", session_mod);
 
     // The render module declares extern Dawn procs, so anything that links the
     // engine whole (the runtime, the render tests) needs the libraries. They are
@@ -583,6 +584,9 @@ render_mod.addImport("assets", assets_mod);
     bench_mod.addImport("core", core_mod);
     bench_mod.addImport("ecs", ecs_mod);
     bench_mod.addImport("script", script_mod);
+    bench_mod.addImport("session", session_mod);
+    bench_mod.addImport("physics", physics_mod);
+    bench_mod.addImport("render", render_mod);
     bench_mod.linkSystemLibrary("luajit-5.1", .{});
     const bench = b.addExecutable(.{ .name = "ember-bench", .root_module = bench_mod });
     const bench_cmd = b.addRunArtifact(bench);

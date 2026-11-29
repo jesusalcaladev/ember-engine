@@ -4,6 +4,8 @@
 
 Minimal 2D math for the engine: `Vec2`, `Mat4`, `Rect2`, and a daily-use set of scalar math functions. Column-major matrices (compatible with WGSL `mat4x4<f32>`). Nothing here allocates memory.
 
+**3D-ready additions:** `core.math3d` (`Vec3`, `Quat`, `Aabb3`, `Ray3`, frustum planes, full 3D `Mat4` ops) lives in `src/engine/core/math3d.zig` and is documented in [docs/internals/math3d.md](../internals/math3d.md). It is a sibling of this 2D surface, not a rewrite of it.
+
 All functions are branch-light, allocation-free, and total on their domain — gameplay code leans on them every frame, so a NaN or a spike here is a bug, not an edge case.
 
 ---

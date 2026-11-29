@@ -13,6 +13,8 @@ pub const Field = struct {
     row: [*:0]const u8,
     /// Input id holding the numeric value; null for vector rows.
     input: ?[*:0]const u8,
+    /// Index into UiDriver.componentValue/applyField (legacy numeric store).
+    fi: usize = 0,
     label: []const u8,
     kind: Kind,
     owner: Owner,
@@ -24,27 +26,34 @@ const body_types = [_][]const u8{ "Static", "Dynamic", "Kinematic" };
 
 /// Order here IS the order of the Details panel.
 pub const fields = [_]Field{
-    .{ .row = "row_pos",          .input = null,          .label = "Position",         .kind = .number,     .owner = .transform,   .default = 0 },
-    .{ .row = "row_rot",          .input = "insp_rot",    .label = "Rotation",         .kind = .number,     .owner = .transform,   .default = 0 },
-    .{ .row = "row_scale",        .input = null,          .label = "Scale",            .kind = .number,     .owner = .transform,   .default = 1 },
-    .{ .row = "row_sprite_size",  .input = null,          .label = "Size",             .kind = .number,     .owner = .sprite,      .default = 1 },
-    .{ .row = "row_sprite_layer", .input = "insp_sprite_layer", .label = "Layer",       .kind = .number,     .owner = .sprite,      .default = 0 },
-    .{ .row = "row_sprite_order", .input = "insp_sprite_order", .label = "Order",       .kind = .number,     .owner = .sprite,      .default = 0 },
-    .{ .row = "row_sprite_shape", .input = null,          .label = "Shape",            .kind = .enumeration, .owner = .sprite,      .default = 0 },
-    .{ .row = "row_insp_f2",      .input = "insp_f2",     .label = "Gravity scale",    .kind = .number,     .owner = .rigid_body,  .default = 1 },
-    .{ .row = "row_insp_f3",      .input = "insp_f3",     .label = "Linear damping",   .kind = .number,     .owner = .rigid_body,  .default = 0 },
-    .{ .row = "row_insp_f4",      .input = "insp_f4",     .label = "Angular damping",  .kind = .number,     .owner = .rigid_body,  .default = 0 },
-    .{ .row = "row_insp_f8",      .input = "insp_f8",     .label = "Body type",        .kind = .enumeration, .owner = .rigid_body,  .default = 2, .enum_labels = &body_types },
-    .{ .row = "row_insp_f9",      .input = "insp_f9",     .label = "Fixed rotation",   .kind = .boolean,    .owner = .rigid_body,  .default = 0 },
-    .{ .row = "row_insp_f10",     .input = "insp_f10",    .label = "Allow sleep",      .kind = .boolean,    .owner = .rigid_body,  .default = 1 },
-    .{ .row = "row_insp_f11",     .input = "insp_f11",    .label = "Bullet",           .kind = .boolean,    .owner = .rigid_body,  .default = 0 },
-    .{ .row = "row_insp_f5",      .input = "insp_f5",     .label = "Half size X",      .kind = .number,     .owner = .collider,    .default = 0.5 },
-    .{ .row = "row_insp_f6",      .input = "insp_f6",     .label = "Half size Y",      .kind = .number,     .owner = .collider,    .default = 0.5 },
-    .{ .row = "row_insp_f7",      .input = "insp_f7",     .label = "Restitution",      .kind = .number,     .owner = .collider,    .default = 0 },
-    .{ .row = "row_insp_f12",     .input = "insp_f12",    .label = "Sensor",           .kind = .boolean,    .owner = .collider,    .default = 0 },
-    .{ .row = "row_insp_f13",     .input = "insp_f13",    .label = "Friction",         .kind = .number,     .owner = .collider,    .default = 0.3 },
-    .{ .row = "row_insp_f14",     .input = "insp_f14",    .label = "Density",          .kind = .number,     .owner = .collider,    .default = 1 },
+    .{ .row = "row_pos", .fi = 0,          .input = "pos_x",       .label = "Position X",       .kind = .number,     .owner = .transform,   .default = 0 },
+    .{ .row = "row_pos", .fi = 1,          .input = "pos_y",       .label = "Position Y",       .kind = .number,     .owner = .transform,   .default = 0 },
+    .{ .row = "row_rot", .fi = 15,          .input = "insp_rot",    .label = "Rotation",         .kind = .number,     .owner = .transform,   .default = 0 },
+    .{ .row = "row_scale", .fi = 16,        .input = "insp_sx",     .label = "Scale X",          .kind = .number,     .owner = .transform,   .default = 1 },
+    .{ .row = "row_scale", .fi = 17,        .input = "insp_sy",     .label = "Scale Y",          .kind = .number,     .owner = .transform,   .default = 1 },
+    .{ .row = "row_sprite_size", .fi = 18,  .input = null,          .label = "Size",             .kind = .number,     .owner = .sprite,      .default = 1 },
+    .{ .row = "row_sprite_layer", .fi = 20, .input = "insp_sprite_layer", .label = "Layer",       .kind = .number,     .owner = .sprite,      .default = 0 },
+    .{ .row = "row_sprite_order", .fi = 21, .input = "insp_sprite_order", .label = "Order",       .kind = .number,     .owner = .sprite,      .default = 0 },
+    .{ .row = "row_sprite_shape", .fi = 22, .input = null,          .label = "Shape",            .kind = .enumeration, .owner = .sprite,      .default = 0 },
+    .{ .row = "row_insp_f2", .fi = 2,      .input = "insp_f2",     .label = "Gravity scale",    .kind = .number,     .owner = .rigid_body,  .default = 1 },
+    .{ .row = "row_insp_f3", .fi = 3,      .input = "insp_f3",     .label = "Linear damping",   .kind = .number,     .owner = .rigid_body,  .default = 0 },
+    .{ .row = "row_insp_f4", .fi = 4,      .input = "insp_f4",     .label = "Angular damping",  .kind = .number,     .owner = .rigid_body,  .default = 0 },
+    .{ .row = "row_insp_f8", .fi = 8,      .input = "insp_f8",     .label = "Body type",        .kind = .enumeration, .owner = .rigid_body,  .default = 2, .enum_labels = &body_types },
+    .{ .row = "row_insp_f9", .fi = 9,      .input = "insp_f9",     .label = "Fixed rotation",   .kind = .boolean,    .owner = .rigid_body,  .default = 0 },
+    .{ .row = "row_insp_f10", .fi = 10,     .input = "insp_f10",    .label = "Allow sleep",      .kind = .boolean,    .owner = .rigid_body,  .default = 1 },
+    .{ .row = "row_insp_f11", .fi = 11,     .input = "insp_f11",    .label = "Bullet",           .kind = .boolean,    .owner = .rigid_body,  .default = 0 },
+    .{ .row = "row_insp_f5", .fi = 5,      .input = "insp_f5",     .label = "Half size X",      .kind = .number,     .owner = .collider,    .default = 0.5 },
+    .{ .row = "row_insp_f6", .fi = 6,      .input = "insp_f6",     .label = "Half size Y",      .kind = .number,     .owner = .collider,    .default = 0.5 },
+    .{ .row = "row_insp_f7", .fi = 7,      .input = "insp_f7",     .label = "Restitution",      .kind = .number,     .owner = .collider,    .default = 0 },
+    .{ .row = "row_insp_f12", .fi = 12,     .input = "insp_f12",    .label = "Sensor",           .kind = .boolean,    .owner = .collider,    .default = 0 },
+    .{ .row = "row_insp_f13", .fi = 13,     .input = "insp_f13",    .label = "Friction",         .kind = .number,     .owner = .collider,    .default = 0.3 },
+    .{ .row = "row_insp_f14", .fi = 14,     .input = "insp_f14",    .label = "Density",          .kind = .number,     .owner = .collider,    .default = 1 },
 };
+
+pub fn byFi(fi: usize) ?Field {
+    for (fields) |field| if (field.fi == fi) return field;
+    return null;
+}
 
 pub fn byInput(id: []const u8) ?Field {
     for (fields) |field| {

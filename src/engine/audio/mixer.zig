@@ -141,6 +141,10 @@ pub const Placement = struct {
 /// latency, and at these rates nobody hears the difference.
 pub fn resampleStep(source_rate: u32, output_rate: u32, pitch: f32) f32 {
     if (output_rate == 0) return 0;
+    // `NaN <= 0` is FALSE, so a pitch computed from a NaN parameter used to
+    // sail through and turn every resampled sample into NaN — a voice that
+    // silently vanishes with no error anywhere.
+    if (!std.math.isFinite(pitch)) return 0;
     if (pitch <= 0) return 0; // a zero or negative pitch is a degenerate request
     const src = @as(f32, @floatFromInt(source_rate));
     const out = @as(f32, @floatFromInt(output_rate));
@@ -154,6 +158,9 @@ pub fn resampleStep(source_rate: u32, output_rate: u32, pitch: f32) f32 {
 /// wrapping would restart the sound as a click.
 pub fn sampleAt(pcm: anytype, cursor: f32, channel: u16) f32 {
     if (pcm.frames == 0) return 0;
+    // `@intFromFloat(NaN)` is undefined behaviour; a NaN cursor comes from a
+    // corrupt voice position and would trap or read an arbitrary frame.
+    if (!std.math.isFinite(cursor)) return 0;
     // A stream Pcm carries only a WINDOW of a longer sound, addressed by an
     // absolute `base_frame`; a resident Pcm is the whole sound at frame 0. The
     // two paths are kept apart so the resident one is byte-for-byte what it
@@ -343,3 +350,21 @@ test "interleaved stereo reads the right channel" {
     try testing.expectApproxEqAbs(@as(f32, -0.5), sampleAt(pcm, 1, 1), 0.0001);
 }
 
+
+
+test "a non-finite pitch cannot poison the resampler" {
+    try std.testing.expectEqual(@as(f32, 0), resampleStep(48_000, 48_000, std.math.nan(f32)));
+    try std.testing.expectEqual(@as(f32, 0), resampleStep(48_000, 48_000, std.math.inf(f32)));
+    try std.testing.expectEqual(@as(f32, 0), resampleStep(48_000, 48_000, -std.math.inf(f32)));
+    try std.testing.expectEqual(@as(f32, 0), resampleStep(48_000, 48_000, 0));
+    try std.testing.expectApproxEqAbs(@as(f32, 1), resampleStep(48_000, 48_000, 1), 0.0001);
+}
+
+
+test "a non-finite sample cursor reads silence, never an arbitrary frame" {
+    const samples = [_]f32{ 1, 0.5, 0.25, 0 };
+    const pcm = .{ .frames = 2, .channels = 2, .sample_rate = 48000, .samples = &samples, .streaming = false };
+    try std.testing.expectEqual(@as(f32, 0), sampleAt(pcm, std.math.nan(f32), 0));
+    try std.testing.expectEqual(@as(f32, 0), sampleAt(pcm, std.math.inf(f32), 1));
+    try testing.expectApproxEqAbs(@as(f32, 1), sampleAt(pcm, 0, 0), 0.0001);
+}

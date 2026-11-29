@@ -74,7 +74,14 @@ pub const GameTime = struct {
     /// scale: a hitch is a hitch, and letting the scale multiply it would turn
     /// a 1 s freeze into a 2 s freeze at double speed.
     pub fn beginFrame(self: *GameTime, real_dt: f32) f32 {
-        const clamped = @min(real_dt, max_hitch_dt);
+        // A clock fed NaN is a clock frozen forever: the NaN spreads to
+        // `elapsed`, `delta` and the accumulator, and every `>=` test against
+        // it is false. A negative delta is a clock running backwards. Neither
+        // can come from a healthy platform timer, but both DO come from a bad
+        // timestamp in a replay, a test, or a scripted time override — and the
+        // engine must degrade to "no time passed", not corrupt the run.
+        const finite = if (std.math.isNan(real_dt) or real_dt < 0) @as(f32, 0) else real_dt;
+        const clamped = @min(finite, max_hitch_dt);
         self.unscaled_delta = clamped;
         self.delta = clamped * self.scale;
         self.unscaled_elapsed += clamped;
@@ -148,6 +155,14 @@ pub const FixedLoop = struct {
     /// by the SAME number, and two places applying the scale is two places to
     /// get it wrong. The hitch clamp belongs to the clock for the same reason.
     pub fn addTime(self: *FixedLoop, scaled_dt: f32) u32 {
+        // Same defence as `GameTime.beginFrame`, one layer down: even if a
+        // caller bypasses the clock, a NaN here must not turn every future
+        // `accumulator >= fixed_dt` into a silent permanent pause. And a zero
+        // or negative fixed step would divide by zero in `alpha`/`dropped`.
+        if (std.math.isNan(scaled_dt) or !(self.fixed_dt > 0)) {
+            self.dropped_this_frame = 0;
+            return 0;
+        }
         self.accumulator += scaled_dt;
         if (self.accumulator < 0) self.accumulator = 0;
 
@@ -168,6 +183,7 @@ pub const FixedLoop = struct {
 
     /// Simulation->render interpolation alpha in [0, 1).
     pub fn alpha(self: *const FixedLoop) f32 {
+        if (!(self.fixed_dt > 0)) return 0;
         return @max(0, @min(1, self.accumulator / self.fixed_dt));
     }
 };
@@ -257,6 +273,30 @@ test "the game clock refuses a scale it cannot honour" {
     try std.testing.expectEqual(@as(f32, GameTime.max_scale), clock.scale);
     clock.setScale(std.math.nan(f32));
     try std.testing.expectEqual(@as(f32, GameTime.max_scale), clock.scale); // a NaN is ignored
+}
+
+test "a malformed delta cannot poison the clock or freeze the loop" {
+    var clock = GameTime.init(1.0 / 60.0);
+    const elapsed_before = clock.elapsed;
+    const real_before = clock.unscaled_elapsed;
+    try std.testing.expectEqual(@as(f32, 0), clock.beginFrame(std.math.nan(f32)));
+    try std.testing.expectEqual(@as(f32, 0), clock.beginFrame(-1.0));
+    try std.testing.expectEqual(elapsed_before, clock.elapsed);
+    try std.testing.expectEqual(real_before, clock.unscaled_elapsed);
+
+    var loop = FixedLoop.init(1.0 / 60.0);
+    try std.testing.expectEqual(@as(u32, 1), loop.addTime(1.0 / 60.0));
+    const alpha_before = loop.alpha();
+    const dropped_before = loop.dropped_total;
+    try std.testing.expectEqual(@as(u32, 0), loop.addTime(std.math.nan(f32)));
+    try std.testing.expectEqual(alpha_before, loop.alpha());
+    try std.testing.expectEqual(dropped_before, loop.dropped_total);
+
+    // A loop constructed with an invalid step still answers deterministically
+    // instead of dividing by zero while counting dropped steps.
+    var broken = FixedLoop.init(0);
+    try std.testing.expectEqual(@as(u32, 0), broken.addTime(1.0));
+    try std.testing.expectEqual(@as(f32, 0), broken.alpha());
 }
 
 // ── Frame limiter (Godot-style `Engine.max_fps`) ────────────────────────────

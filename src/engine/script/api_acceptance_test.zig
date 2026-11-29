@@ -195,6 +195,33 @@ const checks = [_]Check{
     \\return math.abs(snap.x - 10) < 0.001 and math.abs(snap.y + 5) < 0.001
     \\  and math.abs(foot.x - 7) < 0.001 and math.abs(foot.y) < 0.001
     },
+    .{ .name = "actor.spawn3d creates a live Transform3D actor through the real VM", .text =
+    \\local node = actor.spawn3d(1, 2, 3, { name = "spawned3d" })
+    \\if node == nil then return false end
+    \\local x, y, z = actor.get_position3d(node)
+    \\if x ~= 1 or y ~= 2 or z ~= 3 then return false end
+    \\local camera = actor.spawn3d(0, 0, 9, { name = "spawnedcam", camera = true })
+    \\if camera == nil then return false end
+    \\local fov = actor.get_camera3d(camera)
+    \\return fov ~= nil
+    },
+    .{ .name = "vec3 exposes the 3D-ready math surface through a real VM", .text =
+    \\local v = vec3.new(3, 4, 0)
+    \\if v.x ~= 3 or v.y ~= 4 or v.z ~= 0 then return false end
+    \\if math.abs(vec3.length(3, 4, 0) - 5) > 0.001 then return false end
+    \\local nx, ny, nz = vec3.normalized(3, 4, 0)
+    \\if math.abs(nx - 0.6) > 0.001 or math.abs(ny - 0.8) > 0.001 or nz ~= 0 then return false end
+    \\local zx, zy, zz = vec3.normalized(0, 0, 0)
+    \\if zx ~= 0 or zy ~= 0 or zz ~= 0 then return false end
+    \\if math.abs(vec3.dot(1, 2, 3, 4, 5, 6) - 32) > 0.001 then return false end
+    \\local cx, cy, cz = vec3.cross(1, 0, 0, 0, 1, 0)
+    \\if cx ~= 0 or cy ~= 0 or math.abs(cz - 1) > 0.001 then return false end
+    \\if math.abs(vec3.distance(0, 0, 0, 1, 2, 2) - 3) > 0.001 then return false end
+    \\local dx, dy, dz = vec3.direction(0, 0, 0, 0, 0, -5)
+    \\if dx ~= 0 or dy ~= 0 or math.abs(dz + 1) > 0.001 then return false end
+    \\local lx, ly, lz = vec3.lerp(0, 0, 0, 10, 20, 30, 0.5)
+    \\return math.abs(lx - 5) < 0.001 and math.abs(ly - 10) < 0.001 and math.abs(lz - 15) < 0.001
+    },
     .{ .name = "the extended noise fields are deterministic and in range", .text =
     \\noise.seed(11)
     \\local a = noise.cellular(3.7, 1.2)

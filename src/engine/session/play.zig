@@ -55,6 +55,10 @@ pub const Error = error{
     WriteFailed,
     AlreadyPlaying,
     NotPlaying,
+    /// Stop restored a world whose hash differs from the one captured on
+    /// entry. Reporting success there would hide a broken snapshot — the
+    /// editor would show a world it believes is exact when it is not.
+    SnapshotMismatch,
 };
 
 pub const State = enum { stopped, playing };
@@ -129,20 +133,28 @@ pub const Session = struct {
         // touched. A restore that failed halfway would leave the editor with a
         // world that is neither the played one nor the edited one, which is the
         // worst state it could be in.
-        const restored = try self.allocator.create(World);
-        errdefer self.allocator.destroy(restored);
-        restored.* = try zson.decode(self.allocator, snap);
+        // The errdefer MUST be scoped to this block. Once the world has been
+        // swapped and the scratch World struct destroyed, a later error return
+        // (a hash mismatch) would otherwise fire the errdefer and free the
+        // scratch struct a SECOND time.
+        const after = blk: {
+            const restored = try self.allocator.create(World);
+            errdefer self.allocator.destroy(restored);
+            restored.* = try zson.decode(self.allocator, snap);
 
-        // Swap the CONTENTS, not the cell: the old world's tables are freed
-        // through a copy of the struct that owned them, and the address every
-        // view has cached keeps meaning the same thing.
-        var old: World = self.cell.*;
-        self.cell.* = restored.*;
-        old.deinit();
-        self.allocator.destroy(restored);
+            // Swap the CONTENTS, not the cell: the old world's tables are freed
+            // through a copy of the struct that owned them, and the address
+            // every view has cached keeps meaning the same thing.
+            var old: World = self.cell.*;
+            self.cell.* = restored.*;
+            old.deinit();
+            self.allocator.destroy(restored);
+            break :blk zson.hash(self.cell);
+        };
 
         self.state = .stopped;
-        return zson.hash(self.cell);
+        if (after != self.hash_on_entry) return error.SnapshotMismatch;
+        return after;
     }
 
     pub fn hashOnEntry(self: *const Session) u64 {
@@ -268,4 +280,33 @@ test "the frame counter advances, and only while asked" {
     s.advance(2_000_000);
     try testing.expectEqual(@as(u64, 2), s.tick);
     try testing.expectEqual(@as(u64, 3_000_000), s.elapsedNs());
+}
+
+
+test "Stop reports a snapshot mismatch instead of claiming an exact restore" {
+    const a = testing.allocator;
+    var session = try Session.init(a, try testWorld(a));
+    defer session.deinit();
+
+    const before = zson.hash(session.world());
+    try session.begin();
+    // Corrupt one digit in the SNAPSHOT, not in the live world: the text is
+    // owned by the session and the tests live in the same module. A scene
+    // whose snapshot was damaged by a save/restore bug must not be reported
+    // as a clean Stop.
+    const text = session.snapshot orelse return error.NoSnapshot;
+    const at = std.mem.indexOf(u8, text, "1.5") orelse return error.NoFixture;
+    text[at] = '2';
+
+    try testing.expectError(error.SnapshotMismatch, session.stop());
+    try testing.expect(!session.isPlaying());
+    // The hash ON ENTRY is still the truth the UI should show as lost.
+    try testing.expectEqual(before, session.hashOnEntry());
+    // A fresh Play after a failed Stop snapshots the CURRENT world and a
+    // subsequent Stop reproduces it exactly. The world after a damaged
+    // restore is not the original — the mismatch was the point — so the
+    // next round-trip is judged against what the session now holds.
+    const current = zson.hash(session.world());
+    try session.begin();
+    try testing.expectEqual(current, try session.stop());
 }

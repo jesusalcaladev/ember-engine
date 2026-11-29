@@ -806,3 +806,89 @@ second UI toolkit; **any remaining ImGui**.
   no-change**. New smoke flags: `--demo-outliner-physics` and
   `--demo-console-warn` for deterministic captures.
 
+### F6 — Code editor
+
+- The code pane now has a real gutter (line numbers separated by a rule), a
+  blue current-line highlight and a red error-line marker parsed from the Lua
+  compiler message (`file:line: message`). The highlight is applied to the
+  generated, escaped markup in `UiDriver.renderHighlighted()`.
+- Find/replace controls (`code_find`, `code_find_next`, `code_replace`,
+  `code_replace_one`) are wired: find jumps to the next matching line; replace
+  edits `script_edit` in place while in Edit mode.
+- A dirty dot (`*`) shows unsaved edits; the footer reports
+  `Lua | N lines | Ln X | N errors | path`.
+- Ctrl+S saves and Ctrl+F focuses find **even while the textarea owns the
+  keyboard** (`applyScriptShortcuts` runs outside the keyboard-capture gate).
+- Fixed an unconditional `setText("code_pane", ...)` that was overwriting the
+  highlighted markup every frame. Also renamed shadowing parameters in
+  `math3d.zig` that blocked a fresh compile.
+- Action probe: **96 MUTATED / 0 no-change**. New smoke flag
+  `--demo-code-error` produces a deterministic syntax error for capture.
+
+### F7–F9 — Viewport, icons, closeout
+
+- Viewport gained a live stats overlay (`actors / sel / gpu ms / grid / snap`)
+  under the breadcrumb, with a fixed width so the text never overlaps.
+- Gizmo arrow heads now use the real `arrows-move.png` icon tinted by axis
+  colour; the rest of the gizmo stays geometric (no box-shadow, which breaks
+  RmlUI's scissor stack).
+- Added five missing monochrome PNG icons (`unlock`, `magnet`, `bug`, `world`,
+  `file-code`) and wired `magnet` to Snap, `bug` to the Debug dock, `file-code`
+  to Script Outline and `cube` to the Inspector header. All 60 icons are
+  alpha-shaped and every referenced icon resolves.
+- `scripts/check-icons.sh` now gates the catalogue from `scripts/ui-audit.sh`.
+- Final smoke: all workspace captures regenerated and paired with the nine
+  saved references in `/tmp/opencode/reference-signoff.png`.
+
+### Registry-driven rows + command/panel/theme registries
+
+- Sprite Renderer rows are now created at runtime from `component_meta` via
+  `ember_rmlui_create/append/set_attr`; the static RML rows are hidden. Labels,
+  inputs and values all come from the registry, so a new sprite property is a
+  one-line registry change.
+- New `theme.zig` (20 colour tokens), `command_registry.zig` (16 menu commands)
+  and `panel_registry.zig` (4 panels + 4 layout presets), each with a test.
+- Toolbar tooltips go through a typed `mouseover` callback into the status bar.
+- Five more monochrome PNGs (`scene`, `sphere`, `map`, `terminal`, `wrench`) and
+  tab icons for Scene/Game/Script. Icon catalogue: 65 PNGs, all valid.
+- Outliner context menu (Focus / Rename / Delete / Close) opens on right-click
+  and routes through the same command handlers; probe now 100 controls.
+- Transform, Physics and Sprite rows are ALL generated at runtime from
+  `component_meta` through the DOM ABI (including bool/enum buttons and reset
+  buttons); the static RML rows are hidden. `componentValue`/`applyField` were
+  extended so registry indices cover every property.
+- `theme.zig` now drives live RCSS properties, `command_registry.zig` supplies
+  menu tooltips, and `panel_registry.zig` supplies preset geometry used by
+  `setPreset`.
+- Responsive breakpoints clamp side panels at 1200px and 900px window widths.
+- Probe remains 100 MUTATED / 0 no-change.
+- Dock tabs can be reordered by dragging one tab onto another; reordering uses
+  DOM `append` on the real tab elements and is covered by the probe.
+- Floating tooltips appear near the pointer on toolbar/menu hover and hide on
+  mouseout (`float_tip` element in editor.rml).
+- Probe: **101 MUTATED / 0 no-change**.
+### Click routing fix
+
+- Found the root cause of intermittent dead clicks: hidden dropdown menus with
+  absolutely positioned items remained hit-testable in RmlUI and silently
+  swallowed clicks on the controls underneath them.
+- `UiDriver` now sets `pointer-events: none` on closed dropdowns and the closed
+  Outliner context menu, restoring `auto` only while open. `float_tip` is also
+  explicitly non-interactive.
+- `test-rmlui-ui` gained a real-pointer audit over 22 primary controls (21
+  visible): every one must receive a click through the full input → RmlUI →
+  callback chain. Added `ember_rmlui_element_at()` for hit-test diagnostics.
+- Full real-pointer audit with the live `UiDriver`: all visible controls and
+  all eight menus (open → item hit → real click → close) are checked with
+  `elementAt()`; result **60/60 targets OK**, wired into `ui-audit.sh`.
+- Click audit expanded to nine live scenarios (scene/game/script/sprite, all
+  three dock states, floating inspector, 1000px and 1600px widths): **399/399**
+  pointer targets. The detached OS window adds **16/16** rows.
+- Also fixed a gizmo transform string clobbering the shared style buffer, which
+  produced invalid inline `transform: Npx` declarations.
+- End-to-end platform pointer test: `Window.syntheticCursor/syntheticButton`
+  enter the REAL GLFW cursor/button callbacks (including DPI conversion), feed
+  `UiDriver.pumpInput` and hit-test RmlUI after a real context resize to
+  1000x700. Result **6/6 controls**, with logged logical→input coordinate
+  mapping. Added as a blocking gate in `ui-audit.sh`.
+

@@ -230,11 +230,33 @@ pub const Batcher = struct {
                 self.dropped += 1;
                 return false;
             }
-            self.cmds.append(self.allocator, cmd) catch {
+            // Growing ONLY `cmds` used to leave `order`/`scratch` sized for the
+            // original reservation: a later `buildBatches` then hit the
+            // `order.capacity >= n` assert (or wrote past scratch). Grow every
+            // parallel buffer together, outside the locked frame path.
+            const grown = @max(self.cmds.capacity * 2, self.cmds.capacity + 1);
+            self.cmds.ensureTotalCapacity(self.allocator, grown) catch {
                 self.overflowed = true;
                 return false;
             };
-            return true;
+            // Use the capacity the ArrayList ACTUALLY chose, not the number
+            // we asked for: it rounds up, and a smaller scratch slice would
+            // again be the odd one out.
+            const new_cap = self.cmds.capacity;
+            self.order.ensureTotalCapacity(self.allocator, new_cap) catch {
+                self.overflowed = true;
+                return false;
+            };
+            self.scratch = self.allocator.realloc(self.scratch, new_cap) catch {
+                self.overflowed = true;
+                return false;
+            };
+            if (self.layer_counts.len == 0) {
+                self.layer_counts = self.allocator.alloc(u32, 65_536) catch {
+                    self.overflowed = true;
+                    return false;
+                };
+            }
         }
         self.cmds.appendAssumeCapacity(cmd);
         return true;
@@ -341,6 +363,23 @@ pub const Batcher = struct {
         std.sort.heap(u32, ord, Ctx{ .items = items, .mode = mode }, Ctx.lessThan);
     }
 
+    /// Appends batch metadata, growing when UNLOCKED and reporting overflow
+    /// instead of panicking when the frame's fixed batch array is exhausted.
+    fn appendBatch(self: *Batcher, batch: Batch) void {
+        if (self.batches.items.len == self.batches.capacity) {
+            if (self.locked) {
+                self.overflowed = true;
+                return;
+            }
+            const grown = @max(self.batches.capacity * 2, self.batches.capacity + 1);
+            self.batches.ensureTotalCapacity(self.allocator, grown) catch {
+                self.overflowed = true;
+                return;
+            };
+        }
+        self.batches.appendAssumeCapacity(batch);
+    }
+
     /// Sorts and groups into draw batches. Zero allocations when the order and
     /// batch arrays were reserved at boot.
     pub fn buildBatches(self: *Batcher, mode: SortMode) void {
@@ -386,7 +425,7 @@ pub const Batcher = struct {
             }
             const prev = items[ord[i - 1]];
             if (!SpriteCommand.sameBatch(cmd, prev)) {
-                self.batches.appendAssumeCapacity(.{
+                self.appendBatch(.{
                     .first = first,
                     .count = i - first,
                     .texture = prev.textureSlot(),
@@ -399,7 +438,7 @@ pub const Batcher = struct {
         }
         // Final batch.
         const last = items[ord[ord.len - 1]];
-        self.batches.appendAssumeCapacity(.{
+        self.appendBatch(.{
             .first = first,
             .count = @as(u32, @intCast(ord.len)) - first,
             .texture = last.textureSlot(),
@@ -488,4 +527,38 @@ test "locked batcher drops instead of allocating" {
     try std.testing.expect(!b.push(SpriteCommand.make(0, 0, 1, 1, .{ 0, 0, 1, 1 }, .{ 1, 1, 1, 1 }, 0, 0, .alpha)));
     try std.testing.expect(b.overflowed);
     try std.testing.expectEqual(@as(u32, 1), b.dropped);
+}
+
+
+test "an unlocked batcher grows every parallel buffer, not just the commands" {
+    var b = Batcher.init(std.testing.allocator);
+    defer b.deinit();
+    try b.reserve(2); // deliberately tiny; scratch/order are sized for 2
+    for (0..64) |i| {
+        const slot: u8 = @intCast(i % 2);
+        try std.testing.expect(b.push(SpriteCommand.make(
+            @floatFromInt(i), 0, 1, 1, .{ 0, 0, 1, 1 }, .{ 1, 1, 1, 1 }, 0, slot, .alpha,
+        )));
+    }
+    b.buildBatches(.by_layer);
+    try std.testing.expectEqual(@as(usize, 64), b.count());
+    try std.testing.expect(b.order.capacity >= b.count());
+    try std.testing.expect(b.scratch.len >= b.count());
+    try std.testing.expect(!b.overflowed);
+    try std.testing.expect(b.draw_calls >= 2); // alternating atlas slots
+}
+
+test "a scene with more than 64 atlas runs grows the batch table safely" {
+    var b = Batcher.init(std.testing.allocator);
+    defer b.deinit();
+    try b.reserve(256);
+    for (0..128) |i| {
+        const slot: u8 = @intCast(i);
+        try std.testing.expect(b.push(SpriteCommand.make(
+            0, 0, 1, 1, .{ 0, 0, 1, 1 }, .{ 1, 1, 1, 1 }, 0, slot, .alpha,
+        )));
+    }
+    b.buildBatches(.none);
+    try std.testing.expect(!b.overflowed);
+    try std.testing.expectEqual(@as(u32, 128), b.draw_calls);
 }

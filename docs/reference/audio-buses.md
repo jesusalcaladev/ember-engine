@@ -82,6 +82,11 @@ Everything here is a plain field write or a read — no ring push, no allocation
 The device thread picks the new gain up at the next buffer, which is why a
 slider drag does not click.
 
+Two guards worth knowing: the empty string is NOT a bus name (buses 1..15
+start with an empty name, and resolving `""` used to silently return bus 1),
+and a non-finite gain is refused with `InvalidArgument` — `clamp` on NaN
+returns NaN, which would poison every sample the bus mixes.
+
 ---
 
 ## What a bus is not

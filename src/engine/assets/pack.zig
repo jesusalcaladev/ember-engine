@@ -57,6 +57,9 @@ pub const PakError = error{
     PathTooLong,
     /// A payload failed to decompress.
     CorruptStream,
+    /// An entry path escapes the project root (absolute or `..` segment).
+    /// A pak is as much a sandbox boundary as the filesystem VFS is.
+    UnsafePath,
 };
 
 /// One asset to store. `data` is borrowed for the duration of the write.
@@ -100,6 +103,7 @@ pub fn writeAlloc(
     //    paths are refused here because the format has no way to say which of
     //    two rows `get` should return.
     for (sources, 0..) |a, i| {
+        if (!safePath(a.path)) return error.UnsafePath;
         if (a.path.len > std.math.maxInt(u16)) return error.PathTooLong;
         for (sources[i + 1 ..]) |b| {
             if (std.mem.eql(u8, a.path, b.path)) return error.DuplicatePath;
@@ -291,9 +295,25 @@ pub const Archive = struct {
     }
 };
 
+/// A pak path is a project-relative asset name: no empty names, no absolute
+/// paths and no `..` segment (a name like `a..b` is fine).
+fn safePath(path: []const u8) bool {
+    if (path.len == 0) return false;
+    if (path[0] == '/' or path[0] == '\\') return false;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |part| {
+        if (std.mem.eql(u8, part, "..")) return false;
+    }
+    return true;
+}
+
 fn parseEntry(allocator: std.mem.Allocator, c: *Cursor, total: usize) !Entry {
     const path_len = c.readInt(u16) orelse return error.CorruptPak;
     const path_bytes = c.take(path_len) orelse return error.TruncatedEntry;
+    // The archive is served BEFORE the VFS's filesystem path guard: a pak
+    // entry named "../secret" would let a script read outside the project
+    // root even though `VFS.resolve` rejects the same string on disk.
+    if (!safePath(path_bytes)) return error.UnsafePath;
     const method_raw = c.take(1) orelse return error.CorruptPak;
     const method: compress.Method = switch (method_raw[0]) {
         0 => .store,
@@ -465,4 +485,29 @@ test "empty archives are legal and lookups miss cleanly" {
     try testing.expectEqual(@as(usize, 0), archive.count());
     try testing.expect(archive.get("anything") == null);
     try testing.expectError(error.FileNotFound, archive.extractPathAlloc(testing.allocator, "anything"));
+}
+
+
+test "pak paths cannot escape the project root, on write or on read" {
+    const allocator = std.testing.allocator;
+    // The writer refuses the bad source outright.
+    try std.testing.expectError(error.UnsafePath, writeAlloc(allocator, &.{
+        .{ .path = "../secret", .data = "x" },
+    }, .{}));
+    try std.testing.expectError(error.UnsafePath, writeAlloc(allocator, &.{
+        .{ .path = "/etc/passwd", .data = "x" },
+    }, .{}));
+    try std.testing.expectError(error.UnsafePath, writeAlloc(allocator, &.{
+        .{ .path = "", .data = "x" },
+    }, .{}));
+
+    // A corrupt/foreign archive must also be rejected at OPEN, not served as
+    // an entry that bypasses the VFS guard. Same byte length, in-place edit.
+    var bytes = try writeAlloc(allocator, &.{
+        .{ .path = "xx/secret", .data = "payload" },
+    }, .{});
+    defer allocator.free(bytes);
+    const at = std.mem.indexOf(u8, bytes, "xx/secret") orelse return error.NoFixture;
+    @memcpy(bytes[at .. at + "../secret".len], "../secret");
+    try std.testing.expectError(error.UnsafePath, Archive.init(allocator, bytes));
 }

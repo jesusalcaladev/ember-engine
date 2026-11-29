@@ -46,20 +46,29 @@ const std = @import("std");
 const ecs = @import("ecs");
 const zson = ecs.zson;
 const components = ecs.components;
+const math3d = @import("core").math3d;
 const undo_mod = @import("undo.zig");
+const scene_validation = @import("scene_validation.zig");
 
 const World = ecs.World;
 const Entity = components.Entity;
 const UndoStack = undo_mod.UndoStack(Model);
 
-pub const Error = error{OutOfMemory} || undo_mod.Error;
+pub const Error = error{
+    OutOfMemory,
+    /// A second `beginTransaction` nested inside the first: nesting would make
+    /// two labels claim the same single act and silently lose one of them.
+    TransactionOpen,
+    /// `commitTransaction`/`abortTransaction` without a matching `begin`.
+    NoTransaction,
+} || undo_mod.Error;
 
 /// Acts past this and the history is reset wholesale. A simple bound, and a
 /// documented one: 4096 is deeper than any editing session reads, and the cost
 /// is that the oldest act is gone rather than trimmed byte by byte.
 const max_acts = 4096;
 
-const Kind = enum { spawn, despawn, set, add, remove };
+const Kind = enum { spawn, despawn, set, add, remove, group };
 
 /// One component's bytes, as they were.
 const Cell = struct {
@@ -88,6 +97,13 @@ const Edit = struct {
     remove_fn: ?*const fn (*World, Entity) bool = null,
     add_fn: ?*const fn (*World, Entity, []const u8) bool = null,
     label: []const u8 = "",
+    /// Only group labels are owned (the caller supplies a runtime string);
+    /// the built-in labels are static and must not be freed.
+    label_owned: bool = false,
+    /// A transaction's child edits, reversed/forwarded as one act. A slice of
+    /// `Edit` is legal here: it is a POINTER to heap data, not a field stored
+    /// in an ECS column — this payload never enters the archetype.
+    children: []Edit = &.{},
     key_buf: [24]u8 = @as([24]u8, @splat(0)),
     key_len: u8 = 0,
 
@@ -98,6 +114,9 @@ const Edit = struct {
 
 pub const Model = struct {
     allocator: std.mem.Allocator,
+    /// False for a MODEL attached to a world owned by the runtime: deinit must
+    /// free only the edit payloads, not the world somebody else owns.
+    owns_world: bool = true,
     /// The one world the model, the UI and the runtime read. The address is
     /// stable for the session's life: a structural edit changes what it HOLDS,
     /// which is why nothing downstream may keep a component pointer across an
@@ -110,6 +129,19 @@ pub const Model = struct {
     at: usize = 0,
     selection: std.ArrayListUnmanaged(Entity) = .empty,
     dirty: bool = false,
+    /// Bookkeeping for a multi-edit act. Child edits are kept OUT of `history`
+    /// until commit, so a transaction that is aborted never touches the undo
+    /// stack at all — the world goes back without leaving a phantom act.
+    transaction_open: bool = false,
+    transaction_label: ?[]u8 = null,
+    transaction_dirty_before: bool = false,
+    transaction_children: std.ArrayListUnmanaged(Edit) = .empty,
+    /// Monotonic counter of world-changing acts/undos/redos. `markSaved`
+    /// snapshots it, which lets `validate` CHECK the dirty flag instead of
+    /// trusting it: a flag that disagrees with the history is a save that
+    /// either loses edits or lies about unsaved ones.
+    generation: u64 = 0,
+    saved_generation: u64 = 0,
 
     /// Takes ownership of the world. The caller must not deinit it afterwards.
     pub fn init(allocator: std.mem.Allocator, world_in: World) !Model {
@@ -118,13 +150,24 @@ pub const Model = struct {
         return Model{ .allocator = allocator, .cell = cell };
     }
 
+    /// Attaches an edit history to an EXISTING world the caller owns. Used by
+    /// the runtime when it wants editor-style undo on the live gameplay world.
+    pub fn initBorrowed(allocator: std.mem.Allocator, world_ref: *World) Model {
+        return .{ .allocator = allocator, .cell = world_ref, .owns_world = false };
+    }
+
     pub fn deinit(self: *Model) void {
+        for (self.transaction_children.items) |*edit| freeEdit(self.allocator, edit);
+        self.transaction_children.deinit(self.allocator);
+        if (self.transaction_label) |label| self.allocator.free(label);
         for (self.history.items) |*edit| freeEdit(self.allocator, edit);
         self.history.deinit(self.allocator);
         self.selection.deinit(self.allocator);
         self.stack.deinit(self.allocator);
-        self.cell.deinit();
-        self.allocator.destroy(self.cell);
+        if (self.owns_world) {
+            self.cell.deinit();
+            self.allocator.destroy(self.cell);
+        }
         self.* = undefined;
     }
 
@@ -203,6 +246,7 @@ pub const Model = struct {
             return null;
         };
         self.dirty = true;
+        self.generation += 1;
         // An undo can retire a handle (a despawned spawn is gone, and
         // the ECS never resurrects a generation), so the selection is
         // pruned to what is still alive rather than left holding a
@@ -220,6 +264,7 @@ pub const Model = struct {
             return null;
         };
         self.dirty = true;
+        self.generation += 1;
         self.pruneSelection();
         return label;
     }
@@ -229,6 +274,149 @@ pub const Model = struct {
         self.history.clearRetainingCapacity();
         self.at = 0;
         self.stack.clear(self.allocator);
+    }
+
+    // ── Transactions and dirty-state validation ───────────────────────────
+
+    // ── Document I/O (editor tooling) ──────────────────────────────────────
+
+    /// Writes the CURRENT world as a canonical `.zson` document. A successful
+    /// save marks the document clean: the generation counter and `dirty` move
+    /// together, so `validate()` still has something to check.
+    pub fn saveDocument(self: *Model, allocator: std.mem.Allocator, path: []const u8) !void {
+        const text = try ecs.zson.encodeToString(self.cell, allocator);
+        defer allocator.free(text);
+        const io = std.Io.Threaded.global_single_threaded.io();
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = text });
+        self.markSaved();
+    }
+
+    /// Replaces the world's contents from a saved document IN PLACE (same cell
+    /// address, same pointer cached by views) and forgets the edit history.
+    /// Loading a scene is not an act: there is nothing to undo back to.
+    pub fn loadDocument(self: *Model, allocator: std.mem.Allocator, path: []const u8) !void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const text = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(64 * 1024 * 1024));
+        defer allocator.free(text);
+        try ecs.zson.replace(self.cell, text);
+        self.clearHistory();
+        self.markSaved();
+        self.pruneSelection();
+    }
+
+    /// Opens a multi-edit act: every `spawn`/`set`/`add`/`remove`/`despawn`
+    /// until `commitTransaction` becomes ONE undo entry with this label. A
+    /// prefab drop that creates six entities must cost one Ctrl+Z, not six.
+    /// The label is copied, so a UI may pass a temporary string.
+    pub fn beginTransaction(self: *Model, label: []const u8) !void {
+        if (self.transaction_open) return error.TransactionOpen;
+        const owned = try self.allocator.dupe(u8, label);
+        errdefer self.allocator.free(owned);
+        self.transaction_label = owned;
+        self.transaction_dirty_before = self.dirty;
+        self.transaction_children.clearRetainingCapacity();
+        self.transaction_open = true;
+    }
+
+    /// Closes the transaction as one act. With no edits in between this is a
+    /// no-op (an empty drag must not leave an empty row in the History panel).
+    pub fn commitTransaction(self: *Model) !void {
+        if (!self.transaction_open) return error.NoTransaction;
+        self.transaction_open = false;
+        const label = self.transaction_label orelse return error.NoTransaction;
+        self.transaction_label = null;
+        if (self.transaction_children.items.len == 0) {
+            self.allocator.free(label);
+            return;
+        }
+        const children = try self.transaction_children.toOwnedSlice(self.allocator);
+        errdefer {
+            for (children) |*child| freeEdit(self.allocator, child);
+            self.allocator.free(children);
+        }
+        try self.push(.{
+            .kind = .group,
+            .entity = Entity.invalid,
+            .label = label,
+            .label_owned = true,
+            .children = children,
+        });
+        // `push` owns the label now; on failure the errdefer frees it with
+        // the children.
+    }
+
+    /// Rolls the transaction back WITHOUT recording an act. This is what an
+    /// editor does when a validation fails halfway through a multi-step edit:
+    /// the world must end where it started and the History panel must not
+    /// claim anything happened. The dirty flag is restored to its old value
+    /// as well — a reverted edit is not an unsaved edit.
+    pub fn abortTransaction(self: *Model) void {
+        if (!self.transaction_open) return;
+        self.transaction_open = false;
+        var i = self.transaction_children.items.len;
+        while (i > 0) {
+            i -= 1;
+            self.runInverse(&self.transaction_children.items[i]) catch {};
+        }
+        for (self.transaction_children.items) |*edit| freeEdit(self.allocator, edit);
+        self.transaction_children.deinit(self.allocator);
+        self.transaction_children = .empty;
+        if (self.transaction_label) |label| self.allocator.free(label);
+        self.transaction_label = null;
+        self.dirty = self.transaction_dirty_before;
+        self.pruneSelection();
+    }
+
+    /// True when the world changed since the last `markSaved`.
+    pub fn isDirty(self: *const Model) bool {
+        return self.dirty;
+    }
+
+    /// Called after a successful save. The generation snapshot is what makes
+    /// `validate` able to catch a stale dirty flag.
+    pub fn markSaved(self: *Model) void {
+        self.saved_generation = self.generation;
+        self.dirty = false;
+    }
+
+    /// The result of `validate`, with the numbers a diagnostic needs.
+    pub const Validation = struct {
+        ok: bool,
+        history_len: usize,
+        stack_len: usize,
+        cursor: usize,
+        stack_cursor: usize,
+        generation: u64,
+        saved_generation: u64,
+        dirty: bool,
+    };
+
+    /// Checks the invariants the History panel relies on: one payload per
+    /// stack act, one cursor, and a dirty flag that agrees with the changes
+    /// since the last save. Cheap enough to call after every command (and it
+    /// is a test hook for the desync class of bugs this module exists to
+    /// prevent). No UI involved — a caller can assert on `ok`.
+    /// Scene-data validation: broken cameras, lights or 3D bodies are reported
+    /// BEFORE Play/export instead of becoming an invisible frame. Static, no
+    /// allocation, caller-owned output.
+    pub fn validateScene(self: *const Model, out: []scene_validation.Problem) []scene_validation.Problem {
+        return scene_validation.validate(self.cell, out);
+    }
+
+    pub fn validate(self: *const Model) Validation {
+        var out = Validation{
+            .ok = false,
+            .history_len = self.history.items.len,
+            .stack_len = self.stack.acts.items.len,
+            .cursor = self.at,
+            .stack_cursor = self.stack.depth(),
+            .generation = self.generation,
+            .saved_generation = self.saved_generation,
+            .dirty = self.dirty,
+        };
+        out.ok = out.history_len == out.stack_len and out.cursor == out.stack_cursor and
+            out.dirty == (out.generation != out.saved_generation);
+        return out;
     }
 
     // ── Selection ──────────────────────────────────────────────────────────
@@ -309,6 +497,28 @@ pub const Model = struct {
             .label = "spawn",
         });
         return e;
+    }
+
+    /// Editor-core prefab hook: creates a 3D node through the SAME act path as
+    /// every other edit. The component set is fixed, so a prefab drop is one
+    /// undo entry and the `.zson` name is the registered `Transform3D`.
+    pub fn spawn3D(self: *Model, position: math3d.Vec3, name: []const u8) !Entity {
+        return self.spawn(.{
+            components.Name.init(name),
+            components.Transform3D{ .position = position },
+            components.Motion3D{},
+        });
+    }
+
+    /// The camera variant: a scene that declares a `Camera3D` component opts
+    /// the runtime into its 3D scene path (see runtime's Camera3DDriver).
+    pub fn spawnCamera3D(self: *Model, position: math3d.Vec3, name: []const u8, camera: components.Camera3D) !Entity {
+        return self.spawn(.{
+            components.Name.init(name),
+            components.Transform3D{ .position = position },
+            camera,
+            components.Motion3D{},
+        });
     }
 
     /// Journals a row an EDITOR made outside the model's typed API — a prefab
@@ -403,19 +613,20 @@ pub const Model = struct {
     /// Applies the act at `at`, which `push` has already advanced past.
     fn applyForward(self: *Model) Error!void {
         if (self.at == 0 or self.at > self.history.items.len) return;
-        const edit = self.history.items[self.at - 1];
+        const edit = &self.history.items[self.at - 1];
         self.runForward(edit) catch return;
     }
 
     /// Reverses the act at `at`, which `undo` has already moved below.
     fn applyInverse(self: *Model) Error!void {
         if (self.at >= self.history.items.len) return;
-        const edit = self.history.items[self.at];
+        const edit = &self.history.items[self.at];
         self.runInverse(edit) catch return;
     }
 
-    fn runForward(self: *Model, edit: Edit) Error!void {
+    fn runForward(self: *Model, edit: *Edit) Error!void {
         switch (edit.kind) {
+            .group => for (edit.children) |*child| try self.runForward(child),
             .spawn => try self.rebuildEntity(edit),
             .despawn => {
                 if (self.cell.despawn(edit.entity)) {}
@@ -434,8 +645,17 @@ pub const Model = struct {
         }
     }
 
-    fn runInverse(self: *Model, edit: Edit) Error!void {
+    fn runInverse(self: *Model, edit: *Edit) Error!void {
         switch (edit.kind) {
+            .group => {
+                // Reverse order: undoing a spawn-then-set must remove the SET
+                // before the entity it touched disappears.
+                var i = edit.children.len;
+                while (i > 0) {
+                    i -= 1;
+                    try self.runInverse(&edit.children[i]);
+                }
+            },
             .spawn => _ = self.cell.despawn(edit.entity),
             .despawn => try self.restoreSnapshot(edit.snapshot),
             .set => try self.writeComponent(edit.entity, edit.component, edit.old),
@@ -458,8 +678,14 @@ pub const Model = struct {
     /// Rebuilds an entity the way the payload left it: the same archetype, the
     /// same scene id, the same cells. Recreating the ROW rather than the value
     /// is what makes a redo land in the same archetype and the same slot.
-    fn rebuildEntity(self: *Model, edit: Edit) Error!void {
+    fn rebuildEntity(self: *Model, edit: *Edit) Error!void {
         const row = try self.cell.createRow(edit.arch, edit.scene);
+        // A redo creates a NEW handle (swap-remove/recycled slot). The payload
+        // MUST follow it: keeping the original handle made the NEXT undo
+        // despawn a corpse while the rebuilt actor stayed alive. Ten
+        // undo/redo cycles then left ten copies in the world — visible on a
+        // real device as 78 bodies where 2 were expected.
+        edit.entity = row.entity;
         const arch = self.cell.archetypeAt(edit.arch);
         for (edit.cells) |cell| {
             const col = arch.findColumn(cell.id) orelse continue;
@@ -510,13 +736,21 @@ pub const Model = struct {
     /// Records an already-applied edit as one act, keeping the payload list and
     /// the stack in index lockstep.
     fn push(self: *Model, edit: Edit) Error!void {
+        if (self.transaction_open) {
+            // No stack act until commit: the transaction is one act, and a
+            // `pushApplied` per child would make each child independently
+            // undoable — exactly what a transaction exists to prevent.
+            try self.transaction_children.append(self.allocator, edit);
+            self.dirty = true;
+            return;
+        }
         if (self.history.items.len >= max_acts) self.clearHistory();
 
         // A new act discards the payloads of a redo that is about to stop
         // existing.
-        var i = self.at;
-        while (i < self.history.items.len) : (i += 1) freeEdit(self.allocator, &self.history.items[i]);
+        for (self.history.items[self.at..]) |*stale| freeEdit(self.allocator, stale);
         self.history.shrinkRetainingCapacity(self.at);
+        self.stack.dropRedo();
 
         try self.history.append(self.allocator, edit);
         self.at += 1;
@@ -528,6 +762,11 @@ pub const Model = struct {
             .coalesceFn = modelCoalesceKey,
         });
 
+        // A recorded act is a change to the document. Before this, only undo
+        // and redo set `dirty`, so a fresh spawn/set/add/remove NEVER lit the
+        // save button — `validate` caught the desync immediately.
+        self.dirty = true;
+        self.generation += 1;
         // The stack merged this act into the previous one. The payload it
         // kept is the one BEFORE this entry — its `old` bytes are what an
         // undo returns to, so they stay; only `new` moves over, because a
@@ -564,12 +803,14 @@ pub const Model = struct {
 
 /// The stack's apply and revert are at file scope: the stack stores `*Model`,
 /// and a pointer to a method on it would need a `**Model` to go through `self`.
-fn modelApplyForward(self: *Model) Error!void {
-    return Model.applyForward(self);
+fn modelApplyForward(self: *Model) undo_mod.Error!void {
+    // `applyForward` can only fail on allocation (a world snapshot rebuild).
+    // Transaction errors are raised by begin/commit, never by an act replay.
+    Model.applyForward(self) catch return error.OutOfMemory;
 }
 
-fn modelApplyInverse(self: *Model) Error!void {
-    return Model.applyInverse(self);
+fn modelApplyInverse(self: *Model) undo_mod.Error!void {
+    Model.applyInverse(self) catch return error.OutOfMemory;
 }
 
 /// The stack's coalesce key, at file scope for the same reason as the two above.
@@ -601,6 +842,9 @@ fn addBytesByType(comptime T: type) *const fn (*World, Entity, []const u8) bool 
 }
 
 fn freeEdit(allocator: std.mem.Allocator, edit: *Edit) void {
+    for (edit.children) |*child| freeEdit(allocator, child);
+    allocator.free(edit.children);
+    if (edit.label_owned) allocator.free(edit.label);
     allocator.free(edit.old);
     allocator.free(edit.new);
     allocator.free(edit.snapshot);
@@ -796,4 +1040,231 @@ test "nothing leaks when history is cleared with payloads in it" {
     // all of them go with it.
     m.clearHistory();
     try testing.expectEqual(@as(usize, 0), m.undoDepth());
+}
+
+// ── Transaction + validation tests (non-UI editor core) ─────────────────────
+
+test "a transaction is one undo act, and undo/redo restore every child in order" {
+    var m = try testModel();
+    defer m.deinit();
+    const player = m.world().findByName("player").?;
+
+    try m.beginTransaction("drop prefab");
+    try m.set(components.Transform, player, .{
+        .position = .{ .x = 42, .y = 7 },
+        .rotation = 0.25,
+        .scale = .{ .x = 1, .y = 1 },
+    });
+    const crate = try m.spawn(.{
+        components.Transform{ .position = .{ .x = 5, .y = 6 } },
+        components.Name.init("crate"),
+    });
+    try m.commitTransaction();
+
+    // Two world edits, ONE history row with the caller's label.
+    try testing.expectEqual(@as(usize, 1), m.historyLen());
+    try testing.expectEqualStrings("drop prefab", m.undoLabel().?);
+    try testing.expect(m.validate().ok);
+
+    try testing.expectEqualStrings("drop prefab", m.undo().?);
+    try testing.expect(!m.world().isAlive(crate));
+    const back = m.world().get(player, components.Transform).?;
+    try testing.expectApproxEqAbs(@as(f32, 1.5), back.position.x, 0.0001);
+    try testing.expectApproxEqAbs(@as(f32, -2.25), back.position.y, 0.0001);
+    try testing.expect(m.validate().ok);
+
+    _ = m.redo();
+    // A spawn redo rebuilds the row, so its handle has a new generation —
+    // the identity that survives is the Name in the captured cells.
+    try testing.expect(m.world().findByName("crate") != null);
+    const moved = m.world().get(player, components.Transform).?;
+    try testing.expectApproxEqAbs(@as(f32, 42), moved.position.x, 0.0001);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), moved.rotation, 0.0001);
+    try testing.expect(m.validate().ok);
+}
+
+test "an aborted transaction leaves no act and restores the dirty flag" {
+    var m = try testModel();
+    defer m.deinit();
+    const player = m.world().findByName("player").?;
+    m.markSaved();
+
+    try m.beginTransaction("rejected drop");
+    try m.set(components.Transform, player, .{ .position = .{ .x = 99, .y = 99 } });
+    const ghost = try m.spawn(.{components.Transform{}});
+    try testing.expect(m.isDirty());
+    m.abortTransaction();
+
+    try testing.expect(!m.world().isAlive(ghost));
+    try testing.expectApproxEqAbs(@as(f32, 1.5), m.world().get(player, components.Transform).?.position.x, 0.0001);
+    try testing.expectEqual(@as(usize, 0), m.historyLen());
+    try testing.expect(!m.isDirty()); // a reverted edit is not an unsaved edit
+    try testing.expect(m.validate().ok);
+    // A second abort / commit without a begin must be inert, not destructive.
+    m.abortTransaction();
+    try testing.expectError(error.NoTransaction, m.commitTransaction());
+}
+
+test "empty and nested transactions are rejected without corrupting history" {
+    var m = try testModel();
+    defer m.deinit();
+
+    try m.beginTransaction("nothing happened");
+    try testing.expectError(error.TransactionOpen, m.beginTransaction("nested"));
+    try m.commitTransaction();
+    try testing.expectEqual(@as(usize, 0), m.historyLen());
+
+    try m.beginTransaction("still nothing");
+    m.abortTransaction();
+    try testing.expect(m.validate().ok);
+}
+
+test "validate catches a payload/cursor desync instead of trusting the dirty flag" {
+    var m = try testModel();
+    defer m.deinit();
+    try testing.expect(m.validate().ok);
+    m.markSaved();
+    try testing.expect(!m.isDirty());
+
+    const player = m.world().findByName("player").?;
+    try m.set(components.Transform, player, .{ .position = .{ .x = 3, .y = 4 } });
+    try testing.expect(m.isDirty());
+    try testing.expect(m.validate().ok); // dirty flag agrees with the counter
+
+    // Simulate a UI that moved the cursor without running the payload — the
+    // exact desync `revertTo` was written to prevent. `validate` must catch it.
+    m.at += 1;
+    const bad = m.validate();
+    try testing.expect(!bad.ok);
+    try testing.expectEqual(bad.history_len, bad.stack_len);
+    try testing.expect(bad.cursor != bad.stack_cursor);
+    m.at -= 1;
+    try testing.expect(m.validate().ok);
+}
+
+test "a large editing session keeps payload, stack and dirty state in lockstep" {
+    var m = try testModel();
+    defer m.deinit();
+    const a = m.world().findByName("player").?;
+    const b = try m.spawn(.{components.Transform{ .position = .{ .x = -1, .y = -1 } }});
+
+    // Alternate two keys: consecutive writes to the SAME (entity, component)
+    // would coalesce into one act, which is correct but would not exercise the
+    // history bound. Two entities give one act per write.
+    var i: usize = 0;
+    while (i < 4200) : (i += 1) {
+        const target = if (i % 2 == 0) a else b;
+        try m.set(components.Transform, target, .{ .position = .{ .x = @floatFromInt(i), .y = 0 } });
+    }
+    const after_edits = m.validate();
+    try testing.expect(after_edits.ok);
+    try testing.expect(after_edits.history_len <= max_acts);
+    try testing.expectEqual(after_edits.history_len, after_edits.stack_len);
+    try testing.expect(m.isDirty());
+
+    var undone: usize = 0;
+    while (m.canUndo()) {
+        _ = m.undo();
+        undone += 1;
+    }
+    try testing.expect(undone > 0);
+    try testing.expect(m.validate().ok);
+    try testing.expect(!m.canUndo());
+
+    var redone: usize = 0;
+    while (m.canRedo()) {
+        _ = m.redo();
+        redone += 1;
+    }
+    try testing.expectEqual(undone, redone);
+    try testing.expect(m.validate().ok);
+}
+
+
+test "3D prefab spawns are undoable acts with canonical component names" {
+    var m = try testModel();
+    defer m.deinit();
+
+    const node = try m.spawn3D(.{ .x = 1, .y = 2, .z = 3 }, "node3d");
+    const cam_cfg = components.Camera3D{ .fov_y = 1.2, .near = 0.25, .far = 500 };
+    const cam = try m.spawnCamera3D(.{ .x = 0, .y = 0, .z = 10 }, "camera3d", cam_cfg);
+    try testing.expect(m.world().get(node, components.Transform3D) != null);
+    try testing.expect(m.world().get(cam, components.Camera3D) != null);
+
+    const text = try ecs.zson.encodeToString(m.world(), testing.allocator);
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "Transform3D") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "Camera3D") != null);
+
+    const labels_before = m.historyLen();
+    try testing.expectEqual(@as(usize, 2), labels_before);
+    _ = m.undo();
+    _ = m.undo();
+    try testing.expect(!m.world().isAlive(node));
+    try testing.expect(!m.world().isAlive(cam));
+    try testing.expect(m.validate().ok);
+    _ = m.redo();
+    _ = m.redo();
+    const restored = m.world().findByName("camera3d") orelse return error.NoCamera;
+    try testing.expectApproxEqAbs(@as(f32, 1.2), m.world().get(restored, components.Camera3D).?.fov_y, 0.0001);
+    try testing.expect(m.validate().ok);
+}
+
+
+test "a borrowed Model frees its acts but leaves the runtime's world alive" {
+    var world = try testWorld(testing.allocator);
+    var m = Model.initBorrowed(testing.allocator, &world);
+    const e = try m.spawn3D(.{ .x = 1, .y = 2, .z = 3 }, "borrowed");
+    try testing.expect(m.world().isAlive(e));
+    m.deinit(); // must NOT deinit `world`
+    try testing.expect(world.isAlive(e));
+    world.deinit();
+}
+
+
+var doc_seq: u32 = 0;
+
+test "a 3D document saves and loads exactly, with a clean fresh history" {
+    var m = try testModel();
+    defer m.deinit();
+    _ = try m.spawn3D(.{ .x = 3, .y = 4, .z = 5 }, "saved_node");
+    _ = try m.spawnCamera3D(.{ .x = 0, .y = 0, .z = 12 }, "saved_camera", .{ .fov_y = 1.2 });
+    const before = ecs.zson.hash(m.world());
+    try testing.expect(m.isDirty());
+
+    doc_seq += 1;
+    var path_buf: [160]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "/tmp/opencode/ember-doc-{d}.zson", .{doc_seq});
+    defer std.Io.Dir.cwd().deleteFile(std.Io.Threaded.global_single_threaded.io(), path) catch {};
+
+    try m.saveDocument(testing.allocator, path);
+    try testing.expect(!m.isDirty());
+    // An edit after the save moves the derived dirty flag again.
+    _ = try m.spawn3D(.{ .x = 9, .y = 9, .z = 9 }, "unsaved");
+    try testing.expect(m.isDirty());
+    try testing.expect(m.historyLen() > 0);
+
+    try m.loadDocument(testing.allocator, path);
+    try testing.expectEqual(before, ecs.zson.hash(m.world()));
+    try testing.expect(!m.isDirty());
+    try testing.expectEqual(@as(usize, 0), m.historyLen());
+    try testing.expect(m.validate().ok);
+    try testing.expect(m.world().findByName("saved_camera") != null);
+    try testing.expect(m.world().findByName("unsaved") == null);
+}
+
+
+test "repeated undo/redo of a spawn never leaves duplicate actors" {
+    var m = try testModel();
+    defer m.deinit();
+    const e = try m.spawn3D(.{ .x = 1, .y = 2, .z = 3 }, "repeat");
+    const before = m.entityCount(); // model's world + the spawned actor
+    var i: usize = 0;
+    while (i < 12) : (i += 1) {
+        _ = m.undo();
+        _ = m.redo();
+        try testing.expectEqual(before, m.entityCount());
+        try testing.expect(m.validate().ok);
+    }
+    try testing.expect(m.world().isAlive(e) or m.world().findByName("repeat") != null);
 }

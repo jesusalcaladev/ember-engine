@@ -210,7 +210,7 @@ pub const TileMapRenderer = struct {
             }
         }
         if (!found) {
-            state_idx = self.createLayerState(entity, layer);
+            state_idx = self.createLayerState(entity, layer) orelse return;
         }
         var lstate = &self.layer_states.items[state_idx];
 
@@ -265,7 +265,14 @@ pub const TileMapRenderer = struct {
         }
     }
 
-    fn createLayerState(self: *TileMapRenderer, entity: ecs.Entity, layer: *const TileMapLayer) usize {
+    /// Returns null when the boot reservation is full: a scene with more
+    /// layers than reserved reports overflow instead of panicking inside the
+    /// frame with `appendAssumeCapacity`.
+    fn createLayerState(self: *TileMapRenderer, entity: ecs.Entity, layer: *const TileMapLayer) ?usize {
+        if (self.layer_states.items.len == self.layer_states.capacity) {
+            self.stats.overflowed += 1;
+            return null;
+        }
         const idx = self.layer_states.items.len;
         var lstate = LayerRenderState{
             .layer_entity = entity,
@@ -484,4 +491,20 @@ test "TileMapRenderer reserves and locks" {
     try r.reserve(4, 1024);
     r.lock();
     try testing.expect(r.layer_states.capacity >= 4);
+}
+
+test "a layer beyond the boot reservation reports overflow instead of panicking" {
+    var r = TileMapRenderer.init(testing.allocator);
+    defer r.deinit();
+    // Pin the layer table to EXACTLY one slot: `reserve` asks for "at least",
+    // and a larger geometric capacity would let the second state slip in.
+    try r.layer_states.ensureTotalCapacityPrecise(testing.allocator, 1);
+
+    const layer = TileMapLayer{};
+    const first = r.createLayerState(.{ .index = 1, .generation = 1 }, &layer);
+    try testing.expect(first != null);
+    const second = r.createLayerState(.{ .index = 2, .generation = 1 }, &layer);
+    try testing.expect(second == null);
+    try testing.expectEqual(@as(u32, 1), r.stats.overflowed);
+    try testing.expectEqual(@as(usize, 1), r.layer_states.items.len);
 }

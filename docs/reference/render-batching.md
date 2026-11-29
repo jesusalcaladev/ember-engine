@@ -354,3 +354,18 @@ for (sprites) |s| {
 batcher.buildBatches(.by_layer);
 // batcher.batches now holds the draw calls for the backend
 ```
+
+## Reservation is a floor, not a ceiling (unlocked builds)
+
+`reserve(n)` pre-sizes the commands, the order permutation, the sort scratch
+and the layer counters. Pushing past `n` while UNLOCKED now grows all of those
+buffers together; growing only the command list used to leave `order`/`scratch`
+sized for the original reservation, so the next `buildBatches` asserted or
+wrote out of bounds. Batch metadata grows past the boot 64-run table the same
+way. In a LOCKED frame the budget still wins: the sprite is dropped and
+`overflowed`/`dropped` are reported, never a silent allocation. Two regression
+tests cover 64 pushes into a 2-sprite reservation and a 128-run scene.
+
+
+The UI paint path has the same finite-value discipline: a progress bar with a
+NaN `value` now draws only its background instead of emitting a NaN quad.

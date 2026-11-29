@@ -38,6 +38,8 @@ pub const play = @import("play.zig");
 /// nodes, edges and a layout. It is a document the editor edits, so the same
 /// rules apply to it as to the world.
 pub const graph = @import("graph.zig");
+/// Scene-data validation for the registered 3D layer (editor tooling).
+pub const scene_validation = @import("scene_validation.zig");
 
 /// The editing document the UI drives: the selection, the dirty flag, and the
 /// world edits — each one an act on the undo stack.

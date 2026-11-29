@@ -6,6 +6,9 @@
 //! touching the runtime.
 
 const std = @import("std");
+const core_mod = @import("core");
+const ecs_mod = @import("ecs");
+const math3d = core_mod.math3d;
 pub const light_mod = @import("light.zig");
 
 // Submodule exports. The engine boundary and the bench/test roots reach these
@@ -31,6 +34,8 @@ pub const fade = @import("fade.zig");
 /// M14: CanvasModulate — the full-screen tint.
 pub const tint = @import("tint.zig");
 pub const light = @import("light.zig");
+/// Pure 3D shading for the instanced mesh path (ambient + directional).
+pub const lighting3d = @import("lighting3d.zig");
 pub const lighting_driver = @import("lighting_driver.zig");
 pub const backend_null = @import("backend_null.zig");
 pub const backend_dawn = @import("backend_dawn.zig");
@@ -130,6 +135,13 @@ pub const SpriteInstance = extern struct {
 comptime {
     // The backend hardcodes the stride; this assert keeps the two in sync.
     if (@sizeOf(SpriteInstance) != 36) @compileError("SpriteInstance must stay 36 bytes");
+    // Dawn's `mesh3d.wgsl` instance layout is 4 x mat4 column + one unorm8x4
+    // at byte 64. A field move here must break the BUILD, not just the picture.
+    if (@sizeOf(Mesh3DInstance) != 80 or @offsetOf(Mesh3DInstance, "model") != 0 or
+        @offsetOf(Mesh3DInstance, "color") != 64)
+    {
+        @compileError("Mesh3DInstance must stay 80 bytes with the model at 0 and colour at 64");
+    }
 
     // The vertex layout in `backend_dawn.zig` names the OFFSET of every
     // field, and those offsets are the struct's byte positions. They were off
@@ -165,6 +177,23 @@ pub fn toUnorm8(v: f32) u8 {
 pub const MAX_SPRITES_PER_BATCH: usize = 4096;
 
 /// Orthographic camera: view-projection matrix + viewport.
+/// One 3D mesh instance: a full column-major model matrix plus a packed tint.
+/// The 64-byte matrix is the whole point — a future Dawn pipeline uploads
+/// this buffer as one instanced vertex stream, exactly as `SpriteInstance`
+/// does for 2D. The CPU path and the null backend already consume it today.
+pub const Mesh3DInstance = struct {
+    model: [16]f32,
+    color: [4]u8 = .{ 255, 255, 255, 255 },
+    _pad: [12]u8 = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+};
+
+/// Builds a mesh instance from a registered `Transform3D` and a packed colour.
+/// No allocation, no native call — the matrix is ready for a WGSL uniform.
+pub fn mesh3DFromTransform(transform: *const ecs_mod.components.Transform3D, color: [4]u8) Mesh3DInstance {
+    const m = transform.toMat4();
+    return .{ .model = m.m, .color = color };
+}
+
 pub const Camera = struct {
     /// Column-major view-projection matrix (ortho).
     vp: [16]f32 = [_]f32{ 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 },
@@ -393,6 +422,10 @@ pub const Renderer = struct {
         /// Submits a batch of sprites, already ordered by the CPU batcher. The
         /// backend issues one instanced draw per (slot, blend) run.
         drawSprites: *const fn (ptr: *anyopaque, instances: []const SpriteInstance, count: usize) void,
+        /// 3D-ready geometry: one instanced draw of model matrices. The null
+        /// backend consumes it today; Dawn's dedicated pipeline is a later
+        /// milestone (the stub there fails loudly in debug builds).
+        drawMeshes3D: *const fn (ptr: *anyopaque, instances: []const Mesh3DInstance, count: usize) void,
         /// M9 (GPU): uploads the emitters' recipes and runs the particle
         /// simulation in a compute shader.
         ///
@@ -541,6 +574,10 @@ pub const Renderer = struct {
     pub fn drawSprites(self: Renderer, instances: []const SpriteInstance, count: usize) void {
         self.vtable.drawSprites(self.ptr, instances, count);
     }
+    /// Submits a batch of 3D model matrices through the SAME renderer interface.
+    pub fn drawMeshes3D(self: Renderer, instances: []const Mesh3DInstance, count: usize) void {
+        self.vtable.drawMeshes3D(self.ptr, instances, count);
+    }
     /// M9 (GPU): runs the particle simulation on the GPU.
     pub fn gpuParticlesSimulate(self: Renderer, dt: f32, params: []const u8, emitter_count: u32) void {
         self.vtable.gpuParticlesSimulate(self.ptr, dt, params, emitter_count);
@@ -681,6 +718,25 @@ pub fn makeCamera(width: f32, height: f32) Camera {
     };
 }
 
+/// Creates the render camera from a 3D-ready `Camera3D` and the WORLD matrix
+/// produced by `ecs.transform3d_system.Resolver`. This is the render-side
+/// half of the 3D door: the same `Camera` the runtime hands to
+/// `Renderer.beginScene`, so a future 3D camera does not need a second
+/// backend or a second uniform layout. The world matrix is authoritative —
+/// a parented camera's movement is already in it.
+pub fn makeCamera3D(
+    camera: *const ecs_mod.components.Camera3D,
+    world_matrix: math3d.Mat4,
+    viewport_w: u32,
+    viewport_h: u32,
+) Camera {
+    const view = math3d.invert(world_matrix) orelse math3d.Mat4.identity;
+    const vp = math3d.multiply(camera.projectionMatrix(), view);
+    var vp_array: [16]f32 = undefined;
+    @memcpy(&vp_array, &vp.m);
+    return makeCameraCustom(vp_array, 0, 0, viewport_w, viewport_h);
+}
+
 /// Creates a camera with custom view-projection (for editor viewport, etc.).
 pub fn makeCameraCustom(vp: [16]f32, vp_x: u32, vp_y: u32, vp_w: u32, vp_h: u32) Camera {
     return Camera{
@@ -727,6 +783,8 @@ test "quad has 4 vertices and valid indices" {
 
 test "sprite instance is 36 bytes (the 50k scene stays inside the 2 MB upload budget)" {
     try std.testing.expectEqual(@as(usize, 36), @sizeOf(SpriteInstance));
+    try std.testing.expectEqual(@as(usize, 80), @sizeOf(Mesh3DInstance));
+    try std.testing.expectEqual(@as(usize, 64), @offsetOf(Mesh3DInstance, "color"));
     try std.testing.expectEqual(@as(usize, 4), @alignOf(SpriteInstance));
     // spec §4: <= 2 MB/frame of staging uploads.
     try std.testing.expect(@as(usize, 36) * 50_000 <= 2 * 1024 * 1024);
@@ -749,4 +807,149 @@ test "camera ortho matrix is correct" {
     const y = cam.vp[1] * 0.0 + cam.vp[5] * 0.0 + cam.vp[9] * 0.0 + cam.vp[13];
     try std.testing.expectApproxEqAbs(0.0, x, 0.0001);
     try std.testing.expectApproxEqAbs(0.0, y, 0.0001);
+}
+
+
+test "a parented Camera3D drives the real renderer camera path" {
+    // Not a parked-data test: this goes through `Renderer.beginScene`, the
+    // same call the runtime uses each frame, on the null backend.
+    var backend = backend_null.Backend{};
+    const renderer = backend.renderer();
+    const target = renderer.createOffscreenTarget(640, 360);
+    defer renderer.destroyOffscreenTarget(target);
+
+    var resolver = try ecs_mod.transform3d_system.Resolver.init(std.testing.allocator, 1);
+    defer resolver.deinit();
+    const nodes = [_]ecs_mod.transform3d_system.Node{
+        .{ .transform = .{ .position = .{ .x = 0, .y = 0, .z = 10 } } },
+    };
+    _ = resolver.resolve(&nodes);
+
+    var cam = ecs_mod.components.Camera3D{};
+    cam.setPerspective(@as(f32, std.math.pi) / 2, 640.0 / 360.0, 0.1, 100);
+    const render_cam = makeCamera3D(&cam, resolver.worldMatrix(0), 640, 360);
+    const expected = resolver.viewProjection(&cam, 0);
+    for (render_cam.vp, expected.m) |got, want| {
+        try std.testing.expectApproxEqAbs(want, got, 0.0001);
+    }
+    try std.testing.expectEqual(@as(u32, 640), render_cam.viewport_w);
+
+    renderer.beginScene(target, render_cam);
+    renderer.endScene(false, SMAAQuality.Medium);
+}
+
+test "makeCamera3D: 1k parented cameras inside a measured budget" {
+    // The render-side integration is a per-frame call, so it gets a budget
+    // like the ECS side. Debug ms are not comparable to ReleaseSafe benches;
+    // the gate is deliberately generous, the printed p50 is the evidence.
+    var resolver = try ecs_mod.transform3d_system.Resolver.init(std.testing.allocator, 1);
+    defer resolver.deinit();
+    const nodes = [_]ecs_mod.transform3d_system.Node{
+        .{ .transform = .{ .position = .{ .x = 3, .y = 4, .z = 10 } } },
+    };
+    _ = resolver.resolve(&nodes);
+    var cam = ecs_mod.components.Camera3D{};
+    cam.setPerspective(@as(f32, std.math.pi) / 2, 16.0 / 9.0, 0.1, 100);
+
+    var samples: [16]u64 = undefined;
+    var sink: f32 = 0;
+    var warm: usize = 0;
+    while (warm < 4) : (warm += 1) {
+        const c = makeCamera3D(&cam, resolver.worldMatrix(0), 640, 360);
+        sink += c.vp[0];
+    }
+    for (&samples) |*sample| {
+        const start = core_mod.time.clockGetTimeNs();
+        var i: usize = 0;
+        while (i < 1_000) : (i += 1) {
+            const c = makeCamera3D(&cam, resolver.worldMatrix(0), 640, 360);
+            sink += c.vp[0];
+        }
+        sample.* = core_mod.time.clockGetTimeNs() -% start;
+    }
+    std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
+    const p50_ms = @as(f64, @floatFromInt(samples[samples.len / 2])) / @as(f64, @floatFromInt(std.time.ns_per_ms));
+    std.debug.print("render makeCamera3D budget: 1k cameras p50 {d:.3} ms\n", .{p50_ms});
+    try std.testing.expect(sink != 0); // no dead-code elimination
+    // Debug's un-inlined 4x4 Gauss-Jordan is ~40x slower than the ReleaseSafe
+    // bench, and a shared CI box adds jitter: measured 6-14 ms for 1k calls.
+    // 40 ms still fails a gross regression (3x the slow observed sample), and
+    // the printed p50 is the number that matters. The ReleaseSafe budgets in
+    // `zig build bench` are the tight ones for this path.
+    try std.testing.expect(p50_ms < 40.0);
+}
+
+test "3D mesh instances flow through the renderer interface and null backend" {
+    var backend = backend_null.Backend{};
+    const renderer = backend.renderer();
+    renderer.beginFrame();
+    const target = renderer.createOffscreenTarget(320, 240);
+    defer renderer.destroyOffscreenTarget(target);
+    renderer.beginScene(target, makeCamera(320, 240));
+
+    var transform = ecs_mod.components.Transform3D{
+        .position = .{ .x = 10, .y = 20, .z = 30 },
+    };
+    var meshes: [3]Mesh3DInstance = undefined;
+    for (&meshes, 0..) |*mesh, i| {
+        transform.position.x += @floatFromInt(i);
+        mesh.* = mesh3DFromTransform(&transform, .{ 255, 0, 128, 255 });
+    }
+    try std.testing.expectApproxEqAbs(@as(f32, 11), meshes[1].model[12], 0.0001);
+    try std.testing.expectEqual(@as(u8, 128), meshes[0].color[2]);
+
+    renderer.drawMeshes3D(&meshes, meshes.len);
+    try std.testing.expectEqual(@as(u64, 3), backend.meshes_drawn);
+    try std.testing.expectEqual(@as(u64, 0), backend.mesh_nan_models);
+    try std.testing.expect(renderer.stats().upload_bytes >= 3 * @sizeOf(Mesh3DInstance));
+    try std.testing.expect(renderer.stats().vertex_count >= 3 * 36);
+
+    // A non-finite model matrix is reported, not silently uploaded.
+    var bad = meshes[0];
+    bad.model[0] = std.math.nan(f32);
+    const one = [_]Mesh3DInstance{bad};
+    renderer.drawMeshes3D(&one, 1);
+    try std.testing.expectEqual(@as(u64, 1), backend.mesh_nan_models);
+    renderer.endScene(false, SMAAQuality.Low);
+}
+
+test "3D mesh upload: 10k transforms into model matrices inside a budget" {
+    // The CPU half of a future instanced mesh pass: build model matrices from
+    // registered Transform3D data and hand one batch to the render interface.
+    const count: usize = 10_000;
+    const transforms = try std.testing.allocator.alloc(ecs_mod.components.Transform3D, count);
+    defer std.testing.allocator.free(transforms);
+    const instances = try std.testing.allocator.alloc(Mesh3DInstance, count);
+    defer std.testing.allocator.free(instances);
+    for (transforms, 0..) |*t, i| {
+        const f: f32 = @floatFromInt(i);
+        t.* = .{ .position = .{ .x = f, .y = 0, .z = 0 } };
+    }
+    var backend = backend_null.Backend{};
+    const renderer = backend.renderer();
+    renderer.beginFrame();
+    const target = renderer.createOffscreenTarget(64, 64);
+    defer renderer.destroyOffscreenTarget(target);
+    renderer.beginScene(target, makeCamera(64, 64));
+
+    var samples: [16]u64 = undefined;
+    var warm: usize = 0;
+    while (warm < 4) : (warm += 1) {
+        for (instances, transforms) |*dst, *t| dst.* = mesh3DFromTransform(t, .{ 255, 255, 255, 255 });
+        renderer.drawMeshes3D(instances, instances.len);
+    }
+    for (&samples) |*sample| {
+        const start = core_mod.time.clockGetTimeNs();
+        for (instances, transforms) |*dst, *t| dst.* = mesh3DFromTransform(t, .{ 255, 255, 255, 255 });
+        renderer.drawMeshes3D(instances, instances.len);
+        sample.* = core_mod.time.clockGetTimeNs() -% start;
+    }
+    std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
+    const p50_ms = @as(f64, @floatFromInt(samples[samples.len / 2])) / @as(f64, @floatFromInt(std.time.ns_per_ms));
+    std.debug.print("render 3D mesh budget: 10k instances p50 {d:.3} ms\n", .{p50_ms});
+    try std.testing.expectEqual(@as(u64, @intCast(count * (warm + samples.len))), backend.meshes_drawn);
+    // Debug's un-inlined matrix work is much slower than the ReleaseSafe bench;
+    // this is a same-mode gross-regression gate, not a shipped-frame number.
+    try std.testing.expect(p50_ms < 40.0);
+    renderer.endScene(false, SMAAQuality.Low);
 }

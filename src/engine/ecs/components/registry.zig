@@ -36,6 +36,10 @@ const particle_mod = @import("particle.zig");
 const animation_mod = @import("animation.zig");
 const ui_mod = @import("ui.zig");
 const tilemap_mod = @import("tilemap.zig");
+const transform3d_mod = @import("transform3d.zig");
+const camera3d_mod = @import("camera3d.zig");
+const light3d_mod = @import("light3d.zig");
+const motion3d_mod = @import("motion3d.zig");
 
 pub const Name = name_mod.Name;
 pub const Transform = transform_mod.Transform;
@@ -48,6 +52,13 @@ pub const ShaderMaterial = material_mod.ShaderMaterial;
 pub const Script = script_mod.Script;
 pub const StateMachine = script_mod.StateMachine;
 pub const Camera2D = camera_mod.Camera2D;
+/// 3D-ready components, APPENDED at the end of the registry below. They are no
+/// longer parked: a dense id and a `.zson` name now exist for both.
+pub const Transform3D = transform3d_mod.Transform3D;
+pub const Camera3D = camera3d_mod.Camera3D;
+pub const Camera3DProjection = camera3d_mod.Projection;
+pub const Light3D = light3d_mod.Light3D;
+pub const Motion3D = motion3d_mod.Motion3D;
 pub const Timer = timer_mod.Timer;
 pub const TimerType = timer_mod.TimerType;
 pub const SoundEmitter2D = sound_emitter_mod.SoundEmitter2D;
@@ -190,6 +201,11 @@ const component_list = [_]struct { name: []const u8, type: type }{
     .{ .name = "UiProgressBar", .type = UiProgressBar },
     // -- M15: appended, never inserted
     .{ .name = "TileMapLayer", .type = tilemap_mod.TileMapLayer },
+    // -- 3D-ready (appended, never inserted): ids and .zson names are stable.
+    .{ .name = "Transform3D", .type = Transform3D },
+    .{ .name = "Camera3D", .type = Camera3D },
+    .{ .name = "Light3D", .type = Light3D },
+    .{ .name = "Motion3D", .type = Motion3D },
 };
 
 comptime {
@@ -368,7 +384,14 @@ test "the components were APPENDED, not inserted" {
     // M15: the tilemap layer is id 28, APPENDED — the ids before it are
     // load-bearing (every committed `.zson` file names them by number) ✓.
     try testing.expectEqual(@as(ComponentId, 28), componentId(tilemap_mod.TileMapLayer));
-    try testing.expectEqual(@as(usize, 29), entries.len);
+    // The 3D-ready pair is APPENDED: ids 29 and 30, after every existing type.
+    // Nothing that came before was renumbered, so every committed scene is
+    // still readable byte-for-byte.
+    try testing.expectEqual(@as(ComponentId, 29), componentId(Transform3D));
+    try testing.expectEqual(@as(ComponentId, 30), componentId(Camera3D));
+    try testing.expectEqual(@as(ComponentId, 31), componentId(Light3D));
+    try testing.expectEqual(@as(ComponentId, 32), componentId(Motion3D));
+    try testing.expectEqual(@as(usize, 33), entries.len);
 }
 
 test "default baseline bytes match a default value" {

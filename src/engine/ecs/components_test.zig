@@ -70,3 +70,55 @@ test "a component field is never left uninitialized" {
     try testing.expectEqual(@as(u8, 0), col.kind); // box
     try testing.expect(!col.is_sensor); // solid unless asked
 }
+
+test "the registered 3D components round-trip through canonical zson" {
+    const a = testing.allocator;
+    var world = ecs.World.init(a);
+    defer world.deinit();
+
+    const entity = try world.spawn(.{
+        c.Name.init("camera3d"),
+        c.Transform3D{
+            .position = .{ .x = 12, .y = -3, .z = 40 },
+            .rotation = .{ .x = 0, .y = 0.7071, .z = 0, .w = 0.7071 },
+            .scale = .{ .x = 2, .y = 3, .z = 4 },
+        },
+        c.Camera3D{
+            .projection = .perspective,
+            .fov_y = 1.2,
+            .aspect = 16.0 / 9.0,
+            .near = 0.25,
+            .far = 500,
+            .ortho_half_height = 7,
+            .enabled = true,
+        },
+    });
+    const before_hash = ecs.zson.hash(&world);
+    const text = try ecs.zson.encodeToString(&world, a);
+    defer a.free(text);
+    // The names are part of the format; a reader must find them by name.
+    try testing.expect(std.mem.indexOf(u8, text, "Transform3D") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "Camera3D") != null);
+
+    var restored = try ecs.zson.decode(a, text);
+    defer restored.deinit();
+    const copy = restored.findByName("camera3d").?;
+    try testing.expect(entity.index == copy.index);
+
+    const t = restored.get(copy, c.Transform3D).?;
+    try testing.expectApproxEqAbs(@as(f32, 12), t.position.x, 0.0001);
+    try testing.expectApproxEqAbs(@as(f32, -3), t.position.y, 0.0001);
+    try testing.expectApproxEqAbs(@as(f32, 40), t.position.z, 0.0001);
+    try testing.expectApproxEqAbs(@as(f32, 0.7071), t.rotation.y, 0.0001);
+    try testing.expectApproxEqAbs(@as(f32, 4), t.scale.z, 0.0001);
+    // prev_* is part of the ECS payload too — interpolation must survive a
+    // save/load just as the live fields do.
+    try testing.expectApproxEqAbs(@as(f32, 12), t.prev_position.x, 0.0001);
+
+    const cam = restored.get(copy, c.Camera3D).?;
+    try testing.expect(cam.projection == .perspective);
+    try testing.expectApproxEqAbs(@as(f32, 1.2), cam.fov_y, 0.0001);
+    try testing.expectApproxEqAbs(@as(f32, 0.25), cam.near, 0.0001);
+    try testing.expect(cam.enabled);
+    try testing.expectEqual(before_hash, ecs.zson.hash(&restored));
+}

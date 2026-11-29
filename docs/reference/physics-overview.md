@@ -356,6 +356,17 @@ validated at load and reported at apply time, but deliberately not mapped onto
 the solver: a fake mapping would make a settled pile sleep immediately and look
 like a physics bug.
 
+## Despawning and the sweep
+
+The Lua `actor.despawn` path destroys the solver body/shape BEFORE the ECS row
+goes away, via `System.removeEntity`. Entities removed by a scene restore or a
+tool bypass that path; `System.sweepDead` is the safety net, but by then the
+`RigidBody2D`/`Collider2D` handles are gone from the world. The system therefore
+caches body→shape at creation (`body_shape`) and removes both reverse indexes
+in the sweep. Without it, a dead actor kept simulating in Box2D and
+`shapeOwner` kept resolving a shape handle for a body that no longer existed.
+A regression test in `src/engine/physics/system.zig` pins both indexes.
+
 ## What is not here yet
 
 - **Broadphase exposure.** Box2D has one (SAP over a dynamic tree); the work is

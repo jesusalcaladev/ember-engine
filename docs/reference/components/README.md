@@ -41,6 +41,10 @@ This is the engine's own reference. If you are looking for how to *build* someth
 | 26 | [`UiPanel`](UiPanel.md) | A filled box | `ui.zig` |
 | 27 | [`UiProgressBar`](UiProgressBar.md) | A 0..1 bar | `ui.zig` |
 | 28 | [`TileMapLayer`](TileMapLayer.md) | A chunked grid of tiles — the level itself | `tilemap.zig` |
+| 29 | [`Transform3D`](Transform3D.md) | 3D-ready position/rotation/scale with an interpolation snapshot | `transform3d.zig` |
+| 30 | [`Camera3D`](Camera3D.md) | 3D-ready perspective/orthographic camera configuration | `camera3d.zig` |
+| 31 | [`Light3D`](Light3D.md) | Directional light for the 3D mesh path | `light3d.zig` |
+| 32 | [`Motion3D`](Motion3D.md) | Velocity + collision radius for the 3D gameplay slice | `motion3d.zig` |
 | — | [`LightBase`](LightBase.md) | A shared struct, not a component | `light.zig` |
 
 > **The dense id is the on-disk format.** A `.zson` file stores `Timer { ... }`, and the id is what the decoder looks up. Adding a component means APPENDING a line to the registry — never inserting, which would renumber every committed scene.
