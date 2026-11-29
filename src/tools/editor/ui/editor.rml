@@ -1,0 +1,1341 @@
+<rml>
+  <head>
+    <style>
+
+      /* ── Ember editor chrome: one dark, measured theme ───────────────── */
+      * { box-sizing: border-box; }
+      body { width: 100vw; height: 100vh; margin: 0; padding: 0;
+             font-family: Inter; font-size: 14px; color: #d6d6d6;
+             background-color: transparent; pointer-events: none; }
+      button { display: inline-block; font-family: Inter; font-size: 11px;
+               color: #d6d6d6; background-color: #212936; border-radius: 4px;
+               border-width: 1px; border-color: #454545;
+               padding: 4px 7px; margin: 0; }
+      button:hover { background-color: #454545; color: #ffffff; }
+      button.active { background-color: #2f8fff; color: #ffffff;
+                      border-color: #4aa3ff; }
+      button.icon { padding: 4px 8px; background-color: #1a202b; }
+      input { background-color: #101824; color: #d6d6d6; border-radius: 3px;
+              border-width: 1px; border-color: #3a3a3a;
+              padding: 1px 5px; font-family: Inter; font-size: 11px; width: 82px; }
+      input:focus { background-color: #17253a; border-color: #2f8fff; }
+      .muted { color: #8c9aad; }
+      .accent { color: #4aa3ff; }
+
+      .menu-bar { display: block; position: absolute; left: 0; top: 0;
+                  width: 100%; height: 32px; background-color: #121212;
+                  border-bottom-width: 1px; border-bottom-color: #333333;
+                  padding: 6px 10px; pointer-events: auto; }
+      .brand { display: inline-block; color: #4aa3ff; font-size: 13px;
+               font-weight: bold; padding: 0 16px 0 4px; letter-spacing: 1.5px; }
+      .menu-button { background-color: transparent; padding: 3px 9px; }
+      .menu-button:hover { background-color: #2b3443; }
+      .menu-spacer { display: inline-block; width: 12px; }
+      .menu-fill { display: inline-block; }
+      .dropdown { display: none; position: absolute; top: 29px; left: 60px;
+                  width: 208px; padding: 5px; background-color: #1b1b1b;
+                  border-radius: 5px; z-index: 20; pointer-events: auto; }
+      .dropdown-item { display: block; width: 100%; text-align: left;
+                       background-color: transparent; padding: 6px 10px;
+                       border-radius: 3px; color: #d6d6d6; }
+      .dropdown-item:hover { background-color: #454545; color: #ffffff; }
+      .dropdown-sep { display: block; height: 1px; background-color: #303a4b;
+                      margin: 4px 6px; }
+
+      .toolbar { display: block; position: absolute; left: 0; top: 32px;
+                 width: 100%; height: 36px; background-color: #1b1b1b;
+                 border-bottom-width: 1px; border-bottom-color: #333333;
+                 padding: 5px 8px; pointer-events: auto; }
+      .tool-group { display: inline-block; margin-right: 8px; }
+      .tool { background-color: #2a2a2a; padding: 4px 7px; margin-right: 2px; }
+      .tool.active { background-color: #1d4f8c; color: #ffffff; }
+      .play { background-color: #24543a; color: #d8f5e4; border-color: #2f704e; }
+      .play.active { background-color: #3f9c68; color: #ffffff; border-color: #64c88d; }
+      .stop { background-color: #6a3031; color: #ffeaea; border-color: #8f4142; }
+      .toolbar-sep { display: inline-block; width: 1px; height: 20px;
+                     background-color: #2c3544; margin: 0 5px -4px 1px; }
+
+      .main-tabs { display: block; position: absolute; left: 264px; top: 68px;
+                   width: 700px; height: 30px; padding: 2px 8px;
+                   background-color: #121212; border-bottom-width: 1px;
+                   border-bottom-color: #333333; pointer-events: auto; }
+      .view-tab { background-color: transparent; border-radius: 0;
+                  border-width: 0; padding: 6px 16px; color: #9a9a9a; }
+      .view-tab:hover { color: #ffffff; }
+      .view-tab.active { background-color: #2a2a2a; color: #ffffff;
+                         border-bottom-width: 2px; border-bottom-color: #2f8fff; }
+      .tab-label { display: inline-block; color: #8a8a8a; font-size: 12px;
+                   padding: 6px 12px; }
+
+      .panel { display: block; position: absolute; background-color: #1b1b1b;
+               border-width: 1px; border-color: #333333; border-radius: 6px;
+               pointer-events: auto; overflow: hidden; }
+      .panel-title { display: block; height: 30px; background-color: #232323;
+                     border-bottom-width: 1px; border-bottom-color: #3a3a3a;
+                     border-left-width: 3px; border-left-color: #2f8fff;
+                     padding: 7px 12px; color: #d6d6d6; font-size: 12px;
+                     letter-spacing: 0.6px; }
+      .panel-tools { display: inline-block; float: right; }
+      .panel-tools button { padding: 0 6px; background-color: transparent; }
+      .panel-body { display: block; padding: 9px; }
+      .hierarchy { left: 4px; top: 96px; width: 256px; bottom: 328px; }
+      .inspector { right: 4px; top: 96px; width: 360px; bottom: 328px;
+                   overflow: visible; }
+      .bottom { left: 4px; right: 4px; bottom: 26px; height: 200px; }
+      .status { display: block; position: absolute; left: 0; bottom: 0;
+                width: 100%; height: 24px; background-color: #121212;
+                border-top-width: 1px; border-top-color: #333333;
+                color: #9a9a9a; padding: 6px 14px; font-size: 11px;
+                pointer-events: auto; }
+
+      .search { width: 100%; margin-bottom: 6px; }
+      .tree-row { display: flex; flex-direction: row; align-items: center;
+                  height: 24px; padding: 0 8px; color: #d6d6d6; font-size: 12px;
+                  border-bottom-width: 1px; border-bottom-color: #202734; }
+      .tree-row:hover { background-color: #263040; }
+      .tree-row.selected { background-color: #1d4f8c; color: #ffffff; }
+      .tree-toggle { display: inline-block; width: 18px; padding: 0;
+                     background-color: transparent; color: #8a8a8a; }
+      .tree-icon { display: inline-block; width: 15px; color: #dbe7f6;
+                   font-size: 10px; text-align: center; background-color: #242424;
+                   border-radius: 2px; padding: 1px 0; }
+      .tree-name { display: inline-block; flex: 1; }
+      .tree-row.alt { background-color: #202020; }
+      .tree-eye { display: inline-block; width: 14px; height: 14px;
+                  background-color: transparent; }
+      .tree-icon.cam { background-color: #28415f; color: #8ec5ff; }
+      .tree-icon.phy { background-color: #48382a; color: #e8b46a; }
+      .tree-icon.sprite { background-color: #284336; color: #4caf78; }
+
+      .inspector-head { display: flex; flex-direction: row; align-items: center;
+                        padding: 8px; background-color: #202020; }
+      .inspector-title { display: inline-block; flex: 1; color: #d6d6d6; font-size: 13px; }
+      .section { display: block; margin: 4px 0; background-color: #1b1b1b;
+                 border-width: 1px; border-color: #333333;
+                 border-radius: 4px; padding-bottom: 5px; overflow: hidden; }
+      .section-head { display: block; padding: 3px 10px; background-color: #232323;
+                      border-left-width: 3px; border-left-color: #2f8fff;
+                      color: #d6d6d6; font-size: 12px; }
+      .section-head .chev { display: inline-block; color: #8a8a8a; width: 14px; }
+      .prop-row { display: flex; flex-direction: row; align-items: center;
+                  padding: 0 8px; height: 18px; }
+      .prop-row.alt { background-color: #202020; }
+      .prop-row .prop-name { display: inline-block; width: 44%; color: #9a9a9a;
+                             font-size: 11px; white-space: nowrap; }
+      .prop-row.indented .prop-name { padding-left: 12px; }
+      .prop-row input { width: 72px; height: 20px; }
+      .inspector-actions { display: block; padding: 6px 9px; }
+      .inspector-actions button { margin-right: 4px; font-size: 11px; padding: 4px 7px; }
+      .inspector-actions .ico-sm { margin-right: 4px; }
+
+      .viewport-hole { display: block; position: absolute; left: 264px; top: 96px;
+                       right: 364px; bottom: 328px; background-color: transparent;
+                       pointer-events: none; }
+      .view-tools { display: block; position: absolute; right: 8px; top: 6px;
+                    pointer-events: auto; }
+      .view-tools button { background-color: #1e2632; padding: 3px 7px; font-size: 11px; }
+      .view-tools button.active { background-color: #1d4f8c; color: #ffffff; }
+      /* ── Scene gizmo ──────────────────────────────────────────────────────
+         One accent (#ffd166) for the selection and red/green for the axes.
+         Handles brighten on hover and go white while the drag is live: the
+         overlay answers the pointer, it does not just follow the selection.
+
+         No box-shadow here, deliberately: the RmlUI/Dawn overlay path drops a
+         shadowed element entirely (the gizmo lines and tips disappeared), so
+         the dark keyline is done with the borders and the accent alone. */
+      .gizmo-layer { display: block; position: absolute; left: 0; top: 0;
+                     width: 100%; height: 100%; pointer-events: none; }
+      .gizmo-box { display: none; position: absolute; border-width: 1px;
+                   border-color: #ffd166; }
+      .gizmo-box.hot { border-color: #ffffff; }
+      .gizmo-box.drag { border-color: #ffffff; }
+      .gizmo-ring { display: none; position: absolute; border-width: 1px;
+                    border-color: #ffd166; }
+      .gizmo-ring.hot { border-color: #ffffff; }
+      .gizmo-ring.drag { border-color: #ffffff; border-width: 2px; }
+      .gizmo-arrow { display: none; position: absolute; width: 14px; height: 14px;
+                     line-height: 13px; text-align: center; font-size: 10px;
+                     background-color: rgba(14,17,23,0.92); border-width: 1px;
+                     border-radius: 3px; }
+      .gizmo-arrow.x { color: #ff8a80; border-color: #c4453f; }
+      .gizmo-arrow.y { color: #8ce99a; border-color: #2f7d47; }
+      .gizmo-arrow.hot { background-color: #ffffff; color: #0e131b; }
+      .gizmo-arrow.drag { background-color: #ffd166; color: #141414; border-color: #ffd166; }
+      .gizmo-center, .gizmo-corner { display: none; position: absolute; }
+      .gizmo-center { width: 10px; height: 10px; border-radius: 5px;
+                      background-color: #ffd166; }
+      .gizmo-corner { width: 10px; height: 10px; border-radius: 1px;
+                      background-color: #ffd166; }
+      .gizmo-center.hot, .gizmo-corner.hot { background-color: #ffffff; }
+      .gizmo-center.drag, .gizmo-corner.drag { background-color: #ffffff; }
+      .code-pane { display: none; position: absolute; left: 264px; top: 96px;
+                   right: 364px; bottom: 328px; background-color: #0e131b;
+                   color: #d6d6d6; padding: 12px; overflow: visible;
+                   font-size: 12px; pointer-events: auto; }
+      .dock-tabs { display: block; height: 30px; background-color: #232323;
+                   border-bottom-width: 1px; border-bottom-color: #3a3a3a;
+                   padding: 4px 10px; }
+      .dock-tab { background-color: transparent; border-width: 0;
+                  padding: 5px 14px; color: #9a9a9a; }
+      .dock-tab:hover { color: #ffffff; }
+      .dock-tab.active { background-color: #303030; color: #ffffff;
+                         border-bottom-width: 2px; border-bottom-color: #2f8fff; }
+      .folder-row { display: block; padding: 4px 9px; color: #9cacbf; font-size: 12px;
+                    border-left-width: 3px; border-left-color: transparent; }
+      .folder-row.selected { background-color: #2b3950; color: #ffffff;
+                             border-left-color: #2f8fff; }
+      .file-tile { display: flex; flex-direction: column; width: 110px; padding: 8px;
+                   margin: 5px; background-color: #1d2533; border-radius: 4px;
+                   border-width: 1px; border-color: #333333; }
+      .file-tile:hover { background-color: #293547; }
+      .file-tile.selected { background-color: #1d4f8c; }
+      .file-icon { display: block; color: #4aa3ff; font-size: 16px; padding-bottom: 5px; }
+      .file-name { display: block; font-size: 9px; color: #d6d6d6; }
+      .console { display: block; padding: 5px 10px; }
+      .console-row { display: block; font-size: 11px; color: #a8b6c8; padding: 2px 0; }
+      .console-row.warn { color: #d9a441; }
+      .console-row.err { color: #e05a5a; }
+      .console-row.success { color: #4caf78; }
+
+
+      /* ── Docks, resizing and the two extra workspaces ─────────────────── */
+      .splitter { display: block; position: absolute; background-color: #2a3444;
+                  pointer-events: auto; }
+      .splitter:hover { background-color: #1d4f8c; }
+      .splitter.v { width: 4px; }
+      .splitter.h { height: 4px; }
+      .game-view { display: none; position: absolute; left: 0; top: 0;
+                   width: 100%; height: 100%; pointer-events: none; }
+      .game-head { display: block; position: absolute; left: 8px; top: 6px;
+                   background-color: #141414; color: #4caf78; font-size: 12px;
+                   padding: 4px 10px; border-radius: 3px; }
+      .game-info { display: block; position: absolute; right: 8px; bottom: 8px;
+                   background-color: #141414; color: #d6d6d6; font-size: 11px;
+                   padding: 6px 10px; border-radius: 3px; }
+      .code-line { display: block; height: 17px; }
+      .code-line .ln { display: inline-block; width: 34px; color: #56647a;
+                       font-size: 11px; }
+      .code-line .code { display: inline-block; color: #d6d6d6; font-size: 12px; }
+      .code-line .kw { color: #c792ea; }
+      .code-line .num { color: #f7b267; }
+      .code-line .str { color: #9ad4a0; }
+      .code-line .com { color: #6b7b91; }
+      .outline-row { display: block; padding: 2px 9px; color: #9a9a9a;
+                     font-size: 11px; }
+      .debug { display: block; padding: 6px 10px; }
+      .debug-row { display: block; padding: 2px 0; font-size: 11px; color: #d6d6d6; }
+      .debug-row .key { display: inline-block; width: 180px; color: #8a8a8a; }
+
+
+      .code-editor { display: none; position: absolute; left: 264px; top: 96px;
+                     width: 430px; height: 600px; background-color: #0b1018;
+                     color: #d6d6d6; font-size: 12px; padding: 8px;
+                     pointer-events: auto; }
+      .edit-button { background-color: #3a465a; padding: 4px 9px; margin-left: 14px; }
+
+
+      .panel.floating { position: absolute; z-index: 30; }
+      .hierarchy.floating { left: 180px; top: 150px;
+                            width: 420px; height: 440px; }
+      .inspector.floating { left: 380px; right: auto;
+                            top: 180px; width: 420px;
+                            height: 520px; }
+      .debug-controls { display: block; padding: 6px 10px 2px 10px; }
+      .debug-controls button { margin-right: 6px; padding: 4px 9px; font-size: 11px; }
+      .debug-controls input { width: 110px; }
+
+
+      .left-tabbar { display: block; position: absolute; left: 4px; top: 66px;
+                     width: 256px; height: 26px; background-color: #10141c;
+                     padding: 3px 5px; pointer-events: auto; }
+      .left-tab { background-color: transparent; padding: 3px 8px; font-size: 11px; }
+      .left-tab.active { background-color: #303030; color: #ffffff; }
+
+
+      .axis-gizmo { display: block; position: absolute; left: 14px; bottom: 14px;
+                    width: 76px; height: 76px; pointer-events: none; }
+      .axis-gizmo .hub { display: block; position: absolute; left: 34px; top: 34px;
+                         width: 8px; height: 8px; background-color: #dbe3ef;
+                         border-radius: 4px; }
+      .axis-gizmo .line { display: block; position: absolute; }
+      .axis-gizmo .line.x { left: 38px; top: 36px; width: 32px; height: 2px;
+                            background-color: #ee6b6b; }
+      .axis-gizmo .line.y { left: 36px; top: 4px; width: 2px; height: 34px;
+                            background-color: #72d18c; }
+      .axis-gizmo .label { display: block; position: absolute; font-size: 11px; }
+      .axis-gizmo .label.x { left: 70px; top: 29px; color: #ee6b6b; }
+      .axis-gizmo .label.y { left: 32px; top: -2px; color: #72d18c; }
+
+
+      .node-icon { display: inline-block; width: 16px; height: 16px;
+                   background-color: #2f8fff; border-radius: 3px;
+                   margin-right: 8px; }
+      .type-badge { display: inline-block; font-size: 10px;
+                    color: #8ec5ff; background-color: #242424;
+                    border-radius: 3px; padding: 2px 6px; }
+      .inspector-search { display: block; padding: 5px 9px 2px 9px; }
+      .inspector-search input { width: 100%; }
+      .section.transform .section-head { background-color: #232323; border-left-color: #2f8fff; }
+      .section.sprite .section-head { background-color: #232323; border-left-color: #4caf78; }
+      .section.physics .section-head { background-color: #232323; border-left-color: #e0a458; }
+      .section.script .section-head { background-color: #232323; border-left-color: #c792ea; }
+      .sec-dot { display: inline-block; width: 6px; height: 6px; border-radius: 3px;
+                 background-color: #8a8a8a; margin-right: 8px; }
+      .component-head { display: flex; flex-direction: row; align-items: center;
+                        padding: 2px 10px; height: 20px; color: #d6d6d6;
+                        font-size: 11px; background-color: #202a38; }
+      .comp-name { display: inline-block; flex: 1; }
+      .badge { display: inline-block; font-size: 10px; border-radius: 3px;
+               padding: 1px 6px; background-color: #242c39; color: #8a8a8a; }
+      .badge.on { background-color: #232323; color: #4caf78; }
+      .comp-dot { display: inline-block; width: 7px; height: 7px; border-radius: 3px;
+                  margin-right: 6px; }
+      .comp-dot.rb { background-color: #e0a458; }
+      .comp-dot.col { background-color: #4caf78; }
+      .prop-row.vector .prop-name { width: 76px; }
+      .prop-row.vector input { width: 56px; }
+      .axis { display: inline-block; width: 12px; font-size: 10px; }
+      .axis.x { color: #ee6b6b; }
+      .axis.y { color: #72d18c; }
+
+
+      .top-status { display: block; position: absolute; right: 10px; top: 6px;
+                    pointer-events: none; }
+      .top-status span { display: inline-block; color: #9a9a9a; font-size: 11px;
+                         padding: 0 9px; }
+      .top-layout { padding: 2px 7px; font-size: 10px; }
+      .cloud { display: inline-block; width: 9px; height: 9px;
+               border-radius: 5px; background-color: #4caf78; margin-right: 5px; }
+      .account-dot { display: inline-block; width: 12px; height: 12px;
+                     border-radius: 6px; background-color: #1d4f8c;
+                     color: #ffffff; font-size: 9px; text-align: center; }
+      .layers-bars { display: inline-block; width: 12px; height: 9px;
+                     border-top-width: 2px; border-top-color: #8a8a8a;
+                     border-bottom-width: 2px; border-bottom-color: #8a8a8a; }
+      .viewport-crumb { display: block; position: absolute; left: 10px; top: 8px;
+                        color: #9a9a9a; font-size: 11px; pointer-events: none; }
+      .viewport-shading { display: block; position: absolute; left: 10px; top: 28px;
+                          background-color: #202020; color: #a9bdd6; font-size: 10px;
+                          border-radius: 3px; padding: 3px 8px; pointer-events: none; }
+
+
+      .dock-path { display: block; position: absolute; left: 10px; top: 34px;
+                   right: 10px; height: 18px; color: #8a8a8a; font-size: 11px;
+                   border-bottom-width: 1px; border-bottom-color: #28313f;
+                   padding-bottom: 3px; }
+      .dock-path .here { color: #4aa3ff; }
+      .content { display: flex; flex-direction: row; padding: 12px 8px 6px 8px; }
+      .folder-tree { display: block; width: 200px; padding-right: 10px;
+                     border-right-width: 1px; border-right-color: #333333; }
+      .tile-grid { display: flex; flex-direction: row; flex-wrap: wrap;
+                   align-content: flex-start; padding-left: 12px; }
+
+
+      .gizmo-line { display: none; position: absolute; }
+      .gizmo-line.x { height: 2px; background-color: #e0524c; }
+      .gizmo-line.y { width: 2px; background-color: #4d9d64; }
+      .gizmo-line.hot { background-color: #ffffff; }
+      .gizmo-head { display: none; position: absolute; width: 8px; height: 8px;
+                    border-radius: 1px; }
+      .gizmo-head.x { background-color: #ff6b61; }
+      .gizmo-head.y { background-color: #6edc85; }
+      .gizmo-head.hot { background-color: #ffffff; }
+      .gizmo-head.drag { background-color: #ffffff; }
+      .gizmo-bracket { display: none; position: absolute; width: 12px; height: 12px; }
+      .gizmo-bracket.nw { border-top-width: 2px; border-left-width: 2px; border-color: #ffd166; }
+      .gizmo-bracket.ne { border-top-width: 2px; border-right-width: 2px; border-color: #ffd166; }
+      .gizmo-bracket.se { border-bottom-width: 2px; border-right-width: 2px; border-color: #ffd166; }
+      .gizmo-bracket.sw { border-bottom-width: 2px; border-left-width: 2px; border-color: #ffd166; }
+      .gizmo-bracket.hot { border-color: #ffffff; }
+      .gizmo-tick { display: none; position: absolute; width: 2px; height: 2px;
+                    background-color: #ffd166; border-radius: 1px; }
+      .gizmo-knob { display: none; position: absolute; width: 10px; height: 10px;
+                    border-radius: 5px; background-color: #ffd166;
+                    border-width: 2px; border-color: #10141a; }
+      .gizmo-knob.hot { background-color: #ffffff; }
+      .gizmo-knob.drag { background-color: #ffd166; border-color: #ffffff; }
+      .gizmo-readout { display: none; position: absolute; width: 100px; height: 18px;
+                       line-height: 17px; text-align: center; font-size: 10px;
+                       color: #ffe6a8; background-color: rgba(14,17,23,0.94);
+                       border-width: 1px; border-color: #4a3f22; border-radius: 3px; }
+      .gizmo-cross { display: none; position: absolute; width: 12px; height: 12px; }
+
+
+      .ico { display: inline-block; width: 12px; height: 12px; margin-right: 3px; }
+      .ico-sm { display: inline-block; width: 11px; height: 11px; }
+      .title-ico { display: inline-block; width: 13px; height: 13px; margin-right: 7px; }
+
+
+      .tile-ico { display: inline-block; width: 18px; height: 18px; margin-bottom: 4px; }
+      .console-row .lvl { display: inline-block; width: 11px; height: 11px; margin-right: 6px; }
+
+
+      .section-head .ico-sm, .component-head .ico-sm { width: 13px; height: 13px;
+                                                        margin-right: 6px; }
+      .tree-icon .ico-sm, .tree-eye .ico-sm { width: 12px; height: 12px; }
+
+
+      .section-head:hover { filter: brightness(1.15); }
+      .chev { display: inline-block; width: 11px; color: #8a8a8a; font-size: 10px; }
+      .code-footer { display: none; position: absolute; left: 264px; right: 320px;
+                     bottom: 342px; height: 18px; background-color: #17202d;
+                     color: #9a9a9a; font-size: 10px; padding: 3px 10px;
+                     border-top-width: 1px; border-top-color: #333333;
+                     pointer-events: none; }
+
+
+      .inspector-empty { display: none; padding: 18px 10px; color: #8a8a8a; font-size: 11px; }
+
+
+      .code-actions { display: flex; flex-direction: row; align-items: center;
+                      position: absolute; left: 450px; top: 68px;
+                      width: 190px; height: 30px; padding: 2px; pointer-events: auto; }
+      .code-actions button { padding: 3px 5px; margin-right: 2px; width: 28px; }
+
+
+      .code-diag { display: none; position: absolute; left: 264px; right: 364px;
+                   bottom: 360px; height: 18px; background-color: #1b2a22;
+                   color: #4caf78; font-size: 10px; padding: 3px 10px;
+                   border-top-width: 1px; border-top-color: #2f4a38;
+                   pointer-events: none; }
+      .code-diag.error { background-color: #3a2426; color: #e05a5a;
+                         border-top-color: #6b3538; }
+      .code-line.hl { background-color: #2c3d56; }
+
+
+      .component-strip { display: flex; flex-direction: row; flex-wrap: wrap; align-items: center;
+                         padding: 2px 9px 4px 9px; }
+      .comp-badge { display: inline-block; font-size: 9px; color: #8a8a8a;
+                    background-color: #202836; border-radius: 3px;
+                    padding: 2px 5px; margin-right: 4px; }
+      .comp-badge.on { color: #bfe0f5; background-color: #2a4260; }
+      .comp-badge .ico-sm { width: 10px; height: 10px; margin-right: 3px; }
+
+
+      /* Icon tinting: PNGs are normalised to white in the shim, RmlUI's
+         image-color multiplies them into the current theme state. */
+      .ico, .ico-sm, .title-ico, .tile-ico, .lvl,
+      .section-head img, .component-head img, .comp-badge img,
+      .tree-icon img, .tree-eye img, .panel-title img, .dock-tab img,
+      .code-actions img, .dropdown-item img, .inspector-empty img {
+        image-color: #c7d0dc;
+      }
+      button:hover .ico, button:hover .ico-sm,
+      button.active .ico, button.active .ico-sm,
+      .tree-row.selected .ico-sm, .tree-row.selected .tree-eye img,
+      .file-tile.selected .tile-ico, .comp-badge.on img,
+      .dock-tab.active img, .view-tab.active img, .left-tab.active img {
+        image-color: #ffffff;
+      }
+      button:disabled .ico { image-color: #5c6675; }
+      .top-status img { image-color: #9a9a9a; }
+
+
+      /* Content Browser: absolute columns instead of flex, so the asset grid
+         starts under the breadcrumb (RmlUI flex was pushing tiles to the
+         bottom of the dock). */
+      #project_view { display: block; position: absolute; left: 8px; right: 8px;
+                      top: 58px; bottom: 8px; padding: 0; }
+      #project_view .folder-tree { display: block; position: absolute;
+                      left: 0; top: 0; bottom: 0; width: 200px; }
+      #project_view .tile-grid { display: flex; position: absolute;
+                      left: 210px; right: 0; top: 0; bottom: 0;
+                      flex-direction: row; flex-wrap: wrap;
+                      align-content: flex-start; padding: 0 4px; }
+
+
+
+      /* Registry-driven Details controls. */
+      .hidden-value { display: none; }
+      .prop-row .toggle { display: inline-block; width: 72px; height: 20px;
+                          padding: 1px 7px; font-size: 11px; text-align: left; }
+      .prop-row .toggle.on { border-color: #2f8fff; color: #4caf78; }
+      .row-reset { padding: 1px 3px; background-color: transparent; }
+      .row-reset img { width: 10px; height: 10px; }
+      .type-badge.multi { margin-left: 6px; }
+
+
+      /* Outliner columns + type filters (Unreal-style). */
+      .tree-head { display: flex; flex-direction: row; align-items: center;
+                   height: 20px; padding: 0 8px; background-color: #232323;
+                   border-bottom-width: 1px; border-bottom-color: #333333;
+                   color: #8a8a8a; font-size: 10px; }
+      .th-name { display: inline-block; width: 62%; }
+      .th-type { display: inline-block; width: 30%; }
+      .tree-filters { display: flex; flex-direction: row; padding: 3px 4px;
+                      border-bottom-width: 1px; border-bottom-color: #2a2a2a; }
+      .tree-filters button { padding: 2px 6px; margin-right: 3px; font-size: 10px; }
+      .tree-filters button.active { background-color: #1d4f8c; color: #ffffff; }
+      /* Console severity filters + count. */
+      .console-toolbar { display: flex; flex-direction: row; align-items: center;
+                         height: 26px; padding: 0 8px; background-color: #1b1b1b;
+                         border-bottom-width: 1px; border-bottom-color: #2a2a2a; }
+      .console-toolbar input { width: 180px; margin-right: 8px; }
+      .console-toolbar button { padding: 2px 6px; margin-right: 3px; font-size: 10px; }
+      .console-toolbar button.active { background-color: #1d4f8c; color: #ffffff; }
+      .console-count { display: inline-block; color: #9a9a9a; font-size: 10px; }
+      /* Debug panel headers. */
+      .debug-head { display: flex; flex-direction: row; align-items: center;
+                    height: 24px; padding: 0 9px; background-color: #232323;
+                    border-bottom-width: 1px; border-bottom-color: #333333;
+                    color: #d6d6d6; font-size: 11px; }
+      .debug-state { display: inline-block; font-size: 10px; color: #4caf78; }
+      .debug-state.halted { color: #d9a441; }
+      .debug-section { display: block; padding: 3px 9px; background-color: #202020;
+                       color: #8a8a8a; font-size: 10px; letter-spacing: 0.6px; }
+
+    </style>
+  </head>
+  <body>
+    <div id="app" class="app">
+      <div id="menu_bar" class="menu-bar">
+        <span class="brand">EMBER</span>
+        <button id="menu_file" class="menu-button">File</button>
+        <button id="menu_edit" class="menu-button">Edit</button>
+        <button id="menu_asset" class="menu-button">Assets</button>
+        <button id="menu_object" class="menu-button">GameObject</button>
+        <button id="menu_component" class="menu-button">Component</button>
+        <button id="menu_view" class="menu-button">View</button>
+        <button id="menu_help" class="menu-button">Help</button>
+        <span class="menu-fill"></span>
+        <div class="top-status">
+          <span><span class="cloud"></span>Synced</span>
+          <span><span class="account-dot">A</span> Account</span>
+          <span><span class="layers-bars"></span> Layers: Default</span>
+          <button id="tool_layout" class="top-layout"><img src="assets/icons/layout-sidebar-left-collapse.png" class="ico-sm"/> Layout</button>
+        </div>
+      </div>
+
+      <div id="dropdown_file" class="dropdown" style="left: 60px;">
+        <button id="act_new_scene" class="dropdown-item">New Scene</button>
+        <button id="act_open_scene" class="dropdown-item">Open Scene...</button>
+        <button id="act_save" class="dropdown-item">Save Scene</button>
+        <button id="act_save_as" class="dropdown-item">Save Scene As...</button>
+        <div class="dropdown-sep"></div>
+        <button id="act_new_project" class="dropdown-item">New Project...</button>
+        <button id="act_quit" class="dropdown-item">Quit</button>
+      </div>
+      <div id="dropdown_edit" class="dropdown" style="left: 108px;">
+        <button id="act_undo" class="dropdown-item">Undo</button>
+        <button id="act_redo" class="dropdown-item">Redo</button>
+        <div class="dropdown-sep"></div>
+        <button id="act_duplicate" class="dropdown-item">Duplicate</button>
+        <button id="act_delete" class="dropdown-item">Delete</button>
+        <div class="dropdown-sep"></div>
+        <button id="act_prefab" class="dropdown-item">Create Prefab</button>
+      </div>
+      <div id="dropdown_asset" class="dropdown" style="left: 164px;">
+        <button id="act_new_script" class="dropdown-item">New Script</button>
+        <button id="act_quick_open" class="dropdown-item">Quick Open...</button>
+        <div class="dropdown-sep"></div>
+        <button id="act_import" class="dropdown-item">Refresh Assets</button>
+      </div>
+      <div id="dropdown_object" class="dropdown" style="left: 220px;">
+        <button id="act_create" class="dropdown-item">Create Object</button>
+        <button id="act_spawn_sprite" class="dropdown-item">Create Sprite</button>
+        <div class="dropdown-sep"></div>
+        <button id="act_attach_script" class="dropdown-item">Attach Script</button>
+        <button id="act_set_parent" class="dropdown-item">Set Parent</button>
+        <button id="act_detach" class="dropdown-item">Detach Parent</button>
+      </div>
+      <div id="dropdown_component" class="dropdown" style="left: 306px;">
+        <button id="act_add_rb" class="dropdown-item">+ RigidBody2D</button>
+        <button id="act_add_col" class="dropdown-item">+ Collider2D</button>
+        <div class="dropdown-sep"></div>
+        <button id="act_remove_rb" class="dropdown-item">- RigidBody2D</button>
+      </div>
+      <div id="dropdown_view" class="dropdown" style="left: 400px;">
+        <button id="act_toggle_hierarchy" class="dropdown-item">Toggle Hierarchy</button>
+        <button id="act_toggle_inspector" class="dropdown-item">Toggle Inspector</button>
+        <button id="act_toggle_project" class="dropdown-item">Toggle Project</button>
+        <button id="act_toggle_console" class="dropdown-item">Toggle Console</button>
+        <div class="dropdown-sep"></div>
+        <button id="act_save_layout" class="dropdown-item">Save Layout...</button>
+        <button id="act_load_layout" class="dropdown-item">Load Layout...</button>
+        <button id="act_layout_default" class="dropdown-item">Reset Layout</button>
+      </div>
+      <div id="dropdown_help" class="dropdown" style="left: 452px;">
+        <button id="act_about" class="dropdown-item">About Ember</button>
+      </div>
+
+      <div id="layout_dropdown" class="dropdown" style="left: 0px; width: 190px;">
+        <button id="layout_default" class="dropdown-item">Default</button>
+        <button id="layout_2by3" class="dropdown-item">2 by 3</button>
+        <button id="layout_4split" class="dropdown-item">4 Split</button>
+        <button id="layout_tall" class="dropdown-item">Tall</button>
+        <button id="layout_wide" class="dropdown-item">Wide</button>
+        <button id="layout_full" class="dropdown-item">Full Window</button>
+        <div class="dropdown-sep"></div>
+        <button id="act_save_layout2" class="dropdown-item">Save Layout...</button>
+        <button id="act_load_layout2" class="dropdown-item">Load Layout...</button>
+      </div>
+
+      <div id="toolbar_elem" class="toolbar">
+        <span class="tool-group">
+          <button id="tool_cursor" class="tool active"><img src="assets/icons/pointer.png" class="ico"/>[Q] Select</button>
+          <button id="tool_tile" class="tool"><img src="assets/icons/tiles.png" class="ico"/>[T] Tiles</button>
+        </span>
+        <span class="toolbar-sep"></span>
+        <span class="tool-group">
+          <button id="tool_move" class="tool active"><img src="assets/icons/arrows-move.png" class="ico"/>[W] Move</button>
+          <button id="tool_rotate" class="tool"><img src="assets/icons/rotate.png" class="ico"/>[E] Rotate</button>
+          <button id="tool_scale" class="tool"><img src="assets/icons/drag.png" class="ico"/>[R] Scale</button>
+        </span>
+        <span class="toolbar-sep"></span>
+        <button id="tool_grid" class="tool active"><img src="assets/icons/grid.png" class="ico"/>Grid</button>
+        <button id="tool_snap" class="tool active"><img src="assets/icons/check.png" class="ico"/>Snap</button>
+        <button id="tool_space" class="tool">Global</button>
+        <span class="toolbar-sep"></span>
+        <button id="tool_play" class="play"><img src="assets/icons/player-play.png" class="ico"/>Play</button>
+        <button id="tool_pause" class="play"><img src="assets/icons/player-pause.png" class="ico"/>Pause</button>
+        <button id="tool_step" class="play"><img src="assets/icons/player-skip-forward.png" class="ico"/>Step</button>
+        <button id="tool_stop" class="stop"><img src="assets/icons/player-stop.png" class="ico"/>Stop</button>
+        <span class="toolbar-sep"></span>
+        <button id="tool_frame" class="tool"><img src="assets/icons/focus.png" class="ico"/>Frame</button>
+      </div>
+
+      <div id="main_tabs" class="main-tabs">
+        <button id="tab_scene" class="view-tab active">Scene</button>
+        <button id="tab_game" class="view-tab">Game</button>
+        <button id="tab_script" class="view-tab">Script</button>
+        <span id="script_path" class="tab-label">No script open</span>
+      </div>
+
+      <div id="left_tabbar" class="left-tabbar">
+        <button id="left_tab_hierarchy" class="left-tab active">Hierarchy</button>
+        <button id="left_tab_inspector" class="left-tab">Inspector</button>
+      </div>
+      <div id="panel_hierarchy" class="panel hierarchy">
+        <div class="panel-title"><img src="assets/icons/hierarchy.png" class="title-ico"/>Hierarchy
+          <span class="panel-tools">
+            <button id="hierarchy_add">+</button><button id="hierarchy_collapse">-</button><button id="hierarchy_float">Float</button>
+          </span>
+        </div>
+        <div class="panel-body">
+          <input type="text" id="hierarchy_search" class="search" placeholder="Search" />
+          <div class="tree-head"><span class="th-name">Name</span><span class="th-type">Type</span></div>
+          <div class="tree-filters">
+            <button id="outliner_all" class="active">All</button>
+            <button id="outliner_sprite">Sprite</button>
+            <button id="outliner_physics">Physics</button>
+            <button id="outliner_camera">Camera</button>
+          </div>
+          <div id="hierarchy_list">
+
+        <div id="hierarchy_row_0" class="tree-row">
+          <button id="tree_toggle_0" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_0" class="tree-icon">[]</span>
+          <span id="hierarchy_name_0" class="tree-name"></span>
+          <span id="tree_eye_0" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_1" class="tree-row alt">
+          <button id="tree_toggle_1" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_1" class="tree-icon">[]</span>
+          <span id="hierarchy_name_1" class="tree-name"></span>
+          <span id="tree_eye_1" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_2" class="tree-row">
+          <button id="tree_toggle_2" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_2" class="tree-icon">[]</span>
+          <span id="hierarchy_name_2" class="tree-name"></span>
+          <span id="tree_eye_2" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_3" class="tree-row alt">
+          <button id="tree_toggle_3" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_3" class="tree-icon">[]</span>
+          <span id="hierarchy_name_3" class="tree-name"></span>
+          <span id="tree_eye_3" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_4" class="tree-row">
+          <button id="tree_toggle_4" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_4" class="tree-icon">[]</span>
+          <span id="hierarchy_name_4" class="tree-name"></span>
+          <span id="tree_eye_4" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_5" class="tree-row alt">
+          <button id="tree_toggle_5" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_5" class="tree-icon">[]</span>
+          <span id="hierarchy_name_5" class="tree-name"></span>
+          <span id="tree_eye_5" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_6" class="tree-row">
+          <button id="tree_toggle_6" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_6" class="tree-icon">[]</span>
+          <span id="hierarchy_name_6" class="tree-name"></span>
+          <span id="tree_eye_6" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_7" class="tree-row alt">
+          <button id="tree_toggle_7" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_7" class="tree-icon">[]</span>
+          <span id="hierarchy_name_7" class="tree-name"></span>
+          <span id="tree_eye_7" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_8" class="tree-row">
+          <button id="tree_toggle_8" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_8" class="tree-icon">[]</span>
+          <span id="hierarchy_name_8" class="tree-name"></span>
+          <span id="tree_eye_8" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_9" class="tree-row alt">
+          <button id="tree_toggle_9" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_9" class="tree-icon">[]</span>
+          <span id="hierarchy_name_9" class="tree-name"></span>
+          <span id="tree_eye_9" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_10" class="tree-row">
+          <button id="tree_toggle_10" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_10" class="tree-icon">[]</span>
+          <span id="hierarchy_name_10" class="tree-name"></span>
+          <span id="tree_eye_10" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_11" class="tree-row alt">
+          <button id="tree_toggle_11" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_11" class="tree-icon">[]</span>
+          <span id="hierarchy_name_11" class="tree-name"></span>
+          <span id="tree_eye_11" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_12" class="tree-row">
+          <button id="tree_toggle_12" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_12" class="tree-icon">[]</span>
+          <span id="hierarchy_name_12" class="tree-name"></span>
+          <span id="tree_eye_12" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_13" class="tree-row alt">
+          <button id="tree_toggle_13" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_13" class="tree-icon">[]</span>
+          <span id="hierarchy_name_13" class="tree-name"></span>
+          <span id="tree_eye_13" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_14" class="tree-row">
+          <button id="tree_toggle_14" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_14" class="tree-icon">[]</span>
+          <span id="hierarchy_name_14" class="tree-name"></span>
+          <span id="tree_eye_14" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_15" class="tree-row alt">
+          <button id="tree_toggle_15" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_15" class="tree-icon">[]</span>
+          <span id="hierarchy_name_15" class="tree-name"></span>
+          <span id="tree_eye_15" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_16" class="tree-row">
+          <button id="tree_toggle_16" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_16" class="tree-icon">[]</span>
+          <span id="hierarchy_name_16" class="tree-name"></span>
+          <span id="tree_eye_16" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_17" class="tree-row alt">
+          <button id="tree_toggle_17" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_17" class="tree-icon">[]</span>
+          <span id="hierarchy_name_17" class="tree-name"></span>
+          <span id="tree_eye_17" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_18" class="tree-row">
+          <button id="tree_toggle_18" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_18" class="tree-icon">[]</span>
+          <span id="hierarchy_name_18" class="tree-name"></span>
+          <span id="tree_eye_18" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_19" class="tree-row alt">
+          <button id="tree_toggle_19" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_19" class="tree-icon">[]</span>
+          <span id="hierarchy_name_19" class="tree-name"></span>
+          <span id="tree_eye_19" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_20" class="tree-row">
+          <button id="tree_toggle_20" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_20" class="tree-icon">[]</span>
+          <span id="hierarchy_name_20" class="tree-name"></span>
+          <span id="tree_eye_20" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_21" class="tree-row alt">
+          <button id="tree_toggle_21" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_21" class="tree-icon">[]</span>
+          <span id="hierarchy_name_21" class="tree-name"></span>
+          <span id="tree_eye_21" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_22" class="tree-row">
+          <button id="tree_toggle_22" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_22" class="tree-icon">[]</span>
+          <span id="hierarchy_name_22" class="tree-name"></span>
+          <span id="tree_eye_22" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_23" class="tree-row alt">
+          <button id="tree_toggle_23" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_23" class="tree-icon">[]</span>
+          <span id="hierarchy_name_23" class="tree-name"></span>
+          <span id="tree_eye_23" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_24" class="tree-row">
+          <button id="tree_toggle_24" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_24" class="tree-icon">[]</span>
+          <span id="hierarchy_name_24" class="tree-name"></span>
+          <span id="tree_eye_24" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_25" class="tree-row alt">
+          <button id="tree_toggle_25" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_25" class="tree-icon">[]</span>
+          <span id="hierarchy_name_25" class="tree-name"></span>
+          <span id="tree_eye_25" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_26" class="tree-row">
+          <button id="tree_toggle_26" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_26" class="tree-icon">[]</span>
+          <span id="hierarchy_name_26" class="tree-name"></span>
+          <span id="tree_eye_26" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_27" class="tree-row alt">
+          <button id="tree_toggle_27" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_27" class="tree-icon">[]</span>
+          <span id="hierarchy_name_27" class="tree-name"></span>
+          <span id="tree_eye_27" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_28" class="tree-row">
+          <button id="tree_toggle_28" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_28" class="tree-icon">[]</span>
+          <span id="hierarchy_name_28" class="tree-name"></span>
+          <span id="tree_eye_28" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_29" class="tree-row alt">
+          <button id="tree_toggle_29" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_29" class="tree-icon">[]</span>
+          <span id="hierarchy_name_29" class="tree-name"></span>
+          <span id="tree_eye_29" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_30" class="tree-row">
+          <button id="tree_toggle_30" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_30" class="tree-icon">[]</span>
+          <span id="hierarchy_name_30" class="tree-name"></span>
+          <span id="tree_eye_30" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_31" class="tree-row alt">
+          <button id="tree_toggle_31" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_31" class="tree-icon">[]</span>
+          <span id="hierarchy_name_31" class="tree-name"></span>
+          <span id="tree_eye_31" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_32" class="tree-row">
+          <button id="tree_toggle_32" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_32" class="tree-icon">[]</span>
+          <span id="hierarchy_name_32" class="tree-name"></span>
+          <span id="tree_eye_32" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_33" class="tree-row alt">
+          <button id="tree_toggle_33" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_33" class="tree-icon">[]</span>
+          <span id="hierarchy_name_33" class="tree-name"></span>
+          <span id="tree_eye_33" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_34" class="tree-row">
+          <button id="tree_toggle_34" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_34" class="tree-icon">[]</span>
+          <span id="hierarchy_name_34" class="tree-name"></span>
+          <span id="tree_eye_34" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_35" class="tree-row alt">
+          <button id="tree_toggle_35" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_35" class="tree-icon">[]</span>
+          <span id="hierarchy_name_35" class="tree-name"></span>
+          <span id="tree_eye_35" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_36" class="tree-row">
+          <button id="tree_toggle_36" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_36" class="tree-icon">[]</span>
+          <span id="hierarchy_name_36" class="tree-name"></span>
+          <span id="tree_eye_36" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_37" class="tree-row alt">
+          <button id="tree_toggle_37" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_37" class="tree-icon">[]</span>
+          <span id="hierarchy_name_37" class="tree-name"></span>
+          <span id="tree_eye_37" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_38" class="tree-row">
+          <button id="tree_toggle_38" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_38" class="tree-icon">[]</span>
+          <span id="hierarchy_name_38" class="tree-name"></span>
+          <span id="tree_eye_38" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_39" class="tree-row alt">
+          <button id="tree_toggle_39" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_39" class="tree-icon">[]</span>
+          <span id="hierarchy_name_39" class="tree-name"></span>
+          <span id="tree_eye_39" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_40" class="tree-row">
+          <button id="tree_toggle_40" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_40" class="tree-icon">[]</span>
+          <span id="hierarchy_name_40" class="tree-name"></span>
+          <span id="tree_eye_40" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_41" class="tree-row alt">
+          <button id="tree_toggle_41" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_41" class="tree-icon">[]</span>
+          <span id="hierarchy_name_41" class="tree-name"></span>
+          <span id="tree_eye_41" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_42" class="tree-row">
+          <button id="tree_toggle_42" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_42" class="tree-icon">[]</span>
+          <span id="hierarchy_name_42" class="tree-name"></span>
+          <span id="tree_eye_42" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_43" class="tree-row alt">
+          <button id="tree_toggle_43" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_43" class="tree-icon">[]</span>
+          <span id="hierarchy_name_43" class="tree-name"></span>
+          <span id="tree_eye_43" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_44" class="tree-row">
+          <button id="tree_toggle_44" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_44" class="tree-icon">[]</span>
+          <span id="hierarchy_name_44" class="tree-name"></span>
+          <span id="tree_eye_44" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_45" class="tree-row alt">
+          <button id="tree_toggle_45" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_45" class="tree-icon">[]</span>
+          <span id="hierarchy_name_45" class="tree-name"></span>
+          <span id="tree_eye_45" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_46" class="tree-row">
+          <button id="tree_toggle_46" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_46" class="tree-icon">[]</span>
+          <span id="hierarchy_name_46" class="tree-name"></span>
+          <span id="tree_eye_46" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_47" class="tree-row alt">
+          <button id="tree_toggle_47" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_47" class="tree-icon">[]</span>
+          <span id="hierarchy_name_47" class="tree-name"></span>
+          <span id="tree_eye_47" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_48" class="tree-row">
+          <button id="tree_toggle_48" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_48" class="tree-icon">[]</span>
+          <span id="hierarchy_name_48" class="tree-name"></span>
+          <span id="tree_eye_48" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_49" class="tree-row alt">
+          <button id="tree_toggle_49" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_49" class="tree-icon">[]</span>
+          <span id="hierarchy_name_49" class="tree-name"></span>
+          <span id="tree_eye_49" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_50" class="tree-row">
+          <button id="tree_toggle_50" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_50" class="tree-icon">[]</span>
+          <span id="hierarchy_name_50" class="tree-name"></span>
+          <span id="tree_eye_50" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_51" class="tree-row alt">
+          <button id="tree_toggle_51" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_51" class="tree-icon">[]</span>
+          <span id="hierarchy_name_51" class="tree-name"></span>
+          <span id="tree_eye_51" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_52" class="tree-row">
+          <button id="tree_toggle_52" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_52" class="tree-icon">[]</span>
+          <span id="hierarchy_name_52" class="tree-name"></span>
+          <span id="tree_eye_52" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_53" class="tree-row alt">
+          <button id="tree_toggle_53" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_53" class="tree-icon">[]</span>
+          <span id="hierarchy_name_53" class="tree-name"></span>
+          <span id="tree_eye_53" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_54" class="tree-row">
+          <button id="tree_toggle_54" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_54" class="tree-icon">[]</span>
+          <span id="hierarchy_name_54" class="tree-name"></span>
+          <span id="tree_eye_54" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_55" class="tree-row alt">
+          <button id="tree_toggle_55" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_55" class="tree-icon">[]</span>
+          <span id="hierarchy_name_55" class="tree-name"></span>
+          <span id="tree_eye_55" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_56" class="tree-row">
+          <button id="tree_toggle_56" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_56" class="tree-icon">[]</span>
+          <span id="hierarchy_name_56" class="tree-name"></span>
+          <span id="tree_eye_56" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_57" class="tree-row alt">
+          <button id="tree_toggle_57" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_57" class="tree-icon">[]</span>
+          <span id="hierarchy_name_57" class="tree-name"></span>
+          <span id="tree_eye_57" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_58" class="tree-row">
+          <button id="tree_toggle_58" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_58" class="tree-icon">[]</span>
+          <span id="hierarchy_name_58" class="tree-name"></span>
+          <span id="tree_eye_58" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_59" class="tree-row alt">
+          <button id="tree_toggle_59" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_59" class="tree-icon">[]</span>
+          <span id="hierarchy_name_59" class="tree-name"></span>
+          <span id="tree_eye_59" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_60" class="tree-row">
+          <button id="tree_toggle_60" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_60" class="tree-icon">[]</span>
+          <span id="hierarchy_name_60" class="tree-name"></span>
+          <span id="tree_eye_60" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_61" class="tree-row alt">
+          <button id="tree_toggle_61" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_61" class="tree-icon">[]</span>
+          <span id="hierarchy_name_61" class="tree-name"></span>
+          <span id="tree_eye_61" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_62" class="tree-row">
+          <button id="tree_toggle_62" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_62" class="tree-icon">[]</span>
+          <span id="hierarchy_name_62" class="tree-name"></span>
+          <span id="tree_eye_62" class="tree-eye"></span>
+        </div>
+        <div id="hierarchy_row_63" class="tree-row alt">
+          <button id="tree_toggle_63" class="tree-toggle">&gt;</button>
+          <span id="hierarchy_icon_63" class="tree-icon">[]</span>
+          <span id="hierarchy_name_63" class="tree-name"></span>
+          <span id="tree_eye_63" class="tree-eye"></span>
+        </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="viewport_hole" class="viewport-hole">
+        <span class="viewport-crumb">SampleScene / Main Camera</span>
+        <span class="viewport-shading">Shaded</span>
+        <div id="gizmo_layer" class="gizmo-layer">
+        <div id="gizmo_box" class="gizmo-box"></div>
+        <div id="gizmo_ring" class="gizmo-ring"></div>
+        <div id="gizmo_x" class="gizmo-arrow x">X</div>
+        <div id="gizmo_y" class="gizmo-arrow y">Y</div>
+        <div id="gizmo_c" class="gizmo-center"></div>
+        <div id="gizmo_nw" class="gizmo-corner"></div>
+        <div id="gizmo_ne" class="gizmo-corner"></div>
+        <div id="gizmo_se" class="gizmo-corner"></div>
+        <div id="gizmo_sw" class="gizmo-corner"></div>
+        <div id="gizmo_line_x" class="gizmo-line x"></div>
+        <div id="gizmo_line_y" class="gizmo-line y"></div>
+        <div id="gizmo_head_x" class="gizmo-head x"></div>
+        <div id="gizmo_head_y" class="gizmo-head y"></div>
+        <div id="gizmo_bracket_nw" class="gizmo-bracket nw"></div>
+        <div id="gizmo_bracket_ne" class="gizmo-bracket ne"></div>
+        <div id="gizmo_bracket_se" class="gizmo-bracket se"></div>
+        <div id="gizmo_bracket_sw" class="gizmo-bracket sw"></div>
+        <div id="gizmo_tick_0" class="gizmo-tick"></div>
+        <div id="gizmo_tick_1" class="gizmo-tick"></div>
+        <div id="gizmo_tick_2" class="gizmo-tick"></div>
+        <div id="gizmo_tick_3" class="gizmo-tick"></div>
+        <div id="gizmo_knob" class="gizmo-knob"></div>
+        <div id="gizmo_readout" class="gizmo-readout"></div>
+        </div>
+        <div id="view_tools" class="view-tools">
+          <button id="view_space" class="active">Local</button>
+          <button id="view_2d">2D</button>
+          <button id="view_grid" class="active">Grid</button>
+          <button id="view_snap" class="active">Snap</button>
+        </div>
+        <div id="axis_gizmo" class="axis-gizmo">
+          <span class="line x"></span><span class="line y"></span>
+          <span class="hub"></span>
+          <span class="label x">X</span><span class="label y">Y</span>
+        </div>
+        <div id="game_view" class="game-view">
+          <span id="game_head" class="game-head">GAME  |  1280 x 720</span>
+          <span id="game_info" class="game-info">stopped  |  0 actors</span>
+        </div>
+      </div>
+      <div id="split_left" class="splitter v"></div>
+      <div id="split_right" class="splitter v"></div>
+      <div id="split_bottom" class="splitter h"></div>
+
+      <div id="code_actions" class="code-actions">
+        <button id="code_edit"><img src="assets/icons/pointer.png" class="ico-sm"/></button>
+        <button id="code_save"><img src="assets/icons/device-floppy.png" class="ico-sm"/></button>
+        <button id="code_reload"><img src="assets/icons/refresh.png" class="ico-sm"/></button>
+        <input type="text" id="goto_line" value="1" />
+        <button id="code_goto"><img src="assets/icons/focus.png" class="ico-sm"/></button>
+      </div>
+      <div id="code_pane" class="code-pane"></div>
+      <textarea id="code_editor" class="code-editor" rows="20" cols="60"></textarea>
+      <div id="code_footer" class="code-footer"></div>
+      <div id="code_diag" class="code-diag"></div>
+
+      <div id="panel_inspector" class="panel inspector">
+        <div class="panel-title"><img src="assets/icons/cube.png" class="title-ico"/>Inspector
+          <span class="panel-tools"><button id="inspector_float">Float</button><button id="inspector_lock">Unlock</button></span>
+        </div>
+        <div class="inspector-head">
+          <span class="node-icon"></span>
+          <span id="inspector_name" class="inspector-title">No selection</span>
+          <span id="inspector_type" class="type-badge">Node2D</span>
+          <span id="inspector_multi" class="type-badge multi">1 object</span>
+        </div>
+        <div class="inspector-search"><input type="text" id="inspector_search" value="" /></div>
+        <div id="component_strip" class="component-strip">
+          <span id="cb_transform" class="comp-badge"><img src="assets/icons/arrows-move.png" class="ico-sm"/>Transform</span>
+          <span id="cb_sprite" class="comp-badge"><img src="assets/icons/camera.png" class="ico-sm"/>Sprite</span>
+          <span id="cb_rb" class="comp-badge"><img src="assets/icons/layers.png" class="ico-sm"/>Body</span>
+          <span id="cb_col" class="comp-badge"><img src="assets/icons/circle-dot.png" class="ico-sm"/>Collider</span>
+          <span id="cb_script" class="comp-badge"><img src="assets/icons/file.png" class="ico-sm"/>Script</span>
+        </div>
+        <div id="inspector_empty" class="inspector-empty"><img src="assets/icons/cube.png" class="title-ico"/>Select an object in the scene</div>
+        <div class="panel-body">
+          <div id="transform_section" class="section transform">
+            <div id="head_transform" class="section-head"><span id="chev_transform" class="chev">v</span><img src="assets/icons/arrows-move.png" class="ico-sm"/>Transform</div>
+            <div id="row_pos" class="prop-row vector">
+              <span class="prop-name">Position</span>
+              <span class="axis x">X</span><input type="text" id="pos_x" value="0" />
+              <span class="axis y">Y</span><input type="text" id="pos_y" value="0" />
+            </div>
+            <div id="row_rot" class="prop-row">
+              <span class="prop-name">Rotation</span><input type="text" id="insp_rot" value="0" />
+            </div>
+            <div id="row_scale" class="prop-row vector">
+              <span class="prop-name">Scale</span>
+              <span class="axis x">X</span><input type="text" id="insp_sx" value="1" />
+              <span class="axis y">Y</span><input type="text" id="insp_sy" value="1" />
+            </div>
+          </div>
+          <div id="physics_section" class="section physics">
+            <div id="head_physics" class="section-head"><span id="chev_physics" class="chev">v</span><img src="assets/icons/layers.png" class="ico-sm"/>Physics</div>
+            <div id="comp_rb" class="component-head"><img src="assets/icons/layers.png" class="ico-sm"/><span class="comp-name">RigidBody2D</span><span id="inspector_value_1" class="badge">off</span></div>
+            <div id="row_insp_f2" class="prop-row"><span class="prop-name">Gravity scale</span><input type="text" id="insp_f2" value="1" /><button id="reset_f2" class="row-reset"><img src="assets/icons/refresh.png" class="ico-sm"/></button></div>
+            <div id="row_insp_f3" class="prop-row"><span class="prop-name">Linear damping</span><input type="text" id="insp_f3" value="0" /></div>
+            <div id="row_insp_f4" class="prop-row"><span class="prop-name">Angular damping</span><input type="text" id="insp_f4" value="0" /></div>
+            <div id="row_insp_f8" class="prop-row"><span class="prop-name">Body type</span><button id="enum_f8" class="toggle">Kinematic</button><input type="text" id="insp_f8" class="hidden-value" value="2" /></div>
+            <div id="row_insp_f9" class="prop-row"><span class="prop-name">Fixed rotation</span><button id="toggle_f9" class="toggle">off</button><input type="text" id="insp_f9" class="hidden-value" value="0" /></div>
+            <div id="row_insp_f10" class="prop-row"><span class="prop-name">Allow sleep</span><button id="toggle_f10" class="toggle">off</button><input type="text" id="insp_f10" class="hidden-value" value="0" /></div>
+            <div id="row_insp_f11" class="prop-row"><span class="prop-name">Bullet</span><button id="toggle_f11" class="toggle">off</button><input type="text" id="insp_f11" class="hidden-value" value="0" /></div>
+            <div id="comp_col" class="component-head"><img src="assets/icons/circle-dot.png" class="ico-sm"/><span class="comp-name">Collider2D</span><span id="inspector_value_2" class="badge">off</span></div>
+            <div id="row_insp_f5" class="prop-row"><span class="prop-name">Half size X</span><input type="text" id="insp_f5" value="0.5" /><button id="reset_f5" class="row-reset"><img src="assets/icons/refresh.png" class="ico-sm"/></button></div>
+            <div id="row_insp_f6" class="prop-row"><span class="prop-name">Half size Y</span><input type="text" id="insp_f6" value="0.5" /></div>
+            <div id="row_insp_f7" class="prop-row"><span class="prop-name">Restitution</span><input type="text" id="insp_f7" value="0" /></div>
+            <div id="row_insp_f12" class="prop-row"><span class="prop-name">Sensor</span><button id="toggle_f12" class="toggle">off</button><input type="text" id="insp_f12" class="hidden-value" value="0" /></div>
+            <div id="row_insp_f13" class="prop-row"><span class="prop-name">Friction</span><input type="text" id="insp_f13" value="0.3" /></div>
+            <div id="row_insp_f14" class="prop-row"><span class="prop-name">Density</span><input type="text" id="insp_f14" value="1" /></div>
+          </div>
+          <div id="sprite_section" class="section sprite">
+            <div id="head_sprite" class="section-head"><span id="chev_sprite" class="chev">v</span><img src="assets/icons/camera.png" class="ico-sm"/>Sprite Renderer</div>
+            <div id="row_sprite_size" class="prop-row vector">
+              <span class="prop-name">Size</span>
+              <span class="axis x">X</span><input type="text" id="insp_sprite_x" value="1" />
+              <span class="axis y">Y</span><input type="text" id="insp_sprite_y" value="1" />
+            </div>
+            <div id="row_sprite_layer" class="prop-row"><span class="prop-name">Layer</span><input type="text" id="insp_sprite_layer" value="0" /></div>
+            <div id="row_sprite_order" class="prop-row"><span class="prop-name">Order</span><input type="text" id="insp_sprite_order" value="0" /></div>
+            <div id="row_sprite_shape" class="prop-row"><span class="prop-name">Shape</span><span id="inspector_shape" class="muted">quad</span></div>
+          </div>
+          <div id="outline_section" class="section script">
+            <div id="head_outline" class="section-head"><span id="chev_outline" class="chev">v</span><img src="assets/icons/file.png" class="ico-sm"/>Script Outline</div>
+            <div id="outline_row_0" class="outline-row"></div>
+            <div id="outline_row_1" class="outline-row"></div>
+            <div id="outline_row_2" class="outline-row"></div>
+            <div id="outline_row_3" class="outline-row"></div>
+            <div id="outline_row_4" class="outline-row"></div>
+            <div id="outline_row_5" class="outline-row"></div>
+            <div id="outline_row_6" class="outline-row"></div>
+            <div id="outline_row_7" class="outline-row"></div>
+          </div>
+          <div id="inspector_actions" class="inspector-actions">
+            <button id="add_rb"><img src="assets/icons/plus.png" class="ico-sm"/>Body</button>
+            <button id="add_col"><img src="assets/icons/plus.png" class="ico-sm"/>Collider</button>
+            <button id="remove_rb"><img src="assets/icons/minus.png" class="ico-sm"/>Remove Body</button>
+            <button id="act_detach2"><img src="assets/icons/unlink.png" class="ico-sm"/></button>
+          </div>
+        </div>
+      </div>
+
+      <div id="bottom_dock" class="panel bottom">
+        <div class="dock-tabs">
+          <button id="dock_project" class="dock-tab active">Project</button>
+          <button id="dock_console" class="dock-tab"><img src="assets/icons/panel-console.png" class="ico"/>Console</button>
+          <button id="dock_debug" class="dock-tab"><img src="assets/icons/info-circle.png" class="ico"/>Debug</button>
+          <button id="console_clear" class="dock-tab">Clear</button>
+        </div>
+        <div id="dock_path" class="dock-path">Assets / <span id="dock_folder" class="here">scripts</span></div>
+        <div id="project_view" class="content">
+          <div class="folder-tree">
+            <div class="folder-row">Favorites</div>
+            <div class="folder-row selected">Assets</div>
+            <div id="folder_scripts" class="folder-row">  scripts</div>
+            <div id="folder_scenes" class="folder-row">  scenes</div>
+            <div id="folder_prefabs" class="folder-row">  prefabs</div>
+            <div class="folder-row">Packages</div>
+          </div>
+          <div class="tile-grid">
+
+          <div id="file_row_0" class="file-tile">
+            <div id="file_icon_0" class="file-icon">[]</div>
+            <div id="file_name_0" class="file-name"></div>
+          </div>
+          <div id="file_row_1" class="file-tile">
+            <div id="file_icon_1" class="file-icon">[]</div>
+            <div id="file_name_1" class="file-name"></div>
+          </div>
+          <div id="file_row_2" class="file-tile">
+            <div id="file_icon_2" class="file-icon">[]</div>
+            <div id="file_name_2" class="file-name"></div>
+          </div>
+          <div id="file_row_3" class="file-tile">
+            <div id="file_icon_3" class="file-icon">[]</div>
+            <div id="file_name_3" class="file-name"></div>
+          </div>
+          <div id="file_row_4" class="file-tile">
+            <div id="file_icon_4" class="file-icon">[]</div>
+            <div id="file_name_4" class="file-name"></div>
+          </div>
+          <div id="file_row_5" class="file-tile">
+            <div id="file_icon_5" class="file-icon">[]</div>
+            <div id="file_name_5" class="file-name"></div>
+          </div>
+          <div id="file_row_6" class="file-tile">
+            <div id="file_icon_6" class="file-icon">[]</div>
+            <div id="file_name_6" class="file-name"></div>
+          </div>
+          <div id="file_row_7" class="file-tile">
+            <div id="file_icon_7" class="file-icon">[]</div>
+            <div id="file_name_7" class="file-name"></div>
+          </div>
+          <div id="file_row_8" class="file-tile">
+            <div id="file_icon_8" class="file-icon">[]</div>
+            <div id="file_name_8" class="file-name"></div>
+          </div>
+          <div id="file_row_9" class="file-tile">
+            <div id="file_icon_9" class="file-icon">[]</div>
+            <div id="file_name_9" class="file-name"></div>
+          </div>
+          <div id="file_row_10" class="file-tile">
+            <div id="file_icon_10" class="file-icon">[]</div>
+            <div id="file_name_10" class="file-name"></div>
+          </div>
+          <div id="file_row_11" class="file-tile">
+            <div id="file_icon_11" class="file-icon">[]</div>
+            <div id="file_name_11" class="file-name"></div>
+          </div>
+          <div id="file_row_12" class="file-tile">
+            <div id="file_icon_12" class="file-icon">[]</div>
+            <div id="file_name_12" class="file-name"></div>
+          </div>
+          <div id="file_row_13" class="file-tile">
+            <div id="file_icon_13" class="file-icon">[]</div>
+            <div id="file_name_13" class="file-name"></div>
+          </div>
+          <div id="file_row_14" class="file-tile">
+            <div id="file_icon_14" class="file-icon">[]</div>
+            <div id="file_name_14" class="file-name"></div>
+          </div>
+          <div id="file_row_15" class="file-tile">
+            <div id="file_icon_15" class="file-icon">[]</div>
+            <div id="file_name_15" class="file-name"></div>
+          </div>
+          <div id="file_row_16" class="file-tile">
+            <div id="file_icon_16" class="file-icon">[]</div>
+            <div id="file_name_16" class="file-name"></div>
+          </div>
+          <div id="file_row_17" class="file-tile">
+            <div id="file_icon_17" class="file-icon">[]</div>
+            <div id="file_name_17" class="file-name"></div>
+          </div>
+          <div id="file_row_18" class="file-tile">
+            <div id="file_icon_18" class="file-icon">[]</div>
+            <div id="file_name_18" class="file-name"></div>
+          </div>
+          <div id="file_row_19" class="file-tile">
+            <div id="file_icon_19" class="file-icon">[]</div>
+            <div id="file_name_19" class="file-name"></div>
+          </div>
+          <div id="file_row_20" class="file-tile">
+            <div id="file_icon_20" class="file-icon">[]</div>
+            <div id="file_name_20" class="file-name"></div>
+          </div>
+          <div id="file_row_21" class="file-tile">
+            <div id="file_icon_21" class="file-icon">[]</div>
+            <div id="file_name_21" class="file-name"></div>
+          </div>
+          <div id="file_row_22" class="file-tile">
+            <div id="file_icon_22" class="file-icon">[]</div>
+            <div id="file_name_22" class="file-name"></div>
+          </div>
+          <div id="file_row_23" class="file-tile">
+            <div id="file_icon_23" class="file-icon">[]</div>
+            <div id="file_name_23" class="file-name"></div>
+          </div>
+          </div>
+        </div>
+        <div id="console_view" class="console" style="display: none;">
+        <div class="console-toolbar">
+          <input type="text" id="console_search" value="" />
+          <button id="console_all" class="active">All</button>
+          <button id="console_info">Info</button>
+          <button id="console_warn">Warn</button>
+          <button id="console_err">Error</button>
+          <span id="console_count" class="console-count">0 entries</span>
+        </div>
+
+        <div id="console_row_0" class="console-row"></div>
+        <div id="console_row_1" class="console-row"></div>
+        <div id="console_row_2" class="console-row"></div>
+        <div id="console_row_3" class="console-row"></div>
+        <div id="console_row_4" class="console-row"></div>
+        <div id="console_row_5" class="console-row"></div>
+        <div id="console_row_6" class="console-row"></div>
+        <div id="console_row_7" class="console-row"></div>
+        <div id="console_row_8" class="console-row"></div>
+        <div id="console_row_9" class="console-row"></div>
+        <div id="console_row_10" class="console-row"></div>
+        <div id="console_row_11" class="console-row"></div>
+        <div id="console_row_12" class="console-row"></div>
+        <div id="console_row_13" class="console-row"></div>
+        <div id="console_row_14" class="console-row"></div>
+        <div id="console_row_15" class="console-row"></div>
+        <div id="console_row_16" class="console-row"></div>
+        <div id="console_row_17" class="console-row"></div>
+        <div id="console_row_18" class="console-row"></div>
+        <div id="console_row_19" class="console-row"></div>
+        <div id="console_row_20" class="console-row"></div>
+        <div id="console_row_21" class="console-row"></div>
+        <div id="console_row_22" class="console-row"></div>
+        <div id="console_row_23" class="console-row"></div>
+        </div>
+        <div id="debug_view" class="debug" style="display: none;">
+          <div class="debug-head">Debug / Lua <span id="debug_state" class="debug-state">running</span></div>
+          <div class="debug-controls">
+            <button id="dbg_step"><img src="assets/icons/player-skip-forward.png" class="ico-sm"/>Step</button>
+            <button id="dbg_play"><img src="assets/icons/player-play.png" class="ico-sm"/>Play / Pause</button>
+            <button id="dbg_break"><img src="assets/icons/circle-dot.png" class="ico-sm"/>Toggle Breakpoint</button>
+            <input type="text" id="dbg_line" value="0" />
+            <input type="text" id="dbg_watch" value="self.hp" />
+          </div>
+          <div class="debug-section">SESSION</div>
+          <div id="debug_row_0" class="debug-row"></div>
+          <div id="debug_row_1" class="debug-row"></div>
+          <div id="debug_row_2" class="debug-row"></div>
+          <div id="debug_row_3" class="debug-row"></div>
+          <div id="debug_row_4" class="debug-row"></div>
+          <div class="debug-section">WATCHES / FRAMES</div>
+          <div id="debug_row_5" class="debug-row"></div>
+          <div id="debug_row_6" class="debug-row"></div>
+          <div id="debug_row_7" class="debug-row"></div>
+          <div id="debug_row_8" class="debug-row"></div>
+          <div id="debug_row_9" class="debug-row"></div>
+          <div id="debug_row_10" class="debug-row"></div>
+          <div id="debug_row_11" class="debug-row"></div>
+          <div id="debug_row_12" class="debug-row"></div>
+        </div>
+      </div>
+
+      <div id="status_bar" class="status">ready</div>
+    </div>
+
+  </body>
+</rml>
