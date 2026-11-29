@@ -585,6 +585,9 @@ const Args = struct {
     demo_console: bool = false,
     demo_outliner_physics: bool = false,
     demo_console_warn: bool = false,
+    demo_code_error: bool = false,
+    demo_click_audit: bool = false,
+    demo_platform_pointer: bool = false,
     demo_collapse: bool = false,
     demo_goto: bool = false,
     /// Debug: open a real second GLFW window + RmlUI context with the
@@ -911,10 +914,25 @@ const editor_builtin_bindings = [_]project.runtime.ResolvedBinding{
 /// un-captured keyboard and on Play being stopped: the same W/A/S/D keys are
 /// game input while the world runs, and a designer typing in a script must not
 /// switch gizmos mid-word.
+/// Script shortcuts must work even while a text field owns the keyboard —
+/// Ctrl+S inside the code editor is exactly that case.
+fn applyScriptShortcuts(ed: *editor_state.Editor, input: *const platform.Input, ui: *ui_driver.UiDriver) void {
+    if (ed.workspace != .script) return;
+    const g = platform.glfw;
+    if (!input.mouse.ctrl) return;
+    if (input.pressed(g.KEY_S)) ui.perform(.code_save);
+    if (input.pressed(g.KEY_F)) ui.view.focus("code_find");
+}
+
 fn applyEditorShortcuts(ed: *editor_state.Editor, input: *const platform.Input, ui: *ui_driver.UiDriver) void {
     const g = platform.glfw;
     const ctrl = input.mouse.ctrl;
-    if (input.pressed(g.KEY_ESCAPE)) ui.closeMenus();
+    if (input.pressed(g.KEY_ESCAPE)) {
+        ui.closeMenus();
+        // Escape during a drag rolls the object back to its grab snapshot and
+        // eats the key: a gesture is the innermost thing on screen.
+        if (ed.viewport.cancelGesture(ed)) return;
+    }
     if (ed.workspace != .scene or ed.play != .stopped) return;
     if (ctrl) {
         if (input.pressed(g.KEY_S)) ed.requestSave();
@@ -923,6 +941,7 @@ fn applyEditorShortcuts(ed: *editor_state.Editor, input: *const platform.Input, 
         if (input.pressed(g.KEY_Z)) {
             if (input.mouse.shift) ed.requestRedo() else ed.requestUndo();
         }
+        if (input.pressed(g.KEY_D)) ed.requestDuplicate();
         return;
     }
     if (input.pressed(g.KEY_Q)) {
@@ -942,9 +961,11 @@ fn applyEditorShortcuts(ed: *editor_state.Editor, input: *const platform.Input, 
         ed.viewport.gizmo = .scale;
     }
     if (input.pressed(g.KEY_T)) ed.viewport.tool = .tile;
+    if (input.pressed(g.KEY_X)) {
+        ed.transform_space = if (ed.transform_space == .local) .global else .local;
+    }
     if (input.pressed(g.KEY_F)) ed.viewport.centerOnSelection(ed);
     if (input.pressed(g.KEY_DELETE)) ed.requestDelete();
-    if (input.pressed(g.KEY_D) and ctrl) ed.requestDuplicate();
 }
 
 fn editorKeyIsDown(key: i32, ctx: *anyopaque) bool {
@@ -1048,6 +1069,12 @@ fn parseArgs(init: std.process.Init.Minimal) Args {
             args.demo_goto = true;
         } else if (std.mem.eql(u8, arg, "--demo-collapse")) {
             args.demo_collapse = true;
+        } else if (std.mem.eql(u8, arg, "--demo-platform-pointer")) {
+            args.demo_platform_pointer = true;
+        } else if (std.mem.eql(u8, arg, "--demo-click-audit")) {
+            args.demo_click_audit = true;
+        } else if (std.mem.eql(u8, arg, "--demo-code-error")) {
+            args.demo_code_error = true;
         } else if (std.mem.eql(u8, arg, "--demo-outliner-physics")) {
             args.demo_outliner_physics = true;
         } else if (std.mem.eql(u8, arg, "--demo-console-warn")) {
@@ -1711,6 +1738,13 @@ pub fn main(init: std.process.Init) !void {
             @memcpy(code_source[0..n], source[0..n]);
             code_source[n] = 0;
             buildCodeMarkup(source, &code_text);
+            if (args.demo_code_error) {
+                const bad = "local hp = 10\nlocal speed = \nreturn hp\n";
+                const bn = @min(bad.len, code_source.len - 1);
+                @memcpy(code_source[0..bn], bad[0..bn]);
+                code_source[bn] = 0;
+                buildCodeMarkup(bad, &code_text);
+            }
             const cp = @min(cfg.scripts.behavior[0].len, code_path_buf.len - 1);
             @memcpy(code_path_buf[0..cp], cfg.scripts.behavior[0][0..cp]);
             code_path_buf[cp] = 0;
@@ -1780,6 +1814,8 @@ pub fn main(init: std.process.Init) !void {
             if (args.demo_script) {
                 editor_view.?.dispatchClick("file_row_0");
                 editor_view.?.dispatchClick("tab_script");
+                if (args.demo_code_error)
+                    buildCodeMarkup(std.mem.sliceTo(code_source[0..], 0), &code_text);
             }
             if (args.demo_debug) editor_view.?.dispatchClick("dock_debug");
             if (args.demo_float) editor_view.?.dispatchClick("hierarchy_float");
@@ -2043,6 +2079,7 @@ pub fn main(init: std.process.Init) !void {
         if (has_window and editor_view != null) {
             ui.pumpInput(&window.input);
             over_ui = ui.pointer_over_ui;
+            applyScriptShortcuts(&editor, &window.input, &ui);
             if (!ui.keyboardCaptured()) applyEditorShortcuts(&editor, &window.input, &ui);
         }
 
@@ -2292,6 +2329,28 @@ pub fn main(init: std.process.Init) !void {
         // camera, but the editor's hands are off it.
         if (has_window and editor.workspace != .game and editor.workspace != .curve and editor.workspace != .audio) {
             editor.viewport.update(&editor, window.input.mouse, false, fb_w, fb_h);
+        }
+
+        // The OS pointer mirrors what the gesture will do. A drag keeps its
+        // cursor even when the pointer wanders over a dock — the gesture is
+        // still live, and changing shape would say it had ended.
+        if (has_window) {
+            const scene_gesture = editor.workspace == .scene and
+                (!over_ui or editor.viewport.grabbed != .none);
+            if (scene_gesture and editor.viewport.tool == .cursor) {
+                window.setCursor(switch (editor.viewport.cursorHint()) {
+                    .arrow => .arrow,
+                    .move => .hand,
+                    .axis_x => .resize_h,
+                    .axis_y => .resize_v,
+                    .rotate => .crosshair,
+                    .scale => .crosshair,
+                });
+            } else if (scene_gesture and editor.viewport.tool == .tile) {
+                window.setCursor(.crosshair);
+            } else {
+                window.setCursor(.arrow);
+            }
         }
 
         // A completed gizmo drag moved collider hosts while the simulation was
@@ -2683,6 +2742,91 @@ pub fn main(init: std.process.Init) !void {
                 });
             }
             if (args.ui_drag and frame_count == 2) uiDragProbe(&editor, &ui, geom);
+            if (args.demo_click_audit and frame_count == 3) ui.clickAudit();
+            if (args.demo_platform_pointer and has_window and frame_count == 4) {
+                window.syntheticResize(1000, 700);
+                // The window manager may ignore a programmatic resize; force
+                // the RmlUI context through the same resize ABI the frame loop
+                // uses so hit-testing is exercised at the new size either way.
+                ember_rmlui_context_resize(@ptrCast(editor_ui_context), 1000, 700);
+                log.info("platform pointer: resized GLFW window + RmlUI context to 1000x700", .{});
+            }
+            if (args.demo_platform_pointer and has_window and editor_view != null and frame_count == 6) {
+                var cw: i32 = 0;
+                var ch: i32 = 0;
+                ember_rmlui_context_size(@ptrCast(editor_ui_context), &cw, &ch);
+                log.info("platform pointer: context {d}x{d}, fb {d}x{d}, dpi {d:.2}", .{
+                    cw, ch, window.fb_width, window.fb_height, window.dpiScale(),
+                });
+                const v = editor_view.?;
+                const dpi = window.dpiScale();
+                const ids = [_][*:0]const u8{
+                    "tool_cursor", "tool_grid", "dock_project", "hierarchy_add",
+                    "file_row_0", "hierarchy_row_0",
+                };
+                var pok: usize = 0;
+                for (ids) |id| {
+                    const b = v.box(id) orelse continue;
+                    if (b.w <= 0 or b.h <= 0) continue;
+                    const fx = b.x + b.w / 2;
+                    const fy = b.y + b.h / 2;
+                    // Feed LOGICAL coordinates into the real GLFW cursor
+                    // callback; it applies the same DPI scaling as a real move.
+                    window.syntheticCursor(fx / dpi, fy / dpi);
+                    window.syntheticButton(0, true);
+                    window.syntheticButton(0, false);
+                    ui.pumpInput(&window.input);
+                    const hit = v.elementAt(@intFromFloat(fx), @intFromFloat(fy)) orelse "none";
+                    const hit_text = std.mem.span(hit);
+                    const id_text = std.mem.span(id);
+                    const child_ok = std.mem.startsWith(u8, id_text, "file_row_") and
+                        (std.mem.startsWith(u8, hit_text, "file_icon_") or
+                         std.mem.startsWith(u8, hit_text, "file_name_"));
+                    const hidden = std.mem.eql(u8, v.getStyle(id, "display") orelse "block", "none");
+                    if (!hidden and (std.mem.eql(u8, hit_text, id_text) or child_ok)) {
+                        pok += 1;
+                        if (pok == 1) {
+                            log.info("platform pointer: logical {d:.1},{d:.1} -> input {d:.1},{d:.1} (dpi {d:.2})", .{
+                                fx / dpi, fy / dpi, window.input.mouse.x, window.input.mouse.y, dpi,
+                            });
+                        }
+                    } else {
+                        std.debug.print("PLATFORM POINTER FAIL: {s} hit={s} input={d},{d}\n", .{
+                            std.mem.span(id), std.mem.span(hit), window.input.mouse.x, window.input.mouse.y,
+                        });
+                    }
+                }
+                std.debug.print("PLATFORM POINTER AUDIT: {d}/{d} controls OK\n", .{ pok, ids.len });
+                window.syntheticResize(1280, 800);
+            }
+            if (args.demo_click_audit and frame_count == 3 and
+                detached_ctx != null and detached_doc != 0)
+            {
+                const dv = rmlui_ui.DocumentView{
+                    .ctx = @ptrCast(detached_ctx.?), .doc = detached_doc,
+                };
+                const dr = rmlui_ui.InputRouter{ .ctx = @ptrCast(detached_ctx.?) };
+                ember_rmlui_update(@ptrCast(detached_ctx.?), 0);
+                var dok: usize = 0;
+                var dtot: usize = 0;
+                for (0..16) |i| {
+                    var id_buf: [32:0]u8 = undefined;
+                    const id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "det_row_{d}", .{i}) catch continue;
+                    id_buf[id.len] = 0;
+                    const b = dv.box(&id_buf) orelse continue;
+                    if (b.w <= 0 or b.h <= 0) continue;
+                    dtot += 1;
+                    const cx: c_int = @intFromFloat(b.x + b.w / 2);
+                    const cy: c_int = @intFromFloat(b.y + b.h / 2);
+                    const hit = dv.elementAt(cx, cy) orelse "none";
+                    dr.mouseMove(cx, cy, 0);
+                    dr.mouseButton(0, true, 0);
+                    dr.mouseButton(0, false, 0);
+                    if (std.mem.eql(u8, std.mem.span(hit), id)) dok += 1 else
+                        std.debug.print("DETACHED CLICK FAIL: {s} hit={s}\n", .{ id, std.mem.span(hit) });
+                }
+                std.debug.print("DETACHED CLICK AUDIT: {d}/{d} rows OK\n", .{ dok, dtot });
+            }
             if (args.ui_probe and frame_count == 2) uiProbe(&editor, editor_view.?, &ui);
             // The write from frame 2 lands in preFrame on frame 3; queue the
             // read for frame 4 (file I/O is never allowed inside the guard).

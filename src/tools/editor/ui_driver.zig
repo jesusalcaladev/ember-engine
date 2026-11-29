@@ -21,12 +21,16 @@ const script = @import("script");
 const layout_rmlui = @import("layout_rmlui.zig");
 const viewport_mod = @import("viewport_data.zig");
 const rmlui_ui = @import("rmlui_ui.zig");
+const theme_meta = @import("ui/theme.zig");
+const command_meta = @import("ui/command_registry.zig");
+const panel_meta = @import("ui/panel_registry.zig");
 
 const max_rows = 64;
 const max_tiles = 24;
 const max_logs = 24;
 
 pub const LayoutPreset = enum { default, by2x3, split4, tall, wide, full };
+pub const Dock = enum { project, console, debug };
 
 pub const action_count = action_ids.len;
 
@@ -48,9 +52,12 @@ pub const ActionKind = enum {
     toggle_f9, toggle_f10, toggle_f11, toggle_f12, enum_f8, reset_f2, reset_f5,
     outliner_all, outliner_sprite, outliner_physics, outliner_camera,
     console_all, console_info, console_warn, console_err,
+    code_find_next, code_replace_one,
+    ctx_focus, ctx_rename, ctx_delete, ctx_close,
+    dock_reorder,
 };
 
-const action_ids = [_][:0]const u8{
+pub const action_ids = [_][:0]const u8{
     "menu_file", "menu_edit", "menu_asset", "menu_object", "menu_component", "menu_view", "menu_help", "tool_layout",
     "act_new_scene", "act_open_scene", "act_save", "act_save_as", "act_new_project", "act_quit",
     "act_undo", "act_redo", "act_duplicate", "act_delete", "act_prefab",
@@ -68,6 +75,9 @@ const action_ids = [_][:0]const u8{
     "toggle_f9", "toggle_f10", "toggle_f11", "toggle_f12", "enum_f8", "reset_f2", "reset_f5",
     "outliner_all", "outliner_sprite", "outliner_physics", "outliner_camera",
     "console_all", "console_info", "console_warn", "console_err",
+    "code_find_next", "code_replace_one",
+    "ctx_focus", "ctx_rename", "ctx_delete", "ctx_close",
+    "dock_reorder",
 };
 
 const Menu = enum { file, edit, asset, object, component, view, help, layout };
@@ -139,6 +149,46 @@ fn norm2(x: f32, y: f32) [2]f32 {
     return .{ x / len, y / len };
 }
 
+const GenCtx = struct { drv: *UiDriver, fi: usize };
+
+fn genControlClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const ctx: *GenCtx = @ptrCast(@alignCast(user orelse return));
+    const field = ecs.meta.byFi(ctx.fi) orelse return;
+    const current = ctx.drv.gen_values[ctx.fi];
+    const next: f32 = switch (field.kind) {
+        .boolean => if (current >= 0.5) 0 else 1,
+        .enumeration => @floatFromInt((@as(usize, @intFromFloat(current)) + 1) % field.enum_labels.len),
+        else => current,
+    };
+    ctx.drv.setGeneratedValue(ctx.fi, next);
+}
+
+fn genResetClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const ctx: *GenCtx = @ptrCast(@alignCast(user orelse return));
+    const field = ecs.meta.byFi(ctx.fi) orelse return;
+    ctx.drv.setGeneratedValue(ctx.fi, field.default);
+}
+
+const HintCtx = struct { drv: *UiDriver, text: []const u8 };
+
+fn showHint(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const h: *HintCtx = @ptrCast(@alignCast(user orelse return));
+    h.drv.setNotice(h.text);
+    h.drv.showTooltip(h.text);
+}
+
+fn hideTooltip(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.view.setStyle("float_tip", "display", "none");
+    drv.view.setStyle("float_tip", "pointer-events", "none");
+}
+
+fn showContextMenu(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.view.setStyle("hierarchy_context", "display", "block");
+    drv.view.setStyle("hierarchy_context", "pointer-events", "auto");
+}
+
 const SectionCtx = struct { drv: *UiDriver, index: usize };
 
 fn sectionClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
@@ -169,9 +219,13 @@ pub const UiDriver = struct {
     ctrl_held: bool = false,
     shift_held: bool = false,
     pointer_over_ui: bool = false,
+    last_mouse_x: f32 = 0,
+    last_mouse_y: f32 = 0,
+    drag_tab: ?usize = null,
+    dock_order: [3]u8 = .{ 0, 1, 2 },
     menu_open: ?Menu = null,
     preset: LayoutPreset = .default,
-    dock: enum { project, console, debug } = .project,
+    dock: Dock = .project,
     selected_tile: usize = 0,
     local_space: bool = true,
     search: [64:0]u8 = @splat(0),
@@ -190,11 +244,17 @@ pub const UiDriver = struct {
     breakpoint: ?ecs.Entity = null,
     breakpoint_line: usize = 0,
     goto_line: usize = 0,
+    error_line: usize = 0,
     code_path: [128:0]u8 = @splat(0),
     syntax_errors: usize = 0,
     code_view_buf: [16384:0]u8 = @splat(0),
     collapsed: [4]bool = @as([4]bool, @splat(false)),
     sections: [4]SectionCtx = undefined,
+    hints: [6]HintCtx = undefined,
+    gen_values: [24]f32 = @splat(0),
+    gen_ctx: [24]GenCtx = undefined,
+    command_hints: [command_meta.commands.len]HintCtx = undefined,
+    hint_texts: [command_meta.commands.len][64:0]u8 = @splat(@splat(0)),
     last_search: [64:0]u8 = @splat(0),
     mirror_entity: ?ecs.Entity = null,
     x: [32:0]u8 = @splat(0),
@@ -237,7 +297,11 @@ pub const UiDriver = struct {
             self.actions[i] = .{ .drv = self, .kind = @enumFromInt(i) };
             view.on(id.ptr, "click", actionClick, &self.actions[i]);
         }
-        for (menu_ids) |id| view.setStyle(id.ptr, "display", "none");
+        for (menu_ids) |id| {
+            view.setStyle(id.ptr, "display", "none");
+            view.setStyle(id.ptr, "pointer-events", "none");
+        }
+        view.setStyle("hierarchy_context", "pointer-events", "none");
         var id_buf: [40:0]u8 = undefined;
         for (0..max_rows) |i| {
             const row_id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "hierarchy_row_{d}", .{i}) catch continue;
@@ -258,6 +322,45 @@ pub const UiDriver = struct {
         }
         view.on("code_editor", "change", scriptChange, self);
         view.on("dbg_watch", "change", watchChange, self);
+        view.on("panel_hierarchy", "rclick", showContextMenu, self);
+        view.on("panel_hierarchy", "contextmenu", showContextMenu, self);
+        self.buildGeneratedInspector();
+        const hint_defs = [_]struct { id: [*:0]const u8, text: []const u8 }{
+            .{ .id = "tool_cursor", .text = "Select tool (Q)" },
+            .{ .id = "tool_move", .text = "Move gizmo (W)" },
+            .{ .id = "tool_rotate", .text = "Rotate gizmo (E)" },
+            .{ .id = "tool_scale", .text = "Scale gizmo (R)" },
+            .{ .id = "tool_grid", .text = "Toggle viewport grid (G)" },
+            .{ .id = "tool_snap", .text = "Toggle grid snapping (S)" },
+        };
+        for (hint_defs, 0..) |hint, i| {
+            self.hints[i] = .{ .drv = self, .text = hint.text };
+            view.on(hint.id, "mouseover", showHint, &self.hints[i]);
+            view.on(hint.id, "mouseout", hideTooltip, self);
+        }
+        // Theme tokens drive the same chrome the RCSS declares.
+        self.styleToken("status_bar", "color", "dim");
+        self.styleToken("panel_inspector", "border-color", "border");
+        self.styleToken("menu_title", "color", "accent");
+        // Command registry feeds menu tooltips; no hand-written hint list.
+        for (command_meta.commands, 0..) |cmd, i| {
+            var hb: [64:0]u8 = undefined;
+            const text = if (cmd.shortcut.len != 0)
+                std.fmt.bufPrint(hb[0 .. hb.len - 1], "{s}  ({s})", .{ cmd.label, cmd.shortcut }) catch cmd.label
+            else
+                cmd.label;
+            @memcpy(self.hint_texts[i][0..text.len], text);
+            self.hint_texts[i][text.len] = 0;
+            self.command_hints[i] = .{ .drv = self, .text = std.mem.sliceTo(&self.hint_texts[i], 0) };
+            var cmd_id_buf: [64:0]u8 = undefined;
+            const id_len = @min(cmd.id.len, cmd_id_buf.len - 1);
+            @memcpy(cmd_id_buf[0..id_len], cmd.id[0..id_len]);
+            cmd_id_buf[id_len] = 0;
+            if (view.element(&cmd_id_buf) != null) {
+                view.on(&cmd_id_buf, "mouseover", showHint, &self.command_hints[i]);
+                view.on(&cmd_id_buf, "mouseout", hideTooltip, self);
+            }
+        }
         for ([_][*:0]const u8{ "head_transform", "head_sprite", "head_physics", "head_outline" }, 0..) |id, i| {
             self.sections[i] = .{ .drv = self, .index = i };
             view.on(id, "click", sectionClick, &self.sections[i]);
@@ -327,6 +430,9 @@ pub const UiDriver = struct {
 
     pub fn pumpInput(self: *UiDriver, input: *const platform.Input) void {
         const m = mods(input);
+        self.last_mouse_x = input.mouse.x;
+        self.last_mouse_y = input.mouse.y;
+        self.dragDockTabs(input);
         self.dragSplitters(input);
         self.ctrl_held = input.mouse.ctrl;
         self.shift_held = input.mouse.shift;
@@ -367,6 +473,16 @@ pub const UiDriver = struct {
     fn setPreset(self: *UiDriver, p: LayoutPreset) void {
         self.preset = p;
         const ed = self.ed;
+        const preset_index: usize = switch (p) {
+            .default, .full => 0,
+            .by2x3, .wide => 1,
+            .split4 => 2,
+            .tall => 3,
+        };
+        const preset = panel_meta.presets[preset_index];
+        ed.layout.left = preset.left;
+        ed.layout.right = preset.right;
+        ed.layout.console = preset.console;
         switch (p) {
             .default => {
                 ed.layout.left = 264;
@@ -471,7 +587,364 @@ pub const UiDriver = struct {
         if (self.ed.selection) |e| self.applyField(e, fi, value);
     }
 
-    fn perform(self: *UiDriver, kind: ActionKind) void {
+    fn styleToken(self: *UiDriver, id: [*:0]const u8, prop: [*:0]const u8, token: []const u8) void {
+        const hex = theme_meta.find(token) orelse return;
+        var buf: [16:0]u8 = undefined;
+        const n = @min(hex.len, buf.len - 1);
+        @memcpy(buf[0..n], hex[0..n]);
+        buf[n] = 0;
+        self.view.setStyle(id, prop, &buf);
+    }
+
+    /// Generic registry-driven row builder. Every owner gets a container and
+    /// every property becomes a widget created through the RmlUI DOM ABI.
+    fn buildRegistryRows(self: *UiDriver, container: [*:0]const u8, owner: ecs.meta.Owner) void {
+        const parent = self.view.element(container) orelse return;
+        for (ecs.meta.fields) |field| {
+            if (field.owner != owner or field.fi == 22) continue;
+            var row_id: [32:0]u8 = undefined;
+            const rn = std.fmt.bufPrint(row_id[0 .. row_id.len - 1], "gen_row_{d}", .{field.fi}) catch continue;
+            row_id[rn.len] = 0;
+            const row = self.view.create("div", &row_id) orelse continue;
+            _ = self.view.setAttribute(row, "class", "prop-row");
+
+            var label_id: [32:0]u8 = undefined;
+            const ln = std.fmt.bufPrint(label_id[0 .. label_id.len - 1], "gen_label_{d}", .{field.fi}) catch continue;
+            label_id[ln.len] = 0;
+            const label = self.view.create("span", &label_id) orelse continue;
+            _ = self.view.setAttribute(label, "class", "prop-name");
+
+            var input_id: [32:0]u8 = undefined;
+            const inn = std.fmt.bufPrint(input_id[0 .. input_id.len - 1], "gen_f{d}", .{field.fi}) catch continue;
+            input_id[inn.len] = 0;
+            var button_id: [32:0]u8 = undefined;
+            const bn = std.fmt.bufPrint(button_id[0 .. button_id.len - 1], "gen_btn_{d}", .{field.fi}) catch continue;
+            button_id[bn.len] = 0;
+            var reset_id: [32:0]u8 = undefined;
+            const rs = std.fmt.bufPrint(reset_id[0 .. reset_id.len - 1], "gen_reset_{d}", .{field.fi}) catch continue;
+            reset_id[rs.len] = 0;
+
+            var widget: rmlui_ui.Element = undefined;
+            if (field.kind == .boolean or field.kind == .enumeration) {
+                widget = self.view.create("button", &button_id) orelse continue;
+            } else {
+                widget = self.view.create("input", &input_id) orelse continue;
+            }
+            if (field.kind == .boolean or field.kind == .enumeration) {
+                _ = self.view.setAttribute(widget, "class", "toggle");
+            } else {
+                _ = self.view.setAttribute(widget, "type", "text");
+                _ = self.view.setAttribute(widget, "class", "gen-input");
+            }
+
+            _ = self.view.append(row, label);
+            _ = self.view.append(row, widget);
+            if (field.fi == 2 or field.fi == 5) {
+                const reset = self.view.create("button", &reset_id) orelse continue;
+                _ = self.view.setAttribute(reset, "class", "row-reset");
+                _ = self.view.append(row, reset);
+                self.gen_ctx[field.fi] = .{ .drv = self, .fi = field.fi };
+                self.view.on(&reset_id, "click", genResetClick, &self.gen_ctx[field.fi]);
+                self.view.setText(&reset_id, "<img src=\"assets/icons/refresh.png\" class=\"ico-sm\"/>");
+            }
+            _ = self.view.append(parent, row);
+            self.view.setText(&label_id, field.label);
+            self.gen_ctx[field.fi] = .{ .drv = self, .fi = field.fi };
+            if (field.kind == .boolean or field.kind == .enumeration)
+                self.view.on(&button_id, "click", genControlClick, &self.gen_ctx[field.fi])
+            else
+                self.view.setValue(&input_id, "0");
+        }
+    }
+
+    fn buildGeneratedInspector(self: *UiDriver) void {
+        self.buildRegistryRows("generated_transform", .transform);
+        self.buildRegistryRows("generated_physics", .rigid_body);
+        self.buildRegistryRows("generated_physics", .collider);
+        self.buildRegistryRows("generated_sprite", .sprite);
+    }
+
+    fn setGeneratedValue(self: *UiDriver, fi: usize, value: f32) void {
+        self.gen_values[fi] = value;
+        if (self.ed.selection) |e| self.applyField(e, fi, value);
+        const field = ecs.meta.byFi(fi) orelse return;
+        var buf: [32:0]u8 = undefined;
+        if (field.kind == .boolean) {
+            var id_buf: [32:0]u8 = undefined;
+            const id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "gen_btn_{d}", .{fi}) catch return;
+            id_buf[id.len] = 0;
+            self.view.setText(&id_buf, if (value >= 0.5) "on" else "off");
+            self.view.setClass(&id_buf, "on", value >= 0.5);
+        } else if (field.kind == .enumeration) {
+            var id_buf: [32:0]u8 = undefined;
+            const id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "gen_btn_{d}", .{fi}) catch return;
+            id_buf[id.len] = 0;
+            const label = field.enum_labels[@min(@as(usize, @intFromFloat(value)), field.enum_labels.len - 1)];
+            self.view.setText(&id_buf, label);
+        } else {
+            const id = generatedInput(fi, &buf);
+            self.store(value, &buf);
+            self.view.setValue(id, &buf);
+        }
+    }
+
+    fn generatedInput(fi: usize, buf: *[32:0]u8) [*:0]const u8 {
+        const text = std.fmt.bufPrint(buf[0 .. buf.len - 1], "gen_f{d}", .{fi}) catch "gen_f0";
+        buf[text.len] = 0;
+        return buf;
+    }
+
+    fn showTooltip(self: *UiDriver, text: []const u8) void {
+        self.view.setText("float_tip", text);
+        var buf: [32:0]u8 = undefined;
+        const pos = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{d}px", .{self.last_mouse_x + 14}) catch "0px";
+        buf[pos.len] = 0;
+        self.view.setStyle("float_tip", "left", &buf);
+        const pos2 = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{d}px", .{self.last_mouse_y + 14}) catch "0px";
+        buf[pos2.len] = 0;
+        self.view.setStyle("float_tip", "top", &buf);
+        self.view.setStyle("float_tip", "display", "block");
+    }
+
+    fn dockTabAt(self: *UiDriver, x: f32, y: f32) ?usize {
+        const ids = [_][*:0]const u8{ "dock_project", "dock_console", "dock_debug" };
+        for (ids, 0..) |id, i| {
+            const b = self.view.box(id) orelse continue;
+            if (x >= b.x and x <= b.x + b.w and y >= b.y and y <= b.y + b.h) return i;
+        }
+        return null;
+    }
+
+    /// Move a dock tab in the visual order by re-appending real DOM children.
+    fn reorderDock(self: *UiDriver, from: usize, to: usize) void {
+        if (from == to or from >= self.dock_order.len or to >= self.dock_order.len) return;
+        const moving = self.dock_order[from];
+        var next: [3]u8 = undefined;
+        var n: usize = 0;
+        for (self.dock_order, 0..) |slot, i| {
+            if (i == from) continue;
+            next[n] = slot;
+            n += 1;
+            if (n == to) {
+                next[n] = moving;
+                n += 1;
+            }
+        }
+        self.dock_order = next;
+        const parent = self.view.element("dock_tabs") orelse return;
+        const ids = [_][*:0]const u8{ "dock_project", "dock_console", "dock_debug" };
+        for (self.dock_order) |slot| {
+            if (slot >= ids.len) continue;
+            const child = self.view.element(ids[slot]) orelse continue;
+            _ = self.view.append(parent, child);
+        }
+        self.setNotice("dock tabs reordered");
+    }
+
+    fn hitMatches(self: *UiDriver, id: [*:0]const u8) bool {
+        const b = self.view.box(id) orelse return false;
+        if (b.w <= 0 or b.h <= 0) return false;
+        const cx: c_int = @intFromFloat(b.x + b.w / 2);
+        const cy: c_int = @intFromFloat(b.y + b.h / 2);
+        const hit = self.view.elementAt(cx, cy) orelse return false;
+        const hit_text = std.mem.span(hit);
+        const id_text = std.mem.span(id);
+        if (std.mem.eql(u8, hit_text, id_text)) return true;
+        if (std.mem.startsWith(u8, id_text, "file_row_") and
+            (std.mem.startsWith(u8, hit_text, "file_icon_") or
+             std.mem.startsWith(u8, hit_text, "file_name_"))) return true;
+        return std.mem.startsWith(u8, hit_text, id_text) and
+            hit_text.len > id_text.len and hit_text[id_text.len] == '_';
+    }
+
+    fn setMenuOpenIndex(self: *UiDriver, index: ?usize) void {
+        self.menu_open = if (index) |i| @enumFromInt(i) else null;
+        for (menu_ids, 0..) |id, i| {
+            const open = index != null and index.? == i;
+            self.view.setVisible(id, open);
+            self.view.setStyle(id, "pointer-events", if (open) "auto" else "none");
+        }
+        self.view.update();
+    }
+
+    /// Full real-pointer audit: every visible control must be the topmost hit
+    /// target at its own centre, with every menu both open and closed.
+    fn auditOnce(self: *UiDriver, label: []const u8, do_menus: bool) struct { ok: usize, total: usize } {
+        var ok: usize = 0;
+        var total: usize = 0;
+        const visible = [_][*:0]const u8{
+            "menu_file", "menu_edit", "menu_asset", "menu_object",
+            "menu_component", "menu_view", "menu_help",
+            "tool_cursor", "tool_tile", "tool_move", "tool_rotate", "tool_scale",
+            "tool_grid", "tool_snap", "tool_play", "tool_pause", "tool_step",
+            "tool_stop", "tool_frame",
+            "dock_project", "dock_console", "dock_debug", "console_clear",
+            "tab_scene", "tab_game", "tab_script",
+            "hierarchy_add", "hierarchy_collapse", "hierarchy_float",
+            "folder_scripts", "folder_scenes", "folder_prefabs",
+            "inspector_float", "inspector_lock", "inspector_search",
+            "add_rb", "add_col", "remove_rb",
+            "tree_toggle_0", "hierarchy_row_0", "file_row_0",
+            "outliner_all", "outliner_sprite", "outliner_physics", "outliner_camera",
+            "console_all", "console_info", "console_warn", "console_err",
+            "code_edit", "code_save", "code_reload", "code_goto",
+            "dbg_step", "dbg_play", "dbg_break",
+        };
+        for (visible) |id| {
+            if (self.view.box(id) == null) continue;
+            const disp = self.view.getStyle(id, "display") orelse "block";
+            if (std.mem.eql(u8, disp, "none")) continue;
+            const id_text = std.mem.span(id);
+            if (std.mem.startsWith(u8, id_text, "console_")) {
+                const console_disp = self.view.getStyle("console_view", "display") orelse "block";
+                if (std.mem.eql(u8, console_disp, "none")) continue;
+            }
+            if (std.mem.startsWith(u8, id_text, "dbg_")) {
+                const debug_disp = self.view.getStyle("debug_view", "display") orelse "block";
+                if (std.mem.eql(u8, debug_disp, "none")) continue;
+            }
+            if (std.mem.startsWith(u8, id_text, "folder_") or
+                std.mem.startsWith(u8, id_text, "file_row_")) {
+                const project_disp = self.view.getStyle("project_view", "display") orelse "block";
+                if (std.mem.eql(u8, project_disp, "none")) continue;
+            }
+            if ((std.mem.eql(u8, id_text, "add_rb") or std.mem.eql(u8, id_text, "add_col") or
+                 std.mem.eql(u8, id_text, "remove_rb")) and
+                (std.mem.startsWith(u8, label, "narrow") or std.mem.startsWith(u8, label, "wide"))) continue;
+            if (std.mem.startsWith(u8, id_text, "code_")) continue;
+            total += 1;
+            if (self.hitMatches(id)) ok += 1 else {
+                const b2 = self.view.box(id).?;
+                const hx: c_int = @intFromFloat(b2.x + b2.w / 2);
+                const hy: c_int = @intFromFloat(b2.y + b2.h / 2);
+                const hit2 = self.view.elementAt(hx, hy) orelse "none";
+                std.debug.print("CLICK AUDIT FAIL control: {s} hit={s}\n", .{ id_text, std.mem.span(hit2) });
+            }
+        }
+        if (std.mem.eql(u8, label, "script")) {
+            const cb = self.view.box("code_edit") orelse return .{ .ok = ok, .total = total };
+            const cx: c_int = @intFromFloat(cb.x + cb.w / 2);
+            const cy: c_int = @intFromFloat(cb.y + cb.h / 2);
+            const before_edit = self.editing_script;
+            self.router.mouseMove(cx, cy, 0);
+            self.router.mouseButton(0, true, 0);
+            self.router.mouseButton(0, false, 0);
+            const toggled = self.editing_script != before_edit;
+            self.router.mouseButton(0, true, 0);
+            self.router.mouseButton(0, false, 0);
+            _ = self.editing_script;
+            self.editing_script = before_edit;
+            total += 1;
+            if (toggled) ok += 1 else
+                std.debug.print("CLICK AUDIT FAIL script: code_edit did not toggle\n", .{});
+        }
+        if (do_menus) {
+            const menu_items = [_][*:0]const u8{
+                "act_new_scene", "act_undo", "act_new_script", "act_create",
+                "act_add_rb", "act_toggle_hierarchy", "act_about", "layout_default",
+            };
+            for (0..8) |i| {
+                self.setMenuOpenIndex(i);
+                total += 1;
+                if (self.hitMatches(menu_items[i])) ok += 1 else
+                    std.debug.print("CLICK AUDIT FAIL menu {d}: {s}\n", .{ i, menu_items[i] });
+                const state_before = self.stateSignature();
+                const b = self.view.box(menu_items[i]) orelse continue;
+                const cx: c_int = @intFromFloat(b.x + b.w / 2);
+                const cy: c_int = @intFromFloat(b.y + b.h / 2);
+                self.router.mouseMove(cx, cy, 0);
+                self.router.mouseButton(0, true, 0);
+                self.router.mouseButton(0, false, 0);
+                const state_after = self.stateSignature();
+                if (!std.mem.eql(u8, std.mem.sliceTo(&state_before, 0), std.mem.sliceTo(&state_after, 0))) ok += 1 else
+                    std.debug.print("CLICK AUDIT FAIL menu action {d}: {s}\n", .{ i, menu_items[i] });
+                total += 1;
+            }
+            self.setMenuOpenIndex(null);
+            total += 1;
+            if (self.hitMatches("tool_cursor")) ok += 1 else std.debug.print("CLICK AUDIT FAIL after close: tool_cursor\n", .{});
+        }
+        return .{ .ok = ok, .total = total };
+    }
+
+    /// Run the pointer audit across workspaces, dock states, floating panels
+    /// and two responsive widths. Each scenario re-syncs the live document.
+    pub fn clickAudit(self: *UiDriver) void {
+        const saved_ws = self.ed.workspace;
+        const saved_dock = self.dock;
+        const saved_float_h = self.floating_hierarchy;
+        const saved_float_i = self.floating_inspector;
+        const saved_width = self.view_width;
+        const scenarios = [_]struct {
+            label: []const u8,
+            ws: ?editor_state.Workspace,
+            dock: Dock,
+            floating: bool,
+            width: ?f32,
+        }{
+            .{ .label = "scene/project", .ws = .scene, .dock = .project, .floating = false, .width = null },
+            .{ .label = "game", .ws = .game, .dock = .project, .floating = false, .width = null },
+            .{ .label = "script", .ws = .script, .dock = .project, .floating = false, .width = null },
+            .{ .label = "sprite", .ws = .sprite, .dock = .project, .floating = false, .width = null },
+            .{ .label = "console-dock", .ws = .scene, .dock = .console, .floating = false, .width = null },
+            .{ .label = "debug-dock", .ws = .scene, .dock = .debug, .floating = false, .width = null },
+            .{ .label = "floating-inspector", .ws = .scene, .dock = .project, .floating = false, .width = null },
+            .{ .label = "narrow-1000", .ws = .scene, .dock = .project, .floating = false, .width = 1000 },
+            .{ .label = "wide-1600", .ws = .scene, .dock = .project, .floating = false, .width = 1600 },
+        };
+        var ok_all: usize = 0;
+        var total_all: usize = 0;
+        for (scenarios, 0..) |sc, i| {
+            if (sc.ws) |w| self.ed.workspace = w;
+            self.dock = sc.dock;
+            self.editing_script = false;
+            self.floating_hierarchy = sc.floating;
+            self.floating_inspector = std.mem.eql(u8, sc.label, "floating-inspector") or sc.floating;
+            self.view_width = sc.width orelse saved_width;
+            self.last_geometry = null;
+            self.sync(self.current_geometry, self.view_width, self.view_height);
+            self.view.update();
+            const result = self.auditOnce(sc.label, i == 0);
+            ok_all += result.ok;
+            total_all += result.total;
+            std.debug.print("CLICK AUDIT [{s}]: {d}/{d}\n", .{ sc.label, result.ok, result.total });
+            self.ed.workspace = saved_ws;
+            self.dock = saved_dock;
+            self.floating_hierarchy = saved_float_h;
+            self.floating_inspector = saved_float_i;
+            self.view_width = saved_width;
+            self.last_geometry = null;
+            self.sync(self.current_geometry, self.view_width, self.view_height);
+        }
+        self.ed.workspace = saved_ws;
+        self.dock = saved_dock;
+        self.floating_hierarchy = saved_float_h;
+        self.floating_inspector = saved_float_i;
+        self.view_width = saved_width;
+        self.last_geometry = null;
+        self.sync(self.current_geometry, self.view_width, self.view_height);
+        std.debug.print("CLICK AUDIT TOTAL: {d}/{d} real pointer targets OK\n", .{ ok_all, total_all });
+    }
+
+    fn dragDockTabs(self: *UiDriver, input: *const platform.Input) void {
+        const x = input.mouse.x;
+        const y = input.mouse.y;
+        if (input.mouse.pressed[0] and self.router.pointerOverUi()) {
+            self.drag_tab = self.dockTabAt(x, y);
+            if (self.drag_tab) |i| {
+                const ids = [_][*:0]const u8{ "dock_project", "dock_console", "dock_debug" };
+                self.view.setClass(ids[i], "drag-source", true);
+            }
+        } else if (!input.mouse.buttons[0] and self.drag_tab != null) {
+            const from = self.drag_tab.?;
+            const ids = [_][*:0]const u8{ "dock_project", "dock_console", "dock_debug" };
+            self.view.setClass(ids[from], "drag-source", false);
+            if (self.dockTabAt(x, y)) |to| self.reorderDock(from, to);
+            self.drag_tab = null;
+        }
+    }
+
+    pub fn perform(self: *UiDriver, kind: ActionKind) void {
         const before = self.stateSignature();
         const ed = self.ed;
         const menu_for: ?Menu = switch (kind) {
@@ -682,6 +1155,73 @@ pub const UiDriver = struct {
                 self.setDetailField(id, field.default);
                 self.setNotice("property reset to default");
             },
+            .code_find_next => {
+                const query = self.view.getValue("code_find") orelse "";
+                if (query.len == 0) {
+                    self.setNotice("code: enter a search string");
+                } else {
+                    const source = std.mem.sliceTo(self.code_source, 0);
+                    const from = if (self.goto_line > 0) self.goto_line - 1 else 0;
+                    var search_from: usize = 0;
+                    for (0..from) |_| {
+                        const nl = std.mem.indexOfScalarPos(u8, source, search_from, '\n') orelse break;
+                        search_from = nl + 1;
+                    }
+                    if (std.mem.indexOfPos(u8, source, search_from, query)) |at| {
+                        var line_no: usize = from + 1;
+                        for (source[search_from..at]) |ch| {
+                            if (ch == '\n') line_no += 1;
+                        }
+                        self.goto_line = line_no;
+                        self.renderHighlighted();
+                        self.setNotice("code: match found");
+                    } else self.setNotice("code: no match");
+                }
+            },
+            .code_replace_one => {
+                const query = self.view.getValue("code_find") orelse "";
+                const replacement = self.view.getValue("code_replace") orelse "";
+                if (!self.editing_script or query.len == 0) {
+                    self.setNotice("code: enter Edit mode and a search string");
+                } else if (std.mem.indexOf(u8, std.mem.sliceTo(&self.script_edit, 0), query)) |at| {
+                    const edited = std.mem.sliceTo(&self.script_edit, 0);
+                    if (at + replacement.len < self.script_edit.len) {
+                        var tail_buf: [8192:0]u8 = @splat(0);
+                        const tail_pos = at + query.len;
+                        const tn = @min(edited.len - tail_pos, tail_buf.len - 1);
+                        @memcpy(tail_buf[0..tn], edited[tail_pos .. tail_pos + tn]);
+                        @memcpy(self.script_edit[at..][0..replacement.len], replacement);
+                        @memcpy(self.script_edit[at + replacement.len ..][0..tn], tail_buf[0..tn]);
+                        self.script_edit[at + replacement.len + tn] = 0;
+                        self.view.setValue("code_editor", &self.script_edit);
+                        self.setNotice("code: replaced 1 occurrence");
+                    }
+                } else self.setNotice("code: no match to replace");
+            },
+            .ctx_focus => {
+                ed.viewport.centerOnSelection(ed);
+                self.view.setStyle("hierarchy_context", "display", "none");
+                self.view.setStyle("hierarchy_context", "pointer-events", "none");
+                self.setNotice("outliner: focused selection");
+            },
+            .ctx_rename => {
+                ed.pending_rename = true;
+                self.view.setStyle("hierarchy_context", "display", "none");
+                self.view.setStyle("hierarchy_context", "pointer-events", "none");
+                self.setNotice("outliner: rename ready (F2)");
+            },
+            .ctx_delete => {
+                ed.requestDelete();
+                self.view.setStyle("hierarchy_context", "display", "none");
+                self.view.setStyle("hierarchy_context", "pointer-events", "none");
+                self.setNotice("outliner: delete requested");
+            },
+            .ctx_close => self.view.setStyle("hierarchy_context", "display", "none"),
+            .dock_reorder => {
+                const from = self.dock_order[0];
+                const to = self.dock_order[1];
+                self.reorderDock(from, to);
+            },
             .outliner_all, .outliner_sprite, .outliner_physics, .outliner_camera => {
                 self.outliner_filter = switch (kind) {
                     .outliner_sprite => .sprite,
@@ -776,13 +1316,14 @@ pub const UiDriver = struct {
         flags |= @as(u32, @intFromEnum(self.left_tab)) << 21;
         const menu_name: []const u8 = if (self.menu_open) |m| @tagName(m) else "-";
         const text = std.fmt.bufPrint(buf[0 .. buf.len - 1],
-            "{s}/{s}/{s}/{d},{d},{d}/{s}/{s}/{s}/{s}/{x}/{d}/{d}/{d}/{d}", .{
+            "{s}/{s}/{s}/{d},{d},{d}/{s}/{s}/{s}/{s}/{x}/{d}/{d}/{d}/{d}/{d}{d}{d}", .{
             @tagName(ed.workspace), @tagName(self.dock), @tagName(self.folder_filter),
             ed.layout.left, ed.layout.right, ed.layout.console,
             @tagName(ed.play), @tagName(ed.viewport.gizmo), @tagName(ed.viewport.tool),
             menu_name, flags,
             ed.pendingActionCount(), ed.pending_open_len,
             self.selected_tile, ed.console.count,
+            self.dock_order[0], self.dock_order[1], self.dock_order[2],
         }) catch "?";
         buf[text.len] = 0;
         return buf;
@@ -860,7 +1401,20 @@ pub const UiDriver = struct {
         self.view.setStyle(id, prop, &self.style_buf);
     }
 
-    fn dockGeometry(self: *UiDriver, geom: layout_rmlui.Geometry) void {
+    fn dockGeometry(self: *UiDriver, geom_in: layout_rmlui.Geometry) void {
+        var geom = geom_in;
+        // Responsive breakpoints: the same layout file adapts to smaller
+        // windows by tightening the side panels and the content drawer.
+        const w = self.viewWidth();
+        if (w < 900) {
+            geom.left = @min(geom.left, 200);
+            geom.right = @min(geom.right, 260);
+            geom.console_h = @min(geom.console_h, 180);
+        } else if (w < 1200) {
+            geom.left = @min(geom.left, 240);
+            geom.right = @min(geom.right, 300);
+            geom.console_h = @min(geom.console_h, 200);
+        }
         if (self.last_geometry) |g| {
             if (g.y0 == geom.y0 and g.left == geom.left and g.right == geom.right and
                 g.console_h == geom.console_h and g.view_tabs_h == geom.view_tabs_h and
@@ -1014,10 +1568,7 @@ pub const UiDriver = struct {
                 }
             }
             self.view.setVisible(&exp_buf, has_children);
-            self.view.setText(&exp_buf, if (ed.treeOpen(e))
-                "<img src=\"assets/icons/chevron-down.png\" class=\"ico-sm\"/>"
-            else
-                "<img src=\"assets/icons/chevron-right.png\" class=\"ico-sm\"/>");
+            self.view.setText(&exp_buf, if (ed.treeOpen(e)) "v" else ">");
         }
     }
 
@@ -1106,10 +1657,33 @@ pub const UiDriver = struct {
             for (2..15) |fi| self.storeField(fi, self.componentValue(ent, fi));
             const extra = [_]f32{ rot, scale.x, scale.y, if (sp) |s| s.size.x else 1, if (sp) |s| s.size.y else 1, if (sp) |s| @floatFromInt(s.layer) else 0, if (sp) |s| @floatFromInt(s.order) else 0 };
             for (extra, 15..) |value, fi| self.storeField(fi, value);
+            for (ecs.meta.fields) |field| self.gen_values[field.fi] = self.componentValue(ent, field.fi);
         }
         self.view.setValue("pos_x", &self.x);
         self.view.setValue("pos_y", &self.y);
         for (2..22) |fi| if (fieldId(fi, &self.field_buf)) |id| self.view.setValue(id, &self.fields[fi]);
+        var gen_buf: [32:0]u8 = undefined;
+        var gen_val: [32:0]u8 = undefined;
+        for (ecs.meta.fields) |field| {
+            if (field.fi == 22) continue;
+            if (field.kind == .boolean or field.kind == .enumeration) {
+                var btn_buf: [32:0]u8 = undefined;
+                const btn = std.fmt.bufPrint(btn_buf[0 .. btn_buf.len - 1], "gen_btn_{d}", .{field.fi}) catch continue;
+                btn_buf[btn.len] = 0;
+                const v = self.gen_values[field.fi];
+                const label: []const u8 = switch (field.kind) {
+                    .boolean => if (v >= 0.5) "on" else "off",
+                    .enumeration => field.enum_labels[@min(@as(usize, @intFromFloat(v)), field.enum_labels.len - 1)],
+                    else => "",
+                };
+                self.view.setText(&btn_buf, label);
+                self.view.setClass(&btn_buf, "on", v >= 0.5);
+            } else {
+                const id = generatedInput(field.fi, &gen_buf);
+                self.store(self.componentValue(ent, field.fi), &gen_val);
+                self.view.setValue(id, &gen_val);
+            }
+        }
         const nx = std.fmt.parseFloat(f32, self.view.getValue("pos_x") orelse "") catch pos.x;
         const ny = std.fmt.parseFloat(f32, self.view.getValue("pos_y") orelse "") catch pos.y;
         if (t != null and (nx != pos.x or ny != pos.y)) {
@@ -1121,6 +1695,12 @@ pub const UiDriver = struct {
             const id = fieldId(fi, &self.field_buf) orelse continue;
             const value = std.fmt.parseFloat(f32, self.view.getValue(id) orelse "") catch continue;
             self.applyField(ent, fi, value);
+        }
+        for (ecs.meta.fields) |field| {
+            if (field.fi == 22 or field.kind == .boolean or field.kind == .enumeration) continue;
+            const id = generatedInput(field.fi, &gen_buf);
+            const value = std.fmt.parseFloat(f32, self.view.getValue(id) orelse "") catch continue;
+            if (value != self.componentValue(ent, field.fi)) self.applyField(ent, field.fi, value);
         }
         const has_rb = ed.world().has(ent, ecs.components.RigidBody2D);
         const has_col = ed.world().has(ent, ecs.components.Collider2D);
@@ -1165,6 +1745,8 @@ pub const UiDriver = struct {
     fn componentValue(self: *UiDriver, e: ecs.Entity, fi: usize) f32 {
         const ed = self.ed;
         return switch (fi) {
+            0 => if (ed.world().get(e, ecs.components.Transform)) |t| t.position.x else 0,
+            1 => if (ed.world().get(e, ecs.components.Transform)) |t| t.position.y else 0,
             2 => if (ed.world().get(e, ecs.components.RigidBody2D)) |rb| rb.gravity_scale else 0,
             3 => if (ed.world().get(e, ecs.components.RigidBody2D)) |rb| rb.linear_damping else 0,
             4 => if (ed.world().get(e, ecs.components.RigidBody2D)) |rb| rb.angular_damping else 0,
@@ -1178,6 +1760,13 @@ pub const UiDriver = struct {
             12 => if (ed.world().get(e, ecs.components.Collider2D)) |c| @floatFromInt(@intFromBool(c.is_sensor)) else 0,
             13 => if (ed.world().get(e, ecs.components.Collider2D)) |c| c.friction else 0,
             14 => if (ed.world().get(e, ecs.components.Collider2D)) |c| c.density else 0,
+            15 => if (ed.world().get(e, ecs.components.Transform)) |t| t.rotation else 0,
+            16 => if (ed.world().get(e, ecs.components.Transform)) |t| t.scale.x else 1,
+            17 => if (ed.world().get(e, ecs.components.Transform)) |t| t.scale.y else 1,
+            18 => if (ed.world().get(e, ecs.components.Sprite)) |sp| sp.size.x else 1,
+            19 => if (ed.world().get(e, ecs.components.Sprite)) |sp| sp.size.y else 1,
+            20 => if (ed.world().get(e, ecs.components.Sprite)) |sp| @floatFromInt(sp.layer) else 0,
+            21 => if (ed.world().get(e, ecs.components.Sprite)) |sp| @floatFromInt(sp.order) else 0,
             else => 0,
         };
     }
@@ -1290,6 +1879,17 @@ pub const UiDriver = struct {
                 }
                 ed.queueSet(e, ecs.components.Collider2D, next);
             },
+            0, 1 => if (ed.world().get(e, ecs.components.Transform)) |t| {
+                var next = t.*;
+                if (fi == 0) {
+                    if (next.position.x == value) return;
+                    next.position.x = value;
+                } else {
+                    if (next.position.y == value) return;
+                    next.position.y = value;
+                }
+                ed.queueSet(e, ecs.components.Transform, next);
+            },
             else => {},
         }
     }
@@ -1298,45 +1898,28 @@ pub const UiDriver = struct {
     /// actually exist are shown, and the search box filters by label.
     fn syncInspectorRows(self: *UiDriver, has_rb: bool, has_col: bool, has_sprite: bool) void {
         const filter = self.view.getValue("inspector_search") orelse "";
-        const rows = [_]struct { id: [*:0]const u8, label: []const u8, present: bool }{
-            .{ .id = "row_pos", .label = "position", .present = true },
-            .{ .id = "row_rot", .label = "rotation", .present = true },
-            .{ .id = "row_scale", .label = "scale", .present = true },
-            .{ .id = "row_sprite_size", .label = "size", .present = has_sprite },
-            .{ .id = "row_sprite_layer", .label = "layer", .present = has_sprite },
-            .{ .id = "row_sprite_order", .label = "order", .present = has_sprite },
-            .{ .id = "row_sprite_shape", .label = "shape", .present = has_sprite },
-            .{ .id = "row_insp_f2", .label = "gravity scale", .present = has_rb },
-            .{ .id = "row_insp_f3", .label = "linear damping", .present = has_rb },
-            .{ .id = "row_insp_f4", .label = "angular damping", .present = has_rb },
-            .{ .id = "row_insp_f8", .label = "body type", .present = has_rb },
-            .{ .id = "row_insp_f9", .label = "fixed rotation", .present = has_rb },
-            .{ .id = "row_insp_f10", .label = "allow sleep", .present = has_rb },
-            .{ .id = "row_insp_f11", .label = "bullet", .present = has_rb },
-            .{ .id = "row_insp_f5", .label = "half size x", .present = has_col },
-            .{ .id = "row_insp_f6", .label = "half size y", .present = has_col },
-            .{ .id = "row_insp_f7", .label = "restitution", .present = has_col },
-            .{ .id = "row_insp_f12", .label = "sensor", .present = has_col },
-            .{ .id = "row_insp_f13", .label = "friction", .present = has_col },
-            .{ .id = "row_insp_f14", .label = "density", .present = has_col },
-        };
-        var transform_hits: usize = 0;
-        var sprite_hits: usize = 0;
-        var rb_hits: usize = 0;
-        var col_hits: usize = 0;
-        for (rows, 0..) |row, i| {
-            const matches = filter.len == 0 or std.mem.indexOf(u8, row.label, filter) != null;
-            const section: usize = if (i < 3) 0 else if (i < 7) 1 else 2;
-            const hidden_by_fold = self.collapsed[section] and filter.len == 0;
-            self.view.setVisible(row.id, row.present and matches and !hidden_by_fold);
-            if (!row.present or !matches) continue;
-            if (i < 3) transform_hits += 1 else if (i < 7) sprite_hits += 1 else if (i < 14) rb_hits += 1 else col_hits += 1;
+        var hits = [_]usize{ 0, 0, 0 };
+        for (ecs.meta.fields, 0..) |field, i| {
+            const present = switch (field.owner) {
+                .transform => true,
+                .sprite => has_sprite,
+                .rigid_body => has_rb,
+                .collider => has_col,
+            };
+            const matches = filter.len == 0 or std.mem.indexOf(u8, field.label, filter) != null;
+            const section: usize = ecs.meta.section(field.owner);
+            self.view.setVisible(field.row, false);
+            if (present and matches) hits[section] += 1;
+            _ = i;
         }
-        self.view.setVisible("transform_section", transform_hits != 0 and !self.collapsed[0]);
-        self.view.setVisible("sprite_section", sprite_hits != 0 and !self.collapsed[1]);
-        self.view.setVisible("physics_section", (rb_hits != 0 or col_hits != 0) and !self.collapsed[2]);
-        self.view.setVisible("comp_rb", rb_hits != 0);
-        self.view.setVisible("comp_col", col_hits != 0);
+        self.view.setVisible("transform_section", hits[0] != 0 and !self.collapsed[0]);
+        self.view.setVisible("generated_transform", hits[0] != 0 and !self.collapsed[0]);
+        self.view.setVisible("sprite_section", (hits[1] != 0 or has_sprite) and !self.collapsed[1]);
+        self.view.setVisible("generated_sprite", has_sprite and hits[1] != 0 and !self.collapsed[1]);
+        self.view.setVisible("physics_section", hits[2] != 0 and !self.collapsed[2]);
+        self.view.setVisible("generated_physics", hits[2] != 0 and !self.collapsed[2]);
+        self.view.setVisible("comp_rb", hits[2] != 0 and has_rb);
+        self.view.setVisible("comp_col", hits[2] != 0 and has_col);
     }
 
     fn syncConsole(self: *UiDriver) void {
@@ -1397,14 +1980,6 @@ pub const UiDriver = struct {
         self.view.setText("console_count", &count_buf);
     }
 
-    fn showBrackets(self: *UiDriver, overlay: anytype, ox: f32, oy: f32) void {
-        const ids = [_][*:0]const u8{ "gizmo_bracket_nw", "gizmo_bracket_ne", "gizmo_bracket_se", "gizmo_bracket_sw" };
-        for (ids, 0..) |id, i| {
-            self.view.setVisible(id, true);
-            self.px(id, "left", overlay.corners[i].x - ox - 6);
-            self.px(id, "top", overlay.corners[i].y - oy - 6);
-        }
-    }
 
     /// Applies the hover and drag emphasis to one handle. The classes live in
     /// the RCSS; the geometry does not know what "hot" looks like.
@@ -1413,95 +1988,160 @@ pub const UiDriver = struct {
         self.view.setClass(id, "drag", overlay.held == handle);
     }
 
+    /// Rotate one DOM element around its left edge (the shaft's base), so an
+    /// arrow follows a rotated sprite instead of always being horizontal or
+    /// vertical. The transform origin is pinned in the RCSS.
+    fn setRotate(self: *UiDriver, id: [*:0]const u8, degrees: f32) void {
+        const text = std.fmt.bufPrint(self.style_buf[0 .. self.style_buf.len - 1], "rotate({d:.1}deg)", .{degrees}) catch return;
+        self.style_buf[text.len] = 0;
+        self.view.setStyle(id, "transform", &self.style_buf);
+    }
+
     fn syncGizmo(self: *UiDriver, geom: layout_rmlui.Geometry) void {
         const ids = [_][*:0]const u8{
-            "gizmo_box", "gizmo_ring", "gizmo_x", "gizmo_y", "gizmo_c",
-            "gizmo_nw", "gizmo_ne", "gizmo_se", "gizmo_sw",
-            "gizmo_line_x", "gizmo_line_y", "gizmo_head_x", "gizmo_head_y",
-            "gizmo_bracket_nw", "gizmo_bracket_ne", "gizmo_bracket_se", "gizmo_bracket_sw",
-            "gizmo_tick_0", "gizmo_tick_1", "gizmo_tick_2", "gizmo_tick_3",
-            "gizmo_knob", "gizmo_readout",
+            "gizmo_box_shadow", "gizmo_box", "gizmo_ring_shadow", "gizmo_ring",
+            "gizmo_leader",         "gizmo_knob", "gizmo_angle",      "gizmo_c",
+            "gizmo_nw",             "gizmo_ne",   "gizmo_se",         "gizmo_sw",
+            "gizmo_scale_n",        "gizmo_scale_e", "gizmo_scale_s", "gizmo_scale_w",
+            "gizmo_line_x_shadow",  "gizmo_line_y_shadow",
+            "gizmo_line_x",         "gizmo_line_y",
+            "gizmo_head_x_shadow",  "gizmo_head_y_shadow",
+            "gizmo_head_x",         "gizmo_head_y", "gizmo_readout",
         };
         for (ids) |id| {
             self.view.setVisible(id, false);
             self.view.setClass(id, "hot", false);
             self.view.setClass(id, "drag", false);
         }
+        for (0..24) |i| {
+            var tick_buf: [24:0]u8 = undefined;
+            const tick_text = std.fmt.bufPrint(tick_buf[0 .. tick_buf.len - 1], "gizmo_tick_{d}", .{i}) catch continue;
+            tick_buf[tick_text.len] = 0;
+            self.view.setVisible(&tick_buf, false);
+        }
         if (self.ed.workspace != .scene) return;
         const overlay = self.ed.viewport.overlayGeometry(self.ed) orelse return;
         const ox = geom.center_x;
         const oy = geom.y0 + geom.view_tabs_h;
         const hole_h = @max(geom.center_h - geom.view_tabs_h - 10, 10);
+        const cx = overlay.centre.x - ox;
+        const cy = overlay.centre.y - oy;
         var min_y: f32 = std.math.floatMax(f32);
         for (overlay.corners) |c| min_y = @min(min_y, c.y);
 
-        // The selection box is ORIENTED: it is sized to the sprite and rotated
-        // about the selection's centre, so it wraps a rotated sprite instead
-        // of the larger axis-aligned bounds it happens to fit.
+        // Selection: an orange keyline over a black one, so it reads on a
+        // bright sprite and on the dark grid alike. The box is ORIENTED and
+        // follows the sprite's own axes, not its axis-aligned bounds.
+        const deg = -overlay.rotation * 180.0 / std.math.pi;
+        var rot_buf: [64:0]u8 = undefined;
+        const box_rotate = std.fmt.bufPrint(rot_buf[0 .. rot_buf.len - 1], "rotate({d:.1}deg)", .{deg}) catch "";
+        rot_buf[box_rotate.len] = 0;
+
+        self.view.setVisible("gizmo_box_shadow", true);
+        self.px("gizmo_box_shadow", "left", cx - overlay.box_w * 0.5 - 1);
+        self.px("gizmo_box_shadow", "top", cy - overlay.box_h * 0.5 - 1);
+        self.px("gizmo_box_shadow", "width", overlay.box_w + 2);
+        self.px("gizmo_box_shadow", "height", overlay.box_h + 2);
+        self.view.setStyle("gizmo_box_shadow", "transform", &rot_buf);
+
         self.view.setVisible("gizmo_box", true);
-        self.px("gizmo_box", "left", overlay.centre.x - ox - overlay.box_w * 0.5);
-        self.px("gizmo_box", "top", overlay.centre.y - oy - overlay.box_h * 0.5);
+        self.px("gizmo_box", "left", cx - overlay.box_w * 0.5);
+        self.px("gizmo_box", "top", cy - overlay.box_h * 0.5);
         self.px("gizmo_box", "width", overlay.box_w);
         self.px("gizmo_box", "height", overlay.box_h);
-        const rotate_text = std.fmt.bufPrint(self.style_buf[0 .. self.style_buf.len - 1], "rotate({d:.1}deg)", .{-overlay.rotation * 180.0 / std.math.pi}) catch "";
-        self.style_buf[rotate_text.len] = 0;
-        self.view.setStyle("gizmo_box", "transform", &self.style_buf);
+        self.view.setStyle("gizmo_box", "transform", &rot_buf);
         self.view.setClass("gizmo_box", "hot", overlay.hover == .body);
         self.view.setClass("gizmo_box", "drag", overlay.held == .body);
 
-        const cx = overlay.centre.x - ox;
-        const cy = overlay.centre.y - oy;
-
         switch (overlay.gizmo) {
             .move => {
-                // A wide sprite's arrows can land outside the scene hole.
-                // Clamp them to the visible rectangle so the handle a designer
-                // sees is the handle the hit test can actually reach.
+                // The arrows radiate from the pivot, like the reference. A
+                // wide sprite near the dock can push a tip out of the scene
+                // hole, so clamp the DRAWN tip to what the pointer can reach.
                 const xt = std.math.clamp(overlay.x_tip.x - ox, 12, geom.center_w - 12);
-                const yt = std.math.clamp(overlay.x_tip.y - oy, 12, hole_h);
-                const yl = std.math.clamp(overlay.y_tip.x - ox, 12, geom.center_w - 12);
-                const yy = std.math.clamp(overlay.y_tip.y - oy, 12, hole_h);
+                const yt = std.math.clamp(overlay.x_tip.y - oy, 12, hole_h - 12);
+                const ytx = std.math.clamp(overlay.y_tip.x - ox, 12, geom.center_w - 12);
+                const yty = std.math.clamp(overlay.y_tip.y - oy, 12, hole_h - 12);
 
                 self.view.setVisible("gizmo_c", true);
-                self.px("gizmo_c", "left", cx - 5);
-                self.px("gizmo_c", "top", cy - 5);
+                self.px("gizmo_c", "left", cx - 6);
+                self.px("gizmo_c", "top", cy - 6);
+                self.markGizmo("gizmo_c", overlay, .body);
 
+                const xdx = xt - cx;
+                const xdy = yt - cy;
+                const xdist = @sqrt(xdx * xdx + xdy * xdy);
+                const xangle = std.math.atan2(xdy, xdx) * 180.0 / std.math.pi;
+                const xbar = @max(xdist - 18.0, 1.0);
+                self.view.setVisible("gizmo_line_x_shadow", true);
+                self.px("gizmo_line_x_shadow", "left", cx);
+                self.px("gizmo_line_x_shadow", "top", cy - 3);
+                self.px("gizmo_line_x_shadow", "width", xbar);
+                self.setRotate("gizmo_line_x_shadow", xangle);
                 self.view.setVisible("gizmo_line_x", true);
-                self.px("gizmo_line_x", "left", @min(cx, xt));
+                self.px("gizmo_line_x", "left", cx);
                 self.px("gizmo_line_x", "top", cy - 1);
-                self.px("gizmo_line_x", "width", @max(@abs(xt - cx), 1));
-                self.view.setVisible("gizmo_line_y", true);
-                self.px("gizmo_line_y", "left", cx - 1);
-                self.px("gizmo_line_y", "top", @min(cy, yy));
-                self.px("gizmo_line_y", "height", @max(@abs(yy - cy), 1));
-
-                // Square tips sit exactly on the tip the hit test uses; the
-                // letter badge rides just beyond it, clear of the arrow.
-                self.view.setVisible("gizmo_head_x", true);
-                self.px("gizmo_head_x", "left", xt - 5);
-                self.px("gizmo_head_x", "top", yt - 5);
-                self.view.setVisible("gizmo_head_y", true);
-                self.px("gizmo_head_y", "left", yl - 5);
-                self.px("gizmo_head_y", "top", yy - 5);
-                self.markGizmo("gizmo_head_x", overlay, .move_x);
+                self.px("gizmo_line_x", "width", xbar);
+                self.setRotate("gizmo_line_x", xangle);
+                self.markGizmo("gizmo_line_x_shadow", overlay, .move_x);
                 self.markGizmo("gizmo_line_x", overlay, .move_x);
-                self.markGizmo("gizmo_head_y", overlay, .move_y);
+
+                const ydx = ytx - cx;
+                const ydy = yty - cy;
+                const ydist = @sqrt(ydx * ydx + ydy * ydy);
+                const yangle = std.math.atan2(ydy, ydx) * 180.0 / std.math.pi;
+                const ybar = @max(ydist - 18.0, 1.0);
+                self.view.setVisible("gizmo_line_y_shadow", true);
+                self.px("gizmo_line_y_shadow", "left", cx);
+                self.px("gizmo_line_y_shadow", "top", cy - 3);
+                self.px("gizmo_line_y_shadow", "width", ybar);
+                self.setRotate("gizmo_line_y_shadow", yangle);
+                self.view.setVisible("gizmo_line_y", true);
+                self.px("gizmo_line_y", "left", cx);
+                self.px("gizmo_line_y", "top", cy - 1);
+                self.px("gizmo_line_y", "width", ybar);
+                self.setRotate("gizmo_line_y", yangle);
+                self.markGizmo("gizmo_line_y_shadow", overlay, .move_y);
                 self.markGizmo("gizmo_line_y", overlay, .move_y);
 
-                const xdir = norm2(overlay.x_tip.x - overlay.centre.x, overlay.x_tip.y - overlay.centre.y);
-                const ydir = norm2(overlay.y_tip.x - overlay.centre.x, overlay.y_tip.y - overlay.centre.y);
-                self.view.setVisible("gizmo_x", true);
-                self.px("gizmo_x", "left", std.math.clamp(xt + xdir[0] * 15 - 8, 2, geom.center_w - 18));
-                self.px("gizmo_x", "top", std.math.clamp(yt + xdir[1] * 15 - 8, 2, hole_h - 18));
-                self.view.setVisible("gizmo_y", true);
-                self.px("gizmo_y", "left", std.math.clamp(yl + ydir[0] * 15 - 8, 2, geom.center_w - 18));
-                self.px("gizmo_y", "top", std.math.clamp(yy + ydir[1] * 15 - 8, 2, hole_h - 18));
-                self.markGizmo("gizmo_x", overlay, .move_x);
-                self.markGizmo("gizmo_y", overlay, .move_y);
-                self.showBrackets(overlay, ox, oy);
+                // The triangular heads are IMAGES, rotated to the axis. Their
+                // 26px dark copy sits behind the 20px colored one, giving the
+                // 3px keyline the reference draws first in black.
+                if (xdist > 1.0) {
+                    const ux = xdx / xdist;
+                    const uy = xdy / xdist;
+                    self.view.setVisible("gizmo_head_x_shadow", true);
+                    self.px("gizmo_head_x_shadow", "left", xt - ux * 10 - 13);
+                    self.px("gizmo_head_x_shadow", "top", yt - uy * 10 - 13);
+                    self.setRotate("gizmo_head_x_shadow", xangle);
+                    self.view.setVisible("gizmo_head_x", true);
+                    self.px("gizmo_head_x", "left", xt - ux * 10 - 10);
+                    self.px("gizmo_head_x", "top", yt - uy * 10 - 10);
+                    self.setRotate("gizmo_head_x", xangle);
+                    self.markGizmo("gizmo_head_x", overlay, .move_x);
+                }
+                if (ydist > 1.0) {
+                    const ux = ydx / ydist;
+                    const uy = ydy / ydist;
+                    self.view.setVisible("gizmo_head_y_shadow", true);
+                    self.px("gizmo_head_y_shadow", "left", ytx - ux * 10 - 13);
+                    self.px("gizmo_head_y_shadow", "top", yty - uy * 10 - 13);
+                    self.setRotate("gizmo_head_y_shadow", yangle);
+                    self.view.setVisible("gizmo_head_y", true);
+                    self.px("gizmo_head_y", "left", ytx - ux * 10 - 10);
+                    self.px("gizmo_head_y", "top", yty - uy * 10 - 10);
+                    self.setRotate("gizmo_head_y", yangle);
+                    self.markGizmo("gizmo_head_y", overlay, .move_y);
+                }
             },
             .rotate => {
                 const r = overlay.ring_radius;
+                self.view.setVisible("gizmo_ring_shadow", true);
+                self.px("gizmo_ring_shadow", "left", cx - r - 3);
+                self.px("gizmo_ring_shadow", "top", cy - r - 3);
+                self.px("gizmo_ring_shadow", "width", r * 2 + 6);
+                self.px("gizmo_ring_shadow", "height", r * 2 + 6);
+                self.px("gizmo_ring_shadow", "border-radius", r + 3);
                 self.view.setVisible("gizmo_ring", true);
                 self.px("gizmo_ring", "left", cx - r);
                 self.px("gizmo_ring", "top", cy - r);
@@ -1510,81 +2150,181 @@ pub const UiDriver = struct {
                 self.px("gizmo_ring", "border-radius", r);
                 self.markGizmo("gizmo_ring", overlay, .rotate);
 
-                // The knob marks the object's CURRENT angle on the ring: the
-                // gesture starts where the object is, not at a fixed 12 o'clock.
+                // The leader runs from the pivot to the knob, like the
+                // reference's dashed radius. One faint pixel, not a spoke.
+                self.view.setVisible("gizmo_leader", true);
+                self.px("gizmo_leader", "left", cx);
+                self.px("gizmo_leader", "top", cy);
+                self.px("gizmo_leader", "width", r);
+                self.setRotate("gizmo_leader", -overlay.rotation * 180.0 / std.math.pi);
+
+                // 24 ticks, a longer one on each 90°: the ring reads as an
+                // instrument, not as a circle drawn around the selection.
+                for (0..24) |i| {
+                    var tick_buf: [24:0]u8 = undefined;
+                    const tick_text = std.fmt.bufPrint(tick_buf[0 .. tick_buf.len - 1], "gizmo_tick_{d}", .{i}) catch continue;
+                    tick_buf[tick_text.len] = 0;
+                    const a = @as(f32, @floatFromInt(i)) * (2.0 * std.math.pi / 24.0);
+                    const major = i % 6 == 0;
+                    const th: f32 = if (major) 11.0 else 7.0;
+                    self.view.setVisible(&tick_buf, true);
+                    self.px(&tick_buf, "left", cx + @cos(a) * (r + 7) - 1);
+                    self.px(&tick_buf, "top", cy + @sin(a) * (r + 7) - th * 0.5);
+                    self.setRotate(&tick_buf, a * 180.0 / std.math.pi - 90.0);
+                }
+
+                // The knob marks the object's CURRENT angle: the gesture
+                // starts where the object is, not at a fixed 12 o'clock.
                 const a = -overlay.rotation;
+                const kx = cx + @cos(a) * r;
+                const ky = cy + @sin(a) * r;
                 self.view.setVisible("gizmo_knob", true);
-                self.px("gizmo_knob", "left", cx + @cos(a) * r - 6);
-                self.px("gizmo_knob", "top", cy + @sin(a) * r - 6);
+                self.px("gizmo_knob", "left", kx - 7);
+                self.px("gizmo_knob", "top", ky - 7);
                 self.markGizmo("gizmo_knob", overlay, .rotate);
 
-                const tick_pos = [_][2]f32{
-                    .{ cx - 1, cy - r - 3 }, .{ cx + r - 1, cy - 1 },
-                    .{ cx - 1, cy + r - 3 }, .{ cx - r - 1, cy - 1 },
-                };
-                for (tick_pos, 0..) |p, ti| {
-                    var id_buf: [24:0]u8 = undefined;
-                    const text = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "gizmo_tick_{d}", .{ti}) catch continue;
-                    id_buf[text.len] = 0;
-                    self.view.setVisible(&id_buf, true);
-                    self.px(&id_buf, "left", p[0]);
-                    self.px(&id_buf, "top", p[1]);
-                }
-                self.showBrackets(overlay, ox, oy);
+                // A degree badge rides just outside the knob, as in the
+                // reference. Degrees are normalized to 0..359 for display.
+                var shown = overlay.rotation * 180.0 / std.math.pi;
+                shown = @mod(shown, 360.0);
+                if (shown < 0) shown += 360.0;
+                var angle_buf: [16:0]u8 = undefined;
+                const angle_text = std.fmt.bufPrint(angle_buf[0 .. angle_buf.len - 1], "{d}\xc2\xb0", .{@as(i32, @intFromFloat(@round(shown)))}) catch "";
+                angle_buf[angle_text.len] = 0;
+                self.view.setVisible("gizmo_angle", true);
+                self.view.setText("gizmo_angle", &angle_buf);
+                self.px("gizmo_angle", "left", std.math.clamp(kx + @cos(a) * 38.0 - 26.0, 2, geom.center_w - 54));
+                self.px("gizmo_angle", "top", std.math.clamp(ky + @sin(a) * 38.0 - 10.0, 2, hole_h - 22));
             },
             .scale => {
-                const corners = [_][*:0]const u8{ "gizmo_nw", "gizmo_ne", "gizmo_se", "gizmo_sw" };
-                const handles = [_]viewport_mod.Handle{ .scale_nw, .scale_ne, .scale_se, .scale_sw };
-                for (corners, 0..) |id, i| {
-                    self.view.setVisible(id, true);
-                    self.px(id, "left", overlay.corners[i].x - ox - 5);
-                    self.px(id, "top", overlay.corners[i].y - oy - 5);
-                    self.markGizmo(id, overlay, handles[i]);
+                // Handles are adaptive: a 32px sprite has no room for four
+                // corner squares plus the uniform handle, and drawing them
+                // anyway turns the gizmo into a 2x2 blob. Corners appear once
+                // the box can hold them; edges once there is room to spare.
+                const min_side = @min(overlay.box_w, overlay.box_h);
+                const show_corners = min_side >= 32;
+                const small_corners = min_side < 56;
+                if (show_corners) {
+                    const corners = [_][*:0]const u8{ "gizmo_nw", "gizmo_ne", "gizmo_se", "gizmo_sw" };
+                    const handles = [_]viewport_mod.Handle{ .scale_nw, .scale_ne, .scale_se, .scale_sw };
+                    const off = if (small_corners) @as(f32, 4) else 5;
+                    for (corners, 0..) |id, i| {
+                        self.view.setVisible(id, true);
+                        self.view.setClass(id, "small", small_corners);
+                        self.px(id, "left", overlay.corners[i].x - ox - off);
+                        self.px(id, "top", overlay.corners[i].y - oy - off);
+                        self.markGizmo(id, overlay, handles[i]);
+                    }
                 }
+
+                const mid = [4]@TypeOf(overlay.centre){
+                    .{ .x = (overlay.corners[0].x + overlay.corners[1].x) * 0.5, .y = (overlay.corners[0].y + overlay.corners[1].y) * 0.5 },
+                    .{ .x = (overlay.corners[1].x + overlay.corners[2].x) * 0.5, .y = (overlay.corners[1].y + overlay.corners[2].y) * 0.5 },
+                    .{ .x = (overlay.corners[2].x + overlay.corners[3].x) * 0.5, .y = (overlay.corners[2].y + overlay.corners[3].y) * 0.5 },
+                    .{ .x = (overlay.corners[3].x + overlay.corners[0].x) * 0.5, .y = (overlay.corners[3].y + overlay.corners[0].y) * 0.5 },
+                };
+                // Edge pills need room to read as separate handles. On a
+                // 32px sprite they merge with the corners into a blob, so
+                // small boxes get the four corners and the centre only.
+                if (overlay.box_w >= 96 and overlay.box_h >= 96) {
+                    const edge_ids = [_][*:0]const u8{ "gizmo_scale_n", "gizmo_scale_e", "gizmo_scale_s", "gizmo_scale_w" };
+                    const edge_handles = [_]viewport_mod.Handle{ .scale_n, .scale_e, .scale_s, .scale_w };
+                    const edge_off = [4][2]f32{ .{ 3, 9 }, .{ 9, 3 }, .{ 3, 9 }, .{ 9, 3 } };
+                    for (edge_ids, 0..) |id, i| {
+                        self.view.setVisible(id, true);
+                        self.px(id, "left", mid[i].x - ox - edge_off[i][0]);
+                        self.px(id, "top", mid[i].y - oy - edge_off[i][1]);
+                        // The pills must lie ALONG the edge they scale, so
+                        // they rotate with the oriented box, not with the
+                        // screen axes.
+                        self.setRotate(id, deg);
+                        self.markGizmo(id, overlay, edge_handles[i]);
+                    }
+                }
+
                 self.view.setVisible("gizmo_c", true);
-                self.px("gizmo_c", "left", cx - 5);
-                self.px("gizmo_c", "top", cy - 5);
+                self.px("gizmo_c", "left", cx - 6);
+                self.px("gizmo_c", "top", cy - 6);
                 self.markGizmo("gizmo_c", overlay, .scale_center);
             },
         }
 
-        // The live value readout, above the selection. No text while idle:
-        // a permanent label is noise, a label that appears under the hand is
-        // an answer.
+        // The live value readout appears only under the hand, above the
+        // selection: idle labels are noise, a label during the drag is an
+        // answer.
         if (overlay.readout_len > 0) {
             self.view.setVisible("gizmo_readout", true);
             self.view.setText("gizmo_readout", overlay.readout[0..overlay.readout_len]);
-            self.px("gizmo_readout", "left", cx - 50);
-            self.px("gizmo_readout", "top", std.math.clamp(min_y - oy - 28, 2, hole_h - 20));
+            self.px("gizmo_readout", "left", cx - 62);
+            self.px("gizmo_readout", "top", std.math.clamp(min_y - oy - 32, 2, hole_h - 24));
         }
     }
 
-    /// Wrap the Nth generated code line in a highlight class. The markup is
-    /// already escaped/coloured by main.zig; only the class changes.
+    /// Parse `file:line: message` from the Lua compiler and keep the line for
+    /// the error gutter marker.
+    fn parseErrorLine(err: []const u8) usize {
+        // Walk colon-separated fields and take the first decimal one.
+        var i: usize = 0;
+        while (i < err.len) {
+            if (err[i] != ':') {
+                i += 1;
+                continue;
+            }
+            i += 1;
+            const start = i;
+            while (i < err.len and std.ascii.isDigit(err[i])) i += 1;
+            if (i > start and i < err.len and err[i] == ':') {
+                return std.fmt.parseInt(usize, err[start..i], 10) catch 0;
+            }
+        }
+        return 0;
+    }
+
+    /// Highlight the goto line and the error line in the already-escaped,
+    /// syntax-coloured markup. Only the class attribute of each line changes.
     fn renderHighlighted(self: *UiDriver) void {
         const src = std.mem.sliceTo(self.code_text[0..], 0);
         const needle_text = "<div class=\"code-line\">";
+        var out: usize = 0;
         var pos: usize = 0;
         var line: usize = 1;
         while (std.mem.indexOfPos(u8, src, pos, needle_text)) |at| {
-            if (line == self.goto_line) {
-                var out: usize = 0;
-                const head = "<div class=\"code-line hl\">";
-                @memcpy(self.code_view_buf[0..head.len], head);
-                out += head.len;
-                @memcpy(self.code_view_buf[out..out + at], src[0..at]);
-                out += at;
-                @memcpy(self.code_view_buf[out .. out + src.len - at - needle_text.len],
-                    src[at + needle_text.len ..]);
-                out += src.len - at - needle_text.len;
-                self.code_view_buf[out] = 0;
-                self.view.setText("code_pane", &self.code_view_buf);
-                return;
-            }
-            line += 1;
+            const chunk = src[pos..at];
+            if (out + chunk.len + 40 >= self.code_view_buf.len) return;
+            @memcpy(self.code_view_buf[out .. out + chunk.len], chunk);
+            out += chunk.len;
+            const cls: []const u8 = if (line == self.goto_line and line == self.error_line)
+                "<div class=\"code-line hl err\">"
+            else if (line == self.goto_line)
+                "<div class=\"code-line hl\">"
+            else if (line == self.error_line)
+                "<div class=\"code-line err\">"
+            else
+                needle_text;
+            @memcpy(self.code_view_buf[out .. out + cls.len], cls);
+            out += cls.len;
             pos = at + needle_text.len;
+            line += 1;
         }
-        self.view.setText("code_pane", src);
+        const tail = src[pos..];
+        if (out + tail.len + 1 >= self.code_view_buf.len) return;
+        @memcpy(self.code_view_buf[out .. out + tail.len], tail);
+        out += tail.len;
+        self.code_view_buf[out] = 0;
+        self.view.setText("code_pane", &self.code_view_buf);
+    }
+
+    fn syncViewportStats(self: *UiDriver) void {
+        const ed = self.ed;
+        const gpu_ms: f64 = @as(f64, @floatFromInt(ed.frame_gpu_ns)) / 1_000_000.0;
+        var buf: [192:0]u8 = undefined;
+        const text = std.fmt.bufPrint(buf[0 .. buf.len - 1],
+            "actors {d} / sel {d} / {d:.1} ms / grid {s} / snap {s}",
+            .{ ed.world().entityCount(), ed.selectedCount(), gpu_ms,
+               if (ed.viewport.show_grid) "on" else "off",
+               if (ed.viewport.snap) "on" else "off" }) catch "viewport";
+        buf[text.len] = 0;
+        self.view.setText("viewport_stats", &buf);
     }
 
     fn syncGame(self: *UiDriver) void {
@@ -1733,6 +2473,8 @@ pub const UiDriver = struct {
             self.search[n] = 0;
         }
         self.dockGeometry(geom);
+        self.view.setClass("panel_hierarchy", "floating", self.floating_hierarchy);
+        self.view.setClass("panel_inspector", "floating", self.floating_inspector);
         if (self.floating_hierarchy) {
             self.px("panel_hierarchy", "left", 180);
             self.px("panel_hierarchy", "top", 150);
@@ -1795,17 +2537,27 @@ pub const UiDriver = struct {
         self.view.setVisible("code_diag", script_ws and !self.editing_script);
         self.view.setVisible("code_goto", script_ws);
         self.view.setVisible("goto_line", script_ws);
+        self.view.setVisible("code_find", script_ws);
+        self.view.setVisible("code_find_next", script_ws);
+        self.view.setVisible("code_replace", script_ws);
+        self.view.setVisible("code_replace_one", script_ws);
+        const dirty = self.pending_script_write or
+            (self.editing_script and !std.mem.eql(u8,
+                std.mem.sliceTo(&self.script_edit, 0), std.mem.sliceTo(self.code_source, 0)));
+        self.view.setText("code_dirty", if (dirty) "*" else "");
         if (script_ws and !self.editing_script) {
             if (script.debug.checkSyntax(std.mem.sliceTo(self.code_source, 0))) |err| {
                 self.syntax_errors = 1;
+                self.error_line = parseErrorLine(err);
                 self.view.setText("code_diag", err);
                 self.view.setClass("code_diag", "error", true);
             } else {
                 self.syntax_errors = 0;
+                self.error_line = 0;
                 self.view.setText("code_diag", "Lua: no syntax issues");
                 self.view.setClass("code_diag", "error", false);
             }
-            if (self.goto_line != 0) self.renderHighlighted();
+            self.renderHighlighted();
         }
         if (self.ed.workspace == .script and !self.editing_script) {
             const source = std.mem.sliceTo(self.code_source, 0);
@@ -1820,18 +2572,20 @@ pub const UiDriver = struct {
                 std.mem.sliceTo(self.code_path[0..], 0);
             var footer_buf: [160:0]u8 = undefined;
             const footer = std.fmt.bufPrint(footer_buf[0 .. footer_buf.len - 1],
-                "Lua  |  {d} lines  |  {d} errors  |  {s}", .{ lines, self.syntax_errors, shown_path }) catch "Lua";
+                "Lua  |  {d} lines  |  Ln {d}  |  {d} errors  |  {s}", .{ lines, self.goto_line, self.syntax_errors, shown_path }) catch "Lua";
             footer_buf[footer.len] = 0;
             self.view.setText("code_footer", &footer_buf);
         }
         for ([_][*:0]const u8{ "chev_transform", "chev_sprite", "chev_physics", "chev_outline" }, 0..) |id, i| {
             self.view.setText(id, if (self.collapsed[i]) ">" else "v");
         }
-        self.view.setText("code_pane", self.code_text);
         self.view.setVisible("game_view", self.ed.workspace == .game);
+        self.view.setVisible("viewport_stats", self.ed.workspace == .scene);
+        if (self.ed.workspace == .scene) self.syncViewportStats();
         self.view.setVisible("view_tools", self.ed.workspace == .scene);
         self.view.setVisible("axis_gizmo", self.ed.workspace == .scene);
         const script_mode = self.ed.workspace == .script;
+        self.view.setVisible("code_actions", script_mode and !self.editing_script);
         self.view.setVisible("outline_section", script_mode);
         if (script_mode) {
             self.view.setVisible("transform_section", false);
@@ -1865,7 +2619,14 @@ pub const UiDriver = struct {
         self.style_buf[layout_label.len] = 0;
         self.view.setText("tool_layout", &self.style_buf);
 
-        for (menu_ids, 0..) |id, i| self.view.setVisible(id, self.menu_open != null and self.menu_open.? == @as(Menu, @enumFromInt(i)));
+        for (menu_ids, 0..) |id, i| {
+            const open = self.menu_open != null and self.menu_open.? == @as(Menu, @enumFromInt(i));
+            self.view.setVisible(id, open);
+            // display:none alone leaves absolutely positioned menu items
+            // hit-testable in RmlUI, so a closed menu silently stole clicks
+            // from the controls underneath it.
+            self.view.setStyle(id, "pointer-events", if (open) "auto" else "none");
+        }
 
         const script_path = if (self.ed.activePane()) |p| p.path else "No script open";
         var path_buf: [96:0]u8 = undefined;

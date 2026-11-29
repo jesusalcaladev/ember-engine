@@ -94,9 +94,11 @@
                   border-bottom-width: 1px; border-bottom-color: #202734; }
       .tree-row:hover { background-color: #263040; }
       .tree-row.selected { background-color: #1d4f8c; color: #ffffff; }
-      .tree-toggle { display: inline-block; width: 18px; padding: 0;
-                     background-color: transparent; color: #8a8a8a; }
-      .tree-icon { display: inline-block; width: 15px; color: #dbe7f6;
+      .tree-toggle { display: inline-block; width: 18px; height: 18px; padding: 0;
+                     background-color: #1b1b1b; color: #8a8a8a;
+                     pointer-events: auto; z-index: 1; }
+      .tree-icon { display: inline-block; width: 15px; margin-left: 18px;
+                   color: #dbe7f6;
                    font-size: 10px; text-align: center; background-color: #242424;
                    border-radius: 2px; padding: 1px 0; }
       .tree-name { display: inline-block; flex: 1; }
@@ -135,39 +137,6 @@
                     pointer-events: auto; }
       .view-tools button { background-color: #1e2632; padding: 3px 7px; font-size: 11px; }
       .view-tools button.active { background-color: #1d4f8c; color: #ffffff; }
-      /* ── Scene gizmo ──────────────────────────────────────────────────────
-         One accent (#ffd166) for the selection and red/green for the axes.
-         Handles brighten on hover and go white while the drag is live: the
-         overlay answers the pointer, it does not just follow the selection.
-
-         No box-shadow here, deliberately: the RmlUI/Dawn overlay path drops a
-         shadowed element entirely (the gizmo lines and tips disappeared), so
-         the dark keyline is done with the borders and the accent alone. */
-      .gizmo-layer { display: block; position: absolute; left: 0; top: 0;
-                     width: 100%; height: 100%; pointer-events: none; }
-      .gizmo-box { display: none; position: absolute; border-width: 1px;
-                   border-color: #ffd166; }
-      .gizmo-box.hot { border-color: #ffffff; }
-      .gizmo-box.drag { border-color: #ffffff; }
-      .gizmo-ring { display: none; position: absolute; border-width: 1px;
-                    border-color: #ffd166; }
-      .gizmo-ring.hot { border-color: #ffffff; }
-      .gizmo-ring.drag { border-color: #ffffff; border-width: 2px; }
-      .gizmo-arrow { display: none; position: absolute; width: 14px; height: 14px;
-                     line-height: 13px; text-align: center; font-size: 10px;
-                     background-color: rgba(14,17,23,0.92); border-width: 1px;
-                     border-radius: 3px; }
-      .gizmo-arrow.x { color: #ff8a80; border-color: #c4453f; }
-      .gizmo-arrow.y { color: #8ce99a; border-color: #2f7d47; }
-      .gizmo-arrow.hot { background-color: #ffffff; color: #0e131b; }
-      .gizmo-arrow.drag { background-color: #ffd166; color: #141414; border-color: #ffd166; }
-      .gizmo-center, .gizmo-corner { display: none; position: absolute; }
-      .gizmo-center { width: 10px; height: 10px; border-radius: 5px;
-                      background-color: #ffd166; }
-      .gizmo-corner { width: 10px; height: 10px; border-radius: 1px;
-                      background-color: #ffd166; }
-      .gizmo-center.hot, .gizmo-corner.hot { background-color: #ffffff; }
-      .gizmo-center.drag, .gizmo-corner.drag { background-color: #ffffff; }
       .code-pane { display: none; position: absolute; left: 264px; top: 96px;
                    right: 364px; bottom: 328px; background-color: #0e131b;
                    color: #d6d6d6; padding: 12px; overflow: visible;
@@ -331,34 +300,92 @@
                    align-content: flex-start; padding-left: 12px; }
 
 
-      .gizmo-line { display: none; position: absolute; }
-      .gizmo-line.x { height: 2px; background-color: #e0524c; }
-      .gizmo-line.y { width: 2px; background-color: #4d9d64; }
+      /* ── Scene gizmo ──────────────────────────────────────────────────────
+         Ported from the standalone 2D reference: an orange selection, red and
+         green axes with a black keyline, triangular arrowheads, a 24-tick
+         rotation ring with a degree badge, and square orange/blue handles.
+
+         No box-shadow: the RmlUI/Dawn overlay drops shadowed elements, so
+         every colored piece has a dark twin behind it instead. */
+      .gizmo-layer { display: block; position: absolute; left: 0; top: 0;
+                     width: 100%; height: 100%; pointer-events: none; }
+      .gizmo-box-shadow { display: none; position: absolute; border-width: 1px;
+                          border-color: rgba(3,5,9,0.92); }
+      .gizmo-box { display: none; position: absolute; border-width: 2px;
+                   border-color: #ff9f1c; }
+      .gizmo-box.hot { border-color: #ffffff; }
+      .gizmo-box.drag { border-color: #ffd166;
+                        background-color: rgba(255,159,28,0.05); }
+      .gizmo-ring-shadow { display: none; position: absolute; border-width: 4px;
+                           border-color: rgba(3,5,9,0.8); border-radius: 30px; }
+      .gizmo-ring { display: none; position: absolute; border-width: 2px;
+                    border-color: #ffd166; border-radius: 30px; }
+      .gizmo-ring.hot { border-color: #ffffff; border-width: 3px; }
+      .gizmo-ring.drag { border-color: #ffd166; border-width: 3px; }
+      .gizmo-line-shadow { display: none; position: absolute; height: 7px;
+                           border-radius: 3px; background-color: rgba(3,5,9,0.9);
+                           transform-origin-x: 0px; transform-origin-y: 50%; }
+      .gizmo-line-shadow.hot { background-color: rgba(255,255,255,0.42); }
+      .gizmo-line-shadow.drag { background-color: rgba(255,209,102,0.5); }
+      .gizmo-line { display: none; position: absolute; height: 3px;
+                    border-radius: 1px;
+                    transform-origin-x: 0px; transform-origin-y: 50%; }
+      .gizmo-line.x { background-color: #ff4d6a; }
+      .gizmo-line.y { background-color: #3ee08a; }
       .gizmo-line.hot { background-color: #ffffff; }
-      .gizmo-head { display: none; position: absolute; width: 8px; height: 8px;
-                    border-radius: 1px; }
-      .gizmo-head.x { background-color: #ff6b61; }
-      .gizmo-head.y { background-color: #6edc85; }
-      .gizmo-head.hot { background-color: #ffffff; }
-      .gizmo-head.drag { background-color: #ffffff; }
-      .gizmo-bracket { display: none; position: absolute; width: 12px; height: 12px; }
-      .gizmo-bracket.nw { border-top-width: 2px; border-left-width: 2px; border-color: #ffd166; }
-      .gizmo-bracket.ne { border-top-width: 2px; border-right-width: 2px; border-color: #ffd166; }
-      .gizmo-bracket.se { border-bottom-width: 2px; border-right-width: 2px; border-color: #ffd166; }
-      .gizmo-bracket.sw { border-bottom-width: 2px; border-left-width: 2px; border-color: #ffd166; }
-      .gizmo-bracket.hot { border-color: #ffffff; }
-      .gizmo-tick { display: none; position: absolute; width: 2px; height: 2px;
-                    background-color: #ffd166; border-radius: 1px; }
-      .gizmo-knob { display: none; position: absolute; width: 10px; height: 10px;
-                    border-radius: 5px; background-color: #ffd166;
-                    border-width: 2px; border-color: #10141a; }
-      .gizmo-knob.hot { background-color: #ffffff; }
-      .gizmo-knob.drag { background-color: #ffd166; border-color: #ffffff; }
-      .gizmo-readout { display: none; position: absolute; width: 100px; height: 18px;
-                       line-height: 17px; text-align: center; font-size: 10px;
-                       color: #ffe6a8; background-color: rgba(14,17,23,0.94);
-                       border-width: 1px; border-color: #4a3f22; border-radius: 3px; }
-      .gizmo-cross { display: none; position: absolute; width: 12px; height: 12px; }
+      .gizmo-line.drag { background-color: #ffd166; }
+      .gizmo-head, .gizmo-head-shadow { display: none; position: absolute;
+                    transform-origin-x: 50%; transform-origin-y: 50%; }
+      .gizmo-head { width: 20px; height: 20px; }
+      .gizmo-head-shadow { width: 26px; height: 26px; }
+      .gizmo-head img { width: 20px; height: 20px; image-color: #ff4d6a; }
+      .gizmo-head.x img { image-color: #ff4d6a; }
+      .gizmo-head.y img { image-color: #3ee08a; }
+      .gizmo-head.hot img { image-color: #ffffff; }
+      .gizmo-head.drag img { image-color: #ffd166; }
+      .gizmo-head-shadow img { width: 26px; height: 26px;
+                               image-color: #030509; }
+      .gizmo-center, .gizmo-corner { display: none; position: absolute; }
+      .gizmo-center { width: 12px; height: 12px; border-radius: 6px;
+                      background-color: #5cc8ff; border-width: 2px;
+                      border-color: #0b0f14; }
+      .gizmo-corner { width: 10px; height: 10px; border-radius: 2px;
+                      background-color: #ff9f1c; border-width: 2px;
+                      border-color: #0b0f14; }
+      .gizmo-corner.small { width: 8px; height: 8px; border-width: 1px;
+                            border-color: #0b0f14; }
+      .gizmo-center.hot, .gizmo-corner.hot { background-color: #ffffff; }
+      .gizmo-center.drag, .gizmo-corner.drag { background-color: #ffd166;
+                                               border-color: #fff0c2; }
+      .gizmo-edge { display: none; position: absolute; background-color: #ff9f1c;
+                    border-width: 2px; border-color: #0b0f14; border-radius: 3px; }
+      .gizmo-edge.x { width: 18px; height: 7px; }
+      .gizmo-edge.y { width: 7px; height: 18px; }
+      .gizmo-edge.hot { background-color: #ffffff; }
+      .gizmo-edge.drag { background-color: #ffd166; border-color: #fff0c2; }
+      .gizmo-tick { display: none; position: absolute; width: 2px; height: 7px;
+                    background-color: #7d828b;
+                    transform-origin-x: 50%; transform-origin-y: 50%; }
+      .gizmo-tick.major { height: 11px; background-color: #d9dce1; }
+      .gizmo-leader { display: none; position: absolute; height: 1px;
+                      background-color: rgba(255,209,102,0.32);
+                      transform-origin-x: 0px; transform-origin-y: 50%; }
+      .gizmo-knob { display: none; position: absolute; width: 14px; height: 14px;
+                    border-radius: 7px; background-color: #ffffff;
+                    border-width: 2px; border-color: #0b0f14; }
+      .gizmo-knob.hot { background-color: #ffd166; }
+      .gizmo-knob.drag { background-color: #ffd166; border-color: #fff0c2; }
+      .gizmo-angle { display: none; position: absolute; width: 52px; height: 20px;
+                     line-height: 19px; text-align: center; font-size: 11px;
+                     font-weight: bold; color: #ffffff;
+                     background-color: #0a1018; border-width: 1px;
+                     border-color: #2a3542; border-radius: 4px; }
+      .gizmo-readout { display: none; position: absolute; width: 124px; height: 22px;
+                       line-height: 21px; text-align: center; font-size: 11px;
+                       font-weight: bold; letter-spacing: 0.2px;
+                       color: #ffffff; background-color: rgba(10,16,24,0.97);
+                       border-width: 1px; border-color: #2a3542;
+                       border-radius: 4px; }
 
 
       .ico { display: inline-block; width: 12px; height: 12px; margin-right: 3px; }
@@ -388,9 +415,10 @@
 
 
       .code-actions { display: flex; flex-direction: row; align-items: center;
-                      position: absolute; left: 450px; top: 68px;
-                      width: 190px; height: 30px; padding: 2px; pointer-events: auto; }
-      .code-actions button { padding: 3px 5px; margin-right: 2px; width: 28px; }
+                      position: absolute; left: 450px; top: 100px; z-index: 25;
+                      width: 390px; height: 30px; padding: 2px; pointer-events: auto; }
+      .code-actions button { padding: 3px 5px; margin-right: 2px; width: 26px; }
+      .code-actions input { width: 72px; margin-right: 3px; }
 
 
       .code-diag { display: none; position: absolute; left: 264px; right: 364px;
@@ -483,6 +511,40 @@
       .debug-state.halted { color: #d9a441; }
       .debug-section { display: block; padding: 3px 9px; background-color: #202020;
                        color: #8a8a8a; font-size: 10px; letter-spacing: 0.6px; }
+
+
+      /* Code editor: gutter, current/error line, find/replace, dirty dot. */
+      .code-line .ln { display: inline-block; width: 34px; text-align: right;
+                       padding-right: 8px; margin-right: 8px; color: #6e6e6e;
+                       border-right-width: 1px; border-right-color: #2a2a2a; }
+      .code-line.hl { background-color: #2c3d56; }
+      .code-line.err { background-color: #3a2426; }
+      .code-line.err .ln { color: #e05a5a; }
+      .code-dirty { display: inline-block; color: #d9a441; font-size: 12px;
+                    margin-left: 4px; }
+
+
+      .viewport-stats { display: block; position: absolute; left: 10px; top: 50px;
+                        width: 340px; height: 18px; white-space: nowrap;
+                        background-color: rgba(18,18,18,0.82); color: #9a9a9a;
+                        font-size: 10px; padding: 3px 8px;
+                        border-left-width: 2px; border-left-color: #2f8fff;
+                        pointer-events: none; }
+
+
+      .generated-rows { display: block; }
+      .gen-input { width: 72px; height: 20px; }
+
+
+      .context-menu { display: none; position: absolute; left: 20px; top: 180px;
+                      width: 150px; z-index: 40; }
+
+
+      .float-tip { display: none; position: absolute; left: 0; top: 0;
+                   width: 190px; padding: 6px 8px; background-color: #202020;
+                   color: #d6d6d6; font-size: 11px; border-width: 1px;
+                   border-color: #454545; z-index: 60; pointer-events: none; }
+      .dock-tab.drag-source { background-color: #1d4f8c; color: #ffffff; }
 
     </style>
   </head>
@@ -583,7 +645,7 @@
         </span>
         <span class="toolbar-sep"></span>
         <button id="tool_grid" class="tool active"><img src="assets/icons/grid.png" class="ico"/>Grid</button>
-        <button id="tool_snap" class="tool active"><img src="assets/icons/check.png" class="ico"/>Snap</button>
+        <button id="tool_snap" class="tool active"><img src="assets/icons/magnet.png" class="ico"/>Snap</button>
         <button id="tool_space" class="tool">Global</button>
         <span class="toolbar-sep"></span>
         <button id="tool_play" class="play"><img src="assets/icons/player-play.png" class="ico"/>Play</button>
@@ -595,9 +657,9 @@
       </div>
 
       <div id="main_tabs" class="main-tabs">
-        <button id="tab_scene" class="view-tab active">Scene</button>
-        <button id="tab_game" class="view-tab">Game</button>
-        <button id="tab_script" class="view-tab">Script</button>
+        <button id="tab_scene" class="view-tab active"><img src="assets/icons/scene.png" class="ico-sm"/>Scene</button>
+        <button id="tab_game" class="view-tab"><img src="assets/icons/player-play.png" class="ico-sm"/>Game</button>
+        <button id="tab_script" class="view-tab"><img src="assets/icons/file-code.png" class="ico-sm"/>Script</button>
         <span id="script_path" class="tab-label">No script open</span>
       </div>
 
@@ -613,6 +675,12 @@
         </div>
         <div class="panel-body">
           <input type="text" id="hierarchy_search" class="search" placeholder="Search" />
+          <div id="hierarchy_context" class="dropdown context-menu">
+            <button id="ctx_focus" class="dropdown-item">Focus</button>
+            <button id="ctx_rename" class="dropdown-item">Rename (F2)</button>
+            <button id="ctx_delete" class="dropdown-item">Delete</button>
+            <button id="ctx_close" class="dropdown-item">Close</button>
+          </div>
           <div class="tree-head"><span class="th-name">Name</span><span class="th-type">Type</span></div>
           <div class="tree-filters">
             <button id="outliner_all" class="active">All</button>
@@ -1013,29 +1081,56 @@
       <div id="viewport_hole" class="viewport-hole">
         <span class="viewport-crumb">SampleScene / Main Camera</span>
         <span class="viewport-shading">Shaded</span>
+        <span id="viewport_stats" class="viewport-stats"></span>
         <div id="gizmo_layer" class="gizmo-layer">
+        <div id="gizmo_box_shadow" class="gizmo-box-shadow"></div>
         <div id="gizmo_box" class="gizmo-box"></div>
+        <div id="gizmo_ring_shadow" class="gizmo-ring-shadow"></div>
         <div id="gizmo_ring" class="gizmo-ring"></div>
-        <div id="gizmo_x" class="gizmo-arrow x">X</div>
-        <div id="gizmo_y" class="gizmo-arrow y">Y</div>
-        <div id="gizmo_c" class="gizmo-center"></div>
+        <div id="gizmo_leader" class="gizmo-leader"></div>
+        <div id="gizmo_tick_0" class="gizmo-tick major"></div>
+        <div id="gizmo_tick_1" class="gizmo-tick"></div>
+        <div id="gizmo_tick_2" class="gizmo-tick"></div>
+        <div id="gizmo_tick_3" class="gizmo-tick"></div>
+        <div id="gizmo_tick_4" class="gizmo-tick"></div>
+        <div id="gizmo_tick_5" class="gizmo-tick"></div>
+        <div id="gizmo_tick_6" class="gizmo-tick major"></div>
+        <div id="gizmo_tick_7" class="gizmo-tick"></div>
+        <div id="gizmo_tick_8" class="gizmo-tick"></div>
+        <div id="gizmo_tick_9" class="gizmo-tick"></div>
+        <div id="gizmo_tick_10" class="gizmo-tick"></div>
+        <div id="gizmo_tick_11" class="gizmo-tick"></div>
+        <div id="gizmo_tick_12" class="gizmo-tick major"></div>
+        <div id="gizmo_tick_13" class="gizmo-tick"></div>
+        <div id="gizmo_tick_14" class="gizmo-tick"></div>
+        <div id="gizmo_tick_15" class="gizmo-tick"></div>
+        <div id="gizmo_tick_16" class="gizmo-tick"></div>
+        <div id="gizmo_tick_17" class="gizmo-tick"></div>
+        <div id="gizmo_tick_18" class="gizmo-tick major"></div>
+        <div id="gizmo_tick_19" class="gizmo-tick"></div>
+        <div id="gizmo_tick_20" class="gizmo-tick"></div>
+        <div id="gizmo_tick_21" class="gizmo-tick"></div>
+        <div id="gizmo_tick_22" class="gizmo-tick"></div>
+        <div id="gizmo_tick_23" class="gizmo-tick"></div>
+        <div id="gizmo_knob" class="gizmo-knob"></div>
+        <div id="gizmo_angle" class="gizmo-angle"></div>
         <div id="gizmo_nw" class="gizmo-corner"></div>
         <div id="gizmo_ne" class="gizmo-corner"></div>
         <div id="gizmo_se" class="gizmo-corner"></div>
         <div id="gizmo_sw" class="gizmo-corner"></div>
+        <div id="gizmo_scale_n" class="gizmo-edge x"></div>
+        <div id="gizmo_scale_e" class="gizmo-edge y"></div>
+        <div id="gizmo_scale_s" class="gizmo-edge x"></div>
+        <div id="gizmo_scale_w" class="gizmo-edge y"></div>
+        <div id="gizmo_line_x_shadow" class="gizmo-line-shadow"></div>
+        <div id="gizmo_line_y_shadow" class="gizmo-line-shadow"></div>
         <div id="gizmo_line_x" class="gizmo-line x"></div>
         <div id="gizmo_line_y" class="gizmo-line y"></div>
-        <div id="gizmo_head_x" class="gizmo-head x"></div>
-        <div id="gizmo_head_y" class="gizmo-head y"></div>
-        <div id="gizmo_bracket_nw" class="gizmo-bracket nw"></div>
-        <div id="gizmo_bracket_ne" class="gizmo-bracket ne"></div>
-        <div id="gizmo_bracket_se" class="gizmo-bracket se"></div>
-        <div id="gizmo_bracket_sw" class="gizmo-bracket sw"></div>
-        <div id="gizmo_tick_0" class="gizmo-tick"></div>
-        <div id="gizmo_tick_1" class="gizmo-tick"></div>
-        <div id="gizmo_tick_2" class="gizmo-tick"></div>
-        <div id="gizmo_tick_3" class="gizmo-tick"></div>
-        <div id="gizmo_knob" class="gizmo-knob"></div>
+        <div id="gizmo_head_x_shadow" class="gizmo-head-shadow"><img src="assets/icons/gizmo-arrow.png"/></div>
+        <div id="gizmo_head_y_shadow" class="gizmo-head-shadow"><img src="assets/icons/gizmo-arrow.png"/></div>
+        <div id="gizmo_head_x" class="gizmo-head x"><img src="assets/icons/gizmo-arrow.png"/></div>
+        <div id="gizmo_head_y" class="gizmo-head y"><img src="assets/icons/gizmo-arrow.png"/></div>
+        <div id="gizmo_c" class="gizmo-center"></div>
         <div id="gizmo_readout" class="gizmo-readout"></div>
         </div>
         <div id="view_tools" class="view-tools">
@@ -1064,6 +1159,11 @@
         <button id="code_reload"><img src="assets/icons/refresh.png" class="ico-sm"/></button>
         <input type="text" id="goto_line" value="1" />
         <button id="code_goto"><img src="assets/icons/focus.png" class="ico-sm"/></button>
+        <input type="text" id="code_find" value="" />
+        <button id="code_find_next"><img src="assets/icons/search.png" class="ico-sm"/></button>
+        <input type="text" id="code_replace" value="" />
+        <button id="code_replace_one"><img src="assets/icons/refresh.png" class="ico-sm"/></button>
+        <span id="code_dirty" class="code-dirty"></span>
       </div>
       <div id="code_pane" class="code-pane"></div>
       <textarea id="code_editor" class="code-editor" rows="20" cols="60"></textarea>
@@ -1075,7 +1175,7 @@
           <span class="panel-tools"><button id="inspector_float">Float</button><button id="inspector_lock">Unlock</button></span>
         </div>
         <div class="inspector-head">
-          <span class="node-icon"></span>
+          <img src="assets/icons/cube.png" class="title-ico"/>
           <span id="inspector_name" class="inspector-title">No selection</span>
           <span id="inspector_type" class="type-badge">Node2D</span>
           <span id="inspector_multi" class="type-badge multi">1 object</span>
@@ -1105,6 +1205,7 @@
               <span class="axis x">X</span><input type="text" id="insp_sx" value="1" />
               <span class="axis y">Y</span><input type="text" id="insp_sy" value="1" />
             </div>
+            <div id="generated_transform" class="generated-rows"></div>
           </div>
           <div id="physics_section" class="section physics">
             <div id="head_physics" class="section-head"><span id="chev_physics" class="chev">v</span><img src="assets/icons/layers.png" class="ico-sm"/>Physics</div>
@@ -1123,6 +1224,7 @@
             <div id="row_insp_f12" class="prop-row"><span class="prop-name">Sensor</span><button id="toggle_f12" class="toggle">off</button><input type="text" id="insp_f12" class="hidden-value" value="0" /></div>
             <div id="row_insp_f13" class="prop-row"><span class="prop-name">Friction</span><input type="text" id="insp_f13" value="0.3" /></div>
             <div id="row_insp_f14" class="prop-row"><span class="prop-name">Density</span><input type="text" id="insp_f14" value="1" /></div>
+            <div id="generated_physics" class="generated-rows"></div>
           </div>
           <div id="sprite_section" class="section sprite">
             <div id="head_sprite" class="section-head"><span id="chev_sprite" class="chev">v</span><img src="assets/icons/camera.png" class="ico-sm"/>Sprite Renderer</div>
@@ -1134,9 +1236,10 @@
             <div id="row_sprite_layer" class="prop-row"><span class="prop-name">Layer</span><input type="text" id="insp_sprite_layer" value="0" /></div>
             <div id="row_sprite_order" class="prop-row"><span class="prop-name">Order</span><input type="text" id="insp_sprite_order" value="0" /></div>
             <div id="row_sprite_shape" class="prop-row"><span class="prop-name">Shape</span><span id="inspector_shape" class="muted">quad</span></div>
+            <div id="generated_sprite" class="generated-rows"></div>
           </div>
           <div id="outline_section" class="section script">
-            <div id="head_outline" class="section-head"><span id="chev_outline" class="chev">v</span><img src="assets/icons/file.png" class="ico-sm"/>Script Outline</div>
+            <div id="head_outline" class="section-head"><span id="chev_outline" class="chev">v</span><img src="assets/icons/file-code.png" class="ico-sm"/>Script Outline</div>
             <div id="outline_row_0" class="outline-row"></div>
             <div id="outline_row_1" class="outline-row"></div>
             <div id="outline_row_2" class="outline-row"></div>
@@ -1156,11 +1259,12 @@
       </div>
 
       <div id="bottom_dock" class="panel bottom">
-        <div class="dock-tabs">
+        <div id="dock_tabs" class="dock-tabs">
           <button id="dock_project" class="dock-tab active">Project</button>
           <button id="dock_console" class="dock-tab"><img src="assets/icons/panel-console.png" class="ico"/>Console</button>
-          <button id="dock_debug" class="dock-tab"><img src="assets/icons/info-circle.png" class="ico"/>Debug</button>
+          <button id="dock_debug" class="dock-tab"><img src="assets/icons/bug.png" class="ico"/>Debug</button>
           <button id="console_clear" class="dock-tab">Clear</button>
+          <button id="dock_reorder" class="hidden-value">Reorder</button>
         </div>
         <div id="dock_path" class="dock-path">Assets / <span id="dock_folder" class="here">scripts</span></div>
         <div id="project_view" class="content">
@@ -1334,6 +1438,7 @@
         </div>
       </div>
 
+      <div id="float_tip" class="float-tip"></div>
       <div id="status_bar" class="status">ready</div>
     </div>
 

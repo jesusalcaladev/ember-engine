@@ -265,6 +265,11 @@ pub const CURSOR_DISABLED: c_int = 0x00034003;
 /// the editor needs: ImGui has no platform cursor backend here, so the OS
 /// cursor is the ONLY cursor and losing it means losing the pointer.
 pub const ARROW_CURSOR: c_int = 0x00036001;
+pub const IBEAM_CURSOR: c_int = 0x00036002;
+pub const CROSSHAIR_CURSOR: c_int = 0x00036003;
+pub const HAND_CURSOR: c_int = 0x00036004;
+pub const HRESIZE_CURSOR: c_int = 0x00036005;
+pub const VRESIZE_CURSOR: c_int = 0x00036006;
 pub const GLFWcursor = opaque {};
 pub extern fn glfwCreateStandardCursor(shape: c_int) ?*GLFWcursor;
 pub extern fn glfwSetCursor(window: *GLFWwindow, cursor: ?*GLFWcursor) void;

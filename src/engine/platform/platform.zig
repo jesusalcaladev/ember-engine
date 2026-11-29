@@ -231,6 +231,11 @@ pub const Input = struct {
     }
 };
 
+/// Standard OS cursors the editor uses for scene gestures. GLFW has no
+/// diagonal-resize cursor, so scale corners use the crosshair instead of a
+/// cursor that promises the wrong axis.
+pub const CursorShape = enum { arrow, crosshair, hand, resize_h, resize_v };
+
 pub const Window = struct {
     handle: *glfw.GLFWwindow,
     input: Input = .{},
@@ -246,7 +251,8 @@ pub const Window = struct {
     /// the shape up to the platform: under XWayland a focus cycle can end with
     /// no cursor assigned at all, and the pointer appears to vanish. Owning the
     /// object makes "visible arrow" a state we set, not a default we assume.
-    arrow_cursor: ?*glfw.GLFWcursor = null,
+    cursors: [5]?*glfw.GLFWcursor = .{ null, null, null, null, null },
+    cursor_shape: CursorShape = .arrow,
 
     pub fn create(desc: WindowDesc) !Window {
         glfw.glfwWindowHint(glfw.CLIENT_API, glfw.NO_API);
@@ -293,15 +299,33 @@ pub const Window = struct {
         return self;
     }
 
-    /// Re-assert a visible arrow. Called on create, on focus and on enter —
+    /// Re-assert a visible cursor. Called on create, on focus and on enter —
     /// the three moments a window manager can drop the cursor — and safe to
     /// call any time (GLFW treats a repeated assignment as a no-op).
     pub fn showCursor(self: *Window) void {
-        if (self.arrow_cursor == null) {
-            self.arrow_cursor = glfw.glfwCreateStandardCursor(glfw.ARROW_CURSOR);
-        }
+        self.setCursor(.arrow);
         glfw.glfwSetInputMode(self.handle, glfw.CURSOR, glfw.CURSOR_NORMAL);
-        glfw.glfwSetCursor(self.handle, self.arrow_cursor);
+    }
+
+    /// Switch the OS pointer shape. Cursors are created on first use and kept
+    /// for the window's lifetime: switching is one `glfwSetCursor` call, not
+    /// an allocation, and the scene can change shape every frame.
+    pub fn setCursor(self: *Window, shape: CursorShape) void {
+        if (self.cursor_shape == shape and self.cursors[@intFromEnum(shape)] != null) return;
+        const idx = @intFromEnum(shape);
+        if (self.cursors[idx] == null) {
+            const glfw_shape: c_int = switch (shape) {
+                .arrow => glfw.ARROW_CURSOR,
+                .crosshair => glfw.CROSSHAIR_CURSOR,
+                .hand => glfw.HAND_CURSOR,
+                .resize_h => glfw.HRESIZE_CURSOR,
+                .resize_v => glfw.VRESIZE_CURSOR,
+            };
+            self.cursors[idx] = glfw.glfwCreateStandardCursor(glfw_shape);
+        }
+        self.cursor_shape = shape;
+        glfw.glfwSetInputMode(self.handle, glfw.CURSOR, glfw.CURSOR_NORMAL);
+        glfw.glfwSetCursor(self.handle, self.cursors[idx]);
     }
 
     /// Runtime-mutable window state, driven by `project.config [display]`.
@@ -349,8 +373,10 @@ pub const Window = struct {
         // GLFW owns no cursor for us: the object belongs to this window, and
         // destroying it after the window is still valid (it is a separate X
         // resource), so release both explicitly.
-        if (self.arrow_cursor) |cursor| glfw.glfwDestroyCursor(cursor);
-        self.arrow_cursor = null;
+        for (&self.cursors) |*cursor| {
+            if (cursor.*) |c| glfw.glfwDestroyCursor(c);
+            cursor.* = null;
+        }
         glfw.glfwDestroyWindow(self.handle);
     }
 
@@ -362,6 +388,22 @@ pub const Window = struct {
         glfw.glfwPollEvents();
         self.input.pollJoystick();
         self.syncMods();
+    }
+
+    /// Test-only entry into the REAL cursor callback (DPI conversion included).
+    pub fn syntheticCursor(self: *Window, logical_x: f64, logical_y: f64) void {
+        cursorPosCallback(self.handle, logical_x, logical_y);
+    }
+
+    /// Test-only entry into the REAL mouse-button callback.
+    pub fn syntheticButton(self: *Window, button: c_int, down: bool) void {
+        mouseButtonCallback(self.handle, button, if (down) glfw.PRESS else glfw.RELEASE, 0);
+    }
+
+    /// Resize through GLFW and pump events so the size callbacks really fire.
+    pub fn syntheticResize(self: *Window, width: u32, height: u32) void {
+        glfw.glfwSetWindowSize(self.handle, @intCast(width), @intCast(height));
+        self.poll();
     }
 
     pub fn framebufferSize(self: *const Window) struct { w: u32, h: u32 } {
@@ -616,4 +658,22 @@ test "WindowDesc defaults keep the original window size" {
     try std.testing.expectEqual(@as(u32, 1280), desc.width);
     try std.testing.expectEqual(@as(u32, 720), desc.height);
     try std.testing.expectEqual(true, desc.resizable);
+}
+
+test "typed text drops overflow and invalid codepoints without corrupting the buffer" {
+    var text = TextInput{};
+    text.appendCodepoint('A');
+    text.appendCodepoint(0xD800); // lone surrogate
+    text.appendCodepoint(0x110000); // beyond Unicode
+    try std.testing.expectEqualStrings("A", text.slice());
+
+    var too_long: [4096]u8 = undefined;
+    @memset(&too_long, 'x');
+    text.push(&too_long); // 1 + 4096 > capacity
+    try std.testing.expectEqual(@as(u32, 1), text.dropped);
+    try std.testing.expectEqual(@as(usize, 1), text.len);
+
+    text.clear();
+    try std.testing.expectEqual(@as(usize, 0), text.len);
+    try std.testing.expectEqual(@as(u32, 0), text.dropped);
 }

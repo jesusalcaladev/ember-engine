@@ -127,6 +127,21 @@ public:
         return 0;
     }
 
+    /* RmlUI applies CSS transforms through the render interface, not in the
+     * geometry it compiles: a backend that does not override SetTransform
+     * silently draws every transformed element unrotated. That is exactly
+     * what the gizmo box and its arrows did before this override existed. */
+    void SetTransform(const Rml::Matrix4f* transform) override
+    {
+        if (transform) {
+            transform_ = *transform;
+            has_transform_ = true;
+        } else {
+            transform_ = Rml::Matrix4f::Identity();
+            has_transform_ = false;
+        }
+    }
+
     void RenderGeometry(Rml::CompiledGeometryHandle geometry,
                         Rml::Vector2f translation,
                         Rml::TextureHandle texture) override
@@ -151,8 +166,19 @@ public:
             if (idx < 0 || static_cast<size_t>(idx) >= geo.vertices.size()) continue;
             const auto& v = geo.vertices[static_cast<size_t>(idx)];
             EmberUiVertex out{};
-            out.x = v.position.x + translation.x;
-            out.y = v.position.y + translation.y;
+            /* Translation first, then the matrix: the order RmlUI's own
+             * backends use (`_transform * vec4(position + _translate, ...)`). */
+            float px = v.position.x + translation.x;
+            float py = v.position.y + translation.y;
+            if (has_transform_)
+            {
+                const Rml::Vector4f p = transform_ * Rml::Vector4f(px, py, 0.0f, 1.0f);
+                const float w = (p.w != 0.0f) ? p.w : 1.0f;
+                px = p.x / w;
+                py = p.y / w;
+            }
+            out.x = px;
+            out.y = py;
             out.r = v.colour.red; out.g = v.colour.green;
             out.b = v.colour.blue; out.a = v.colour.alpha;
             out.u = v.tex_coord.x; out.v = v.tex_coord.y;
@@ -310,6 +336,8 @@ private:
     uint64_t draws_total_ = 0;
     bool scissor_enabled_ = false;
     Rml::Rectanglei scissor_{};
+    Rml::Matrix4f transform_ = Rml::Matrix4f::Identity();
+    bool has_transform_ = false;
     EmberUiContext* active_ = nullptr;
 };
 
@@ -450,6 +478,12 @@ int ember_rmlui_append(EmberUiContext* /*ctx*/, EmberUiDocId /*doc*/,
     auto* p = reinterpret_cast<EmberUiElement*>(parent);
     auto* c = reinterpret_cast<EmberUiElement*>(child);
     if (!p->element || !c->element) return 0;
+    if (!c->owned) {
+        // Existing document element: detach it from its current parent so the
+        // ElementPtr can be transferred (used for dock-tab reordering).
+        if (Rml::Element* old_parent = c->element->GetParentNode())
+            c->owned = old_parent->RemoveChild(c->element);
+    }
     if (c->owned) {
         p->element->AppendChild(std::move(c->owned));
         c->owned.reset();
@@ -479,6 +513,13 @@ int ember_rmlui_set_attr(EmberUiContext* /*ctx*/, EmberUiDocId /*doc*/,
     if (!box->element) return 0;
     box->element->SetAttribute(name, value);
     return 1;
+}
+
+const char* ember_rmlui_element_at(EmberUiContext* ctx, int x, int y)
+{
+    if (!ctx || !ctx->context) return "";
+    Rml::Element* el = ctx->context->GetElementAtPoint(Rml::Vector2f((float)x, (float)y));
+    return el ? el->GetId().c_str() : "";
 }
 
 EmberUiElementId ember_rmlui_element(EmberUiContext* /*ctx*/, EmberUiDocId doc,

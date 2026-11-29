@@ -40,7 +40,7 @@
 //! last frame said the pointer was over empty scene, never over a dock or a
 //! floating tool.
 //!
-//! ## Why the gizmo is drawn with ImGui and not with the 2D batcher
+//! ## Why the gizmo is drawn with RmlUI and not with the 2D batcher
 //!
 //! The selection outline, arrows and ring are DOM elements positioned from
 //! `overlayGeometry()` each frame. Hit tests consume the SAME geometry, so the
@@ -104,9 +104,20 @@ pub const Handle = enum {
     scale_ne,
     scale_se,
     scale_sw,
+    /// The edge handles, one per side: a single-axis scale that keeps the
+    /// opposite edge anchored.
+    scale_n,
+    scale_e,
+    scale_s,
+    scale_w,
     /// The centre handle: a uniform scale.
     scale_center,
 };
+
+/// What the OS pointer should look like over the scene. The platform maps
+/// these to the standard GLFW cursors; the viewport only says what the
+/// gesture under the pointer IS.
+pub const CursorHint = enum { arrow, move, axis_x, axis_y, rotate, scale };
 
 const min_zoom: f32 = 0.1;
 const max_zoom: f32 = 12.0;
@@ -133,9 +144,9 @@ const grid_max_px: f32 = 96.0;
 /// Handle hit radius, in screen pixels.
 const handle_hit_px: f32 = 11.0;
 /// How long the move arrows are, in screen pixels.
-const arrow_len: f32 = 74.0;
+const arrow_len: f32 = 86.0;
 /// How far the rotation ring sits outside the box, in screen pixels.
-const ring_pad: f32 = 20.0;
+const ring_pad: f32 = 32.0;
 /// The rotation snap step, in radians (15°, Godot's default).
 const rotate_snap: f32 = std.math.pi / 12.0;
 
@@ -153,11 +164,11 @@ const grid_layer: u16 = 0;
 /// Alpha stays low on purpose: a grid you notice is a grid you are reading
 /// instead of the scene. The COLOR carries the hierarchy now, not thickness —
 /// every line is one screen pixel wide no matter how far you zoom.
-const col_grid_minor = [4]u8{ 110, 110, 110, 7 };
-const col_grid_major = [4]u8{ 130, 130, 130, 15 };
-const col_grid_emphasis = [4]u8{ 155, 155, 155, 28 };
-const col_axis_x = [4]u8{ 232, 86, 86, 74 };
-const col_axis_y = [4]u8{ 96, 220, 128, 74 };
+const col_grid_minor = [4]u8{ 26, 36, 50, 18 };
+const col_grid_major = [4]u8{ 34, 46, 64, 30 };
+const col_grid_emphasis = [4]u8{ 46, 62, 84, 46 };
+const col_axis_x = [4]u8{ 255, 77, 106, 84 };
+const col_axis_y = [4]u8{ 62, 224, 138, 84 };
 
 /// The rectangle of the editor window the scene is drawn in.
 pub const Region = struct {
@@ -187,7 +198,11 @@ const Box = struct {
     corners: [4]Vec2,
     /// The pivot, in screen space.
     centre: Vec2,
-    /// The tips of the two move arrows, in screen space.
+    /// The base (the pivot) and tip of the two move arrows, in screen space.
+    /// The shaft runs base→tip, radiating from the pivot like the reference
+    /// 2D gizmo: the selection box already says where the sprite ends.
+    x_base: Vec2,
+    y_base: Vec2,
     x_tip: Vec2,
     y_tip: Vec2,
     /// The rotation ring's radius, in screen pixels.
@@ -255,6 +270,11 @@ pub const Viewport = struct {
     grab_mouse: Vec2 = .{},
     /// The angle around the pivot at the grab (the rotation drag's zero).
     grab_angle: f32 = 0,
+    /// The pointer angle last frame and the accumulated rotation since the
+    /// grab. Accumulating frame deltas is what lets a drag cross the ±π seam
+    /// continuously instead of wrapping back inside a half turn.
+    last_angle: f32 = 0,
+    turn_accum: f32 = 0,
     /// The distance from the pivot at the grab (the uniform scale's zero).
     grab_radius: f32 = 0,
     /// Write-only flag for main: a completed drag means collider hosts moved
@@ -572,6 +592,55 @@ pub const Viewport = struct {
         vp.grab_entity = null;
     }
 
+    /// What the pointer is about to do. The shell maps this to an OS cursor,
+    /// so the hand tells the user the same thing the highlight does.
+    pub fn cursorHint(vp: *const Viewport) CursorHint {
+        const h: Handle = if (vp.grabbed != .none)
+            vp.grabbed
+        else if (vp.hover) |hover| switch (hover) {
+            .handle => |handle| handle,
+            else => .none,
+        } else .none;
+        return switch (h) {
+            .body => .move,
+            .move_x => .axis_x,
+            .move_y => .axis_y,
+            .scale_e, .scale_w => .axis_x,
+            .scale_n, .scale_s => .axis_y,
+            .rotate => .rotate,
+            .scale_nw, .scale_ne, .scale_se, .scale_sw, .scale_center => .scale,
+            .none => .arrow,
+        };
+    }
+
+    /// Escape during a gesture: a drag is rolled back to its grab snapshot, a
+    /// marquee is simply dropped. Returns true when there was something to
+    /// cancel, so the shortcut does not also close a menu behind the drag.
+    pub fn cancelGesture(vp: *Viewport, ed: *Editor) bool {
+        if (vp.marquee_active) {
+            vp.marquee_active = false;
+            return true;
+        }
+        if (vp.grabbed == .none) return false;
+        if (vp.grab_entity) |e| {
+            if (ed.world().isAlive(e)) {
+                if (ed.world().get(e, ecs.components.Transform)) |current| {
+                    var t = current;
+                    t.position = vp.grabbed_pos;
+                    t.rotation = vp.grabbed_rot;
+                    t.scale = vp.grabbed_scale;
+                    t.prev_position = t.position;
+                    t.prev_rotation = t.rotation;
+                    t.prev_scale = t.scale;
+                    ed.queueSet(e, ecs.components.Transform, t.*);
+                }
+            }
+        }
+        vp.releaseGrab();
+        vp.edited_this_frame = true;
+        return true;
+    }
+
     fn refreshHover(vp: *Viewport, ed: *Editor, mouse: Vec2, mouse_w: Vec2) void {
         vp.hover = .none;
 
@@ -693,6 +762,8 @@ pub const Viewport = struct {
         // the drag starts.
         const rel = mouse_w.sub(t.position);
         vp.grab_angle = std.math.atan2(rel.y, rel.x);
+        vp.last_angle = vp.grab_angle;
+        vp.turn_accum = 0;
         vp.grab_radius = @sqrt(rel.x * rel.x + rel.y * rel.y);
     }
 
@@ -735,7 +806,10 @@ pub const Viewport = struct {
                 const delta = mouse_w.sub(vp.grab_mouse);
                 const along = delta.x * axis.x + delta.y * axis.y;
                 var pos = vp.grabbed_pos.add(axis.scale(along));
-                if (snap) pos = vp.snapToGrid(pos);
+                // Snapping an axis-constrained move must snap ALONG the axis.
+                // Snapping both components (the free-move rule) would pull a
+                // rotated object off the very line the user grabbed.
+                if (snap) pos = vp.snapAlongAxis(pos, vp.grabbed_pos, axis);
                 t.position = pos;
             },
             .rotate => {
@@ -745,24 +819,21 @@ pub const Viewport = struct {
                 // starts.
                 const rel = mouse_w.sub(vp.grabbed_pos);
                 const a = std.math.atan2(rel.y, rel.x);
-                var rot = vp.grabbed_rot + wrapPi(a - vp.grab_angle);
+                vp.turn_accum += wrapPi(a - vp.last_angle);
+                vp.last_angle = a;
+                var rot = vp.grabbed_rot + vp.turn_accum;
                 if (snap) rot = @round(rot / rotate_snap) * rotate_snap;
-                t.rotation = rot;
+                // Store the equivalent angle in (-π, π]: the drag can pass
+                // 180° but a transform should not carry ten redundant turns.
+                t.rotation = wrapPi(rot);
             },
             .scale_nw, .scale_ne, .scale_se, .scale_sw => {
-                // The pointer in the object's LOCAL frame (rotation removed):
-                // scale multiplies the sprite's size along each axis, so the
-                // pointer's offset along those axes IS the new scale.
-                const rel = mouse_w.sub(vp.grabbed_pos);
+                // Anchored scaling: the opposite corner stays put, exactly as
+                // it does in Godot/Unity. Scaling from the centre makes the
+                // object crawl across the screen while the pointer tries to
+                // hold one corner — the gesture never settles.
                 const c = @cos(vp.grabbed_rot);
                 const s = @sin(vp.grabbed_rot);
-                const local: Vec2 = .{
-                    .x = rel.x * c + rel.y * s,
-                    .y = -rel.x * s + rel.y * c,
-                };
-                // The corner's own sign: the top-right corner is at +x, +y in
-                // the local frame (which is y-up), so dragging it right and up
-                // grows both axes.
                 const sign: Vec2 = switch (vp.grabbed) {
                     .scale_nw => .{ .x = -1, .y = 1 },
                     .scale_ne => .{ .x = 1, .y = 1 },
@@ -772,21 +843,102 @@ pub const Viewport = struct {
                 };
                 const hx = @max(vp.grabbed_size.x * 0.5, 0.0001);
                 const hy = @max(vp.grabbed_size.y * 0.5, 0.0001);
-                var sx = (local.x * sign.x) / hx;
-                var sy = (local.y * sign.y) / hy;
+
+                // The anchor is the OPPOSITE corner at grab time. The pointer
+                // is measured from it in the object's frame: the diagonal is
+                // 2 * half * scale, so the scale falls out directly.
+                const anchor_local = Vec2{
+                    .x = -sign.x * hx * vp.grabbed_scale.x,
+                    .y = -sign.y * hy * vp.grabbed_scale.y,
+                };
+                const anchor_world = vp.grabbed_pos.add(.{
+                    .x = anchor_local.x * c - anchor_local.y * s,
+                    .y = anchor_local.x * s + anchor_local.y * c,
+                });
+                const rel = mouse_w.sub(anchor_world);
+                const local: Vec2 = .{
+                    .x = rel.x * c + rel.y * s,
+                    .y = -rel.x * s + rel.y * c,
+                };
+                var sx = local.x / (sign.x * hx * 2.0);
+                var sy = local.y / (sign.y * hy * 2.0);
                 if (shift) {
-                    // Uniform: the larger of the two wins, and the other
-                    // follows it.
-                    const m = @max(@abs(sx), @abs(sy));
-                    sx = if (sx < 0) -m else m;
-                    sy = if (sy < 0) -m else m;
+                    // Uniform scaling preserves the EXISTING aspect ratio: the
+                    // larger relative change wins and both axes follow it. A
+                    // plain max(sx, sy) would deform a non-square sprite the
+                    // instant Shift is held.
+                    const kx = @abs(sx / vp.grabbed_scale.x);
+                    const ky = @abs(sy / vp.grabbed_scale.y);
+                    const k = @max(kx, ky);
+                    sx = if (sx < 0) -@abs(vp.grabbed_scale.x) * k else @abs(vp.grabbed_scale.x) * k;
+                    sy = if (sy < 0) -@abs(vp.grabbed_scale.y) * k else @abs(vp.grabbed_scale.y) * k;
                 }
                 if (snap) {
                     sx = @round(sx * 10.0) / 10.0;
                     sy = @round(sy * 10.0) / 10.0;
                 }
-                t.scale.x = clampScale(sx);
-                t.scale.y = clampScale(sy);
+                const fx = clampScale(sx);
+                const fy = clampScale(sy);
+                t.scale.x = fx;
+                t.scale.y = fy;
+
+                // Re-seat the centre so the anchor corner did not move for the
+                // CLAMPED scale, not just the raw pointer scale.
+                const half_new = Vec2{ .x = sign.x * hx * fx, .y = sign.y * hy * fy };
+                t.position = anchor_world.add(.{
+                    .x = half_new.x * c - half_new.y * s,
+                    .y = half_new.x * s + half_new.y * c,
+                });
+            },
+            .scale_n, .scale_e, .scale_s, .scale_w => {
+                // Single-axis scaling from an edge handle: the OPPOSITE edge
+                // stays anchored and the other axis is untouched. Shift is
+                // deliberately ignored here — an edge handle that suddenly
+                // scales both axes is no longer an edge handle.
+                const c = @cos(vp.grabbed_rot);
+                const s = @sin(vp.grabbed_rot);
+                const sign: Vec2 = switch (vp.grabbed) {
+                    .scale_n => .{ .x = 0, .y = 1 },
+                    .scale_e => .{ .x = 1, .y = 0 },
+                    .scale_s => .{ .x = 0, .y = -1 },
+                    .scale_w => .{ .x = -1, .y = 0 },
+                    else => .{ .x = 1, .y = 1 },
+                };
+                const hx = @max(vp.grabbed_size.x * 0.5, 0.0001);
+                const hy = @max(vp.grabbed_size.y * 0.5, 0.0001);
+
+                const anchor_local = Vec2{
+                    .x = -sign.x * hx * vp.grabbed_scale.x,
+                    .y = -sign.y * hy * vp.grabbed_scale.y,
+                };
+                const anchor_world = vp.grabbed_pos.add(.{
+                    .x = anchor_local.x * c - anchor_local.y * s,
+                    .y = anchor_local.x * s + anchor_local.y * c,
+                });
+                const rel = mouse_w.sub(anchor_world);
+                const local: Vec2 = .{
+                    .x = rel.x * c + rel.y * s,
+                    .y = -rel.x * s + rel.y * c,
+                };
+
+                var sx = vp.grabbed_scale.x;
+                var sy = vp.grabbed_scale.y;
+                if (sign.x != 0) sx = local.x / (sign.x * hx * 2.0);
+                if (sign.y != 0) sy = local.y / (sign.y * hy * 2.0);
+                if (snap) {
+                    sx = @round(sx * 10.0) / 10.0;
+                    sy = @round(sy * 10.0) / 10.0;
+                }
+                const fx = clampScale(sx);
+                const fy = clampScale(sy);
+                t.scale.x = fx;
+                t.scale.y = fy;
+
+                const half_new = Vec2{ .x = sign.x * hx * fx, .y = sign.y * hy * fy };
+                t.position = anchor_world.add(.{
+                    .x = half_new.x * c - half_new.y * s,
+                    .y = half_new.x * s + half_new.y * c,
+                });
             },
             .scale_center => {
                 // Uniform: the ratio of the distances from the pivot.
@@ -824,6 +976,17 @@ pub const Viewport = struct {
         };
     }
 
+    /// Snap a constrained move ALONG its axis, keeping the object on the line
+    /// through `base`. The world projection of the axis is snapped to the
+    /// drawn grid, then converted back into a delta along the axis.
+    fn snapAlongAxis(vp: *const Viewport, p: Vec2, base: Vec2, axis: Vec2) Vec2 {
+        const cell = vp.gridCell();
+        const along = p.x * axis.x + p.y * axis.y;
+        const base_along = base.x * axis.x + base.y * axis.y;
+        const snapped = @round(along / cell) * cell;
+        return base.add(axis.scale(snapped - base_along));
+    }
+
     // ── Handle geometry (hit-testing and drawing share it) ───────────────
 
     /// The selection's geometry in screen pixels, or null when it has no
@@ -837,7 +1000,7 @@ pub const Viewport = struct {
 
         // The local corners, in the object's frame (y up): the top-left is at
         // (-x, +y).
-        const local = [_]Vec2{
+        const local_corners = [_]Vec2{
             .{ .x = -hx, .y = hy },
             .{ .x = hx, .y = hy },
             .{ .x = hx, .y = -hy },
@@ -846,7 +1009,7 @@ pub const Viewport = struct {
         const c = @cos(t.rotation);
         const s = @sin(t.rotation);
         var corners: [4]Vec2 = undefined;
-        for (local, 0..) |l, i| {
+        for (local_corners, 0..) |l, i| {
             const world = Vec2{
                 .x = t.position.x + l.x * c - l.y * s,
                 .y = t.position.y + l.x * s + l.y * c,
@@ -855,20 +1018,31 @@ pub const Viewport = struct {
         }
 
         const centre = vp.cam.worldToTarget(t.position);
-        // The arrows point along the object's own axes. The screen's y grows
-        // down, so a world direction (x, y) is a screen direction (x, -y).
-        const x_dir = Vec2{ .x = c, .y = -s };
-        const y_dir = Vec2{ .x = -s, .y = -c };
+        // The arrows follow the ACTIVE transform space: Local rides the
+        // object's own axes, Global stays on the world axes. Drawing local
+        // arrows while dragging globally is the classic "the arrow lied" bug.
+        const is_local = ed.transform_space == .local;
+        // The screen's y grows down, so a world direction (x, y) is a screen
+        // direction (x, -y).
+        const x_dir = if (is_local) Vec2{ .x = c, .y = -s } else Vec2{ .x = 1, .y = 0 };
+        const y_dir = if (is_local) Vec2{ .x = -s, .y = -c } else Vec2{ .x = 0, .y = -1 };
         const half_screen_x = hx * vp.cam.zoom;
         const half_screen_y = hy * vp.cam.zoom;
+        // The arrows radiate from the PIVOT, as in the reference gizmo: the
+        // box already says where the sprite ends, and a shaft that starts at
+        // its edge reads as part of the box instead of as an axis.
+        const x_base = centre;
+        const y_base = centre;
 
         return .{
             .entity = sel,
             .corners = corners,
             .centre = centre,
-            .x_tip = centre.add(x_dir.scale(half_screen_x + arrow_len)),
-            .y_tip = centre.add(y_dir.scale(half_screen_y + arrow_len)),
-            .ring_radius = @max(half_screen_x, half_screen_y) + ring_pad,
+            .x_base = x_base,
+            .y_base = y_base,
+            .x_tip = x_base.add(x_dir.scale(arrow_len)),
+            .y_tip = y_base.add(y_dir.scale(arrow_len)),
+            .ring_radius = @max(@sqrt(half_screen_x * half_screen_x + half_screen_y * half_screen_y) + ring_pad, 64.0),
             .position = t.position,
             .rotation = t.rotation,
             .scale = t.scale,
@@ -894,12 +1068,11 @@ pub const Viewport = struct {
         // see, and a handle that only answers within 11 px of its end is a
         // handle that appears broken. A dead zone around the pivot keeps the
         // centre reserved for the free move, where both axes cross.
+        if (near(box.centre, mouse, handle_hit_px * 0.8)) return .body;
         if (near(box.x_tip, mouse, handle_hit_px)) return .move_x;
         if (near(box.y_tip, mouse, handle_hit_px)) return .move_y;
-        if (distance(mouse, box.centre) > handle_hit_px) {
-            if (segmentNear(box.centre, box.x_tip, mouse, handle_hit_px * 0.6)) return .move_x;
-            if (segmentNear(box.centre, box.y_tip, mouse, handle_hit_px * 0.6)) return .move_y;
-        }
+        if (segmentNear(box.x_base, box.x_tip, mouse, handle_hit_px * 0.6)) return .move_x;
+        if (segmentNear(box.y_base, box.y_tip, mouse, handle_hit_px * 0.6)) return .move_y;
         if (pointInBox(box, mouse)) return .body;
         return null;
     }
@@ -913,10 +1086,25 @@ pub const Viewport = struct {
 
     fn hitScaleHandle(vp: *Viewport, box: Box, mouse: Vec2) ?Handle {
         _ = vp;
-        if (near(box.corners[0], mouse, handle_hit_px)) return .scale_nw;
-        if (near(box.corners[1], mouse, handle_hit_px)) return .scale_ne;
-        if (near(box.corners[2], mouse, handle_hit_px)) return .scale_se;
-        if (near(box.corners[3], mouse, handle_hit_px)) return .scale_sw;
+        // The visible handles are adaptive (see syncGizmo), and the hit test
+        // must agree with the pixels or an invisible corner eats the click
+        // meant for the centre. Small boxes show the uniform handle only.
+        const box_w = @abs(box.screen_half.x) * 2.0;
+        const box_h = @abs(box.screen_half.y) * 2.0;
+        const min_side = @min(box_w, box_h);
+        if (min_side >= 32) {
+            const radius = if (min_side < 56) 9.0 else handle_hit_px;
+            if (near(box.corners[0], mouse, radius)) return .scale_nw;
+            if (near(box.corners[1], mouse, radius)) return .scale_ne;
+            if (near(box.corners[2], mouse, radius)) return .scale_se;
+            if (near(box.corners[3], mouse, radius)) return .scale_sw;
+        }
+        if (box_w >= 96 and box_h >= 96) {
+            if (near(edgeMid(box.corners[0], box.corners[1]), mouse, handle_hit_px * 0.85)) return .scale_n;
+            if (near(edgeMid(box.corners[1], box.corners[2]), mouse, handle_hit_px * 0.85)) return .scale_e;
+            if (near(edgeMid(box.corners[2], box.corners[3]), mouse, handle_hit_px * 0.85)) return .scale_s;
+            if (near(edgeMid(box.corners[3], box.corners[0]), mouse, handle_hit_px * 0.85)) return .scale_w;
+        }
         if (near(box.centre, mouse, handle_hit_px)) return .scale_center;
         return null;
     }
@@ -929,6 +1117,8 @@ pub const Viewport = struct {
     pub const Overlay = struct {
         corners: [4]Vec2,
         centre: Vec2,
+        x_base: Vec2,
+        y_base: Vec2,
         x_tip: Vec2,
         y_tip: Vec2,
         ring_radius: f32,
@@ -963,6 +1153,8 @@ pub const Viewport = struct {
         var out: Overlay = .{
             .corners = box.corners,
             .centre = box.centre,
+            .x_base = box.x_base,
+            .y_base = box.y_base,
             .x_tip = box.x_tip,
             .y_tip = box.y_tip,
             .ring_radius = box.ring_radius,
@@ -1000,8 +1192,9 @@ pub const Viewport = struct {
                 const name: u8 = if (vp.grabbed == .move_x) 'X' else 'Y';
                 break :blk std.fmt.bufPrint(&out.readout, "{c} {d:.1}", .{ name, along }) catch "";
             },
-            .rotate => std.fmt.bufPrint(&out.readout, "{d:.1} deg", .{box.rotation * 180.0 / std.math.pi}) catch "",
-            .scale_nw, .scale_ne, .scale_se, .scale_sw, .scale_center =>
+            .rotate => std.fmt.bufPrint(&out.readout, "{d:.1} deg", .{wrapPi(box.rotation) * 180.0 / std.math.pi}) catch "",
+            .scale_nw, .scale_ne, .scale_se, .scale_sw,
+            .scale_n, .scale_e, .scale_s, .scale_w, .scale_center =>
                 std.fmt.bufPrint(&out.readout, "{d:.2} x {d:.2}", .{ box.scale.x, box.scale.y }) catch "",
             .none => "",
         };
@@ -1096,6 +1289,19 @@ pub const Viewport = struct {
     }
 
 };
+
+/// Half the box's extent along an arbitrary screen direction: the support
+/// function of an oriented box. It places an arrow's base on the box edge for
+/// BOTH transform spaces, where a local arrow can use `screen_half` directly.
+fn boxSupportHalf(half: Vec2, local_x: Vec2, local_y: Vec2, dir: Vec2) f32 {
+    const px = dir.x * local_x.x + dir.y * local_x.y;
+    const py = dir.x * local_y.x + dir.y * local_y.y;
+    return @abs(half.x * px) + @abs(half.y * py);
+}
+
+fn edgeMid(a: Vec2, b: Vec2) Vec2 {
+    return .{ .x = (a.x + b.x) * 0.5, .y = (a.y + b.y) * 0.5 };
+}
 
 /// Is `p` within `px` of the segment `a`-`b`?
 fn segmentNear(a: Vec2, b: Vec2, p: Vec2, px: f32) bool {
@@ -1345,6 +1551,37 @@ test "viewport: a scale of zero is a sliver, not a hole" {
     try testing.expectApproxEqAbs(@as(f32, 2.5), clampScale(2.5), 0.0001);
     // A flip across the centre stays legal: negative scales are legal.
     try testing.expectApproxEqAbs(@as(f32, -3.0), clampScale(-3.0), 0.0001);
+}
+
+test "viewport: an axis-constrained snap stays on its axis" {
+    const vp = Viewport{};
+    // Global X at base y=7: only x moves, so the object stays on its line.
+    const on_x = vp.snapAlongAxis(.{ .x = 20, .y = 7 }, .{ .x = 3, .y = 7 }, .{ .x = 1, .y = 0 });
+    try testing.expectApproxEqAbs(@as(f32, 16), on_x.x, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 7), on_x.y, 0.001);
+
+    // Global Y: the same guarantee on the other axis.
+    const on_y = vp.snapAlongAxis(.{ .x = 3, .y = 20 }, .{ .x = 3, .y = 7 }, .{ .x = 0, .y = 1 });
+    try testing.expectApproxEqAbs(@as(f32, 3), on_y.x, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 16), on_y.y, 0.001);
+
+    // A rotated local axis: the result is still exactly ON the axis, and its
+    // projection is a grid multiple. The old both-components snap did neither.
+    const a = std.math.sqrt1_2;
+    const diag = Vec2{ .x = a, .y = a };
+    const on_diag = vp.snapAlongAxis(.{ .x = 10, .y = 10 }, .{ .x = 0, .y = 0 }, diag);
+    const projection = on_diag.x * diag.x + on_diag.y * diag.y;
+    try testing.expectApproxEqAbs(@as(f32, 16), projection, 0.001);
+    try testing.expectApproxEqAbs(on_diag.x, on_diag.y, 0.001);
+}
+
+test "viewport: the arrow base sits on the rotated box edge" {
+    const half = Vec2{ .x = 10, .y = 20 };
+    // Axis-aligned: the support half is simply the matching half extent.
+    try testing.expectApproxEqAbs(@as(f32, 10), boxSupportHalf(half, .{ .x = 1, .y = 0 }, .{ .x = 0, .y = 1 }, .{ .x = 1, .y = 0 }), 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 20), boxSupportHalf(half, .{ .x = 1, .y = 0 }, .{ .x = 0, .y = 1 }, .{ .x = 0, .y = 1 }), 0.001);
+    // Diagonal: both half extents contribute through their projections.
+    try testing.expectApproxEqAbs(@as(f32, 22), boxSupportHalf(half, .{ .x = 1, .y = 0 }, .{ .x = 0, .y = 1 }, .{ .x = 0.6, .y = 0.8 }), 0.001);
 }
 
 test "viewport: the marquee catches what it touches" {
