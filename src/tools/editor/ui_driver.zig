@@ -41,6 +41,7 @@ pub const ActionKind = enum {
     act_new_script, act_quick_open, act_import,
     act_create, act_spawn_sprite, act_attach_script, act_set_parent, act_detach,
     act_add_rb, act_add_col, act_remove_rb,
+    act_add_light_point, act_add_light_spot, act_add_light_dir,
     act_toggle_hierarchy, act_toggle_inspector, act_toggle_project, act_toggle_console,
     act_save_layout, act_load_layout, act_reset_layout, act_about, act_clear_console,
     layout_default, layout_2by3, layout_4split, layout_tall, layout_wide, layout_full,
@@ -64,6 +65,7 @@ pub const action_ids = [_][:0]const u8{
     "act_new_script", "act_quick_open", "act_import",
     "act_create", "act_spawn_sprite", "act_attach_script", "act_set_parent", "act_detach",
     "act_add_rb", "act_add_col", "act_remove_rb",
+    "act_add_light_point", "act_add_light_spot", "act_add_light_dir",
     "act_toggle_hierarchy", "act_toggle_inspector", "act_toggle_project", "act_toggle_console",
     "act_save_layout", "act_load_layout", "act_layout_default", "act_about", "console_clear",
     "layout_default", "layout_2by3", "layout_4split", "layout_tall", "layout_wide", "layout_full",
@@ -124,6 +126,40 @@ fn watchChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]cons
     const value = drv.view.getValue("dbg_watch") orelse return;
     script.debug.setWatchExpr(value);
     drv.setNotice("debugger: watch expression updated");
+}
+
+/// Commit a `#RRGGBB` tint typed in the inspector. The swatch and the field
+/// share one value, so entering hex is enough — no colour dialog needed.
+fn tintChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.applyTintHex();
+}
+
+const LightField = enum { energy, radius, cone, direction };
+
+fn lightEnergyChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.applyLightField(.energy);
+}
+fn lightRadiusChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.applyLightField(.radius);
+}
+fn lightConeChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.applyLightField(.cone);
+}
+fn lightDirChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.applyLightField(.direction);
+}
+fn lightHexChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.applyLightHex();
+}
+fn lightShadowsClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.toggleLightShadows();
 }
 
 fn tileDoubleClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
@@ -263,6 +299,10 @@ pub const UiDriver = struct {
     last_geometry: ?layout_rmlui.Geometry = null,
     status_buf: [192:0]u8 = @splat(0),
     style_buf: [64:0]u8 = @splat(0),
+    tint_hex: [8:0]u8 = @splat(0),
+    tint_css: [8:0]u8 = @splat(0),
+    light_css: [8:0]u8 = @splat(0),
+    light_hex: [8:0]u8 = @splat(0),
     // Published by `sync` before the geometry pass.
     view_width: f32 = 1280,
     view_height: f32 = 720,
@@ -322,6 +362,13 @@ pub const UiDriver = struct {
         }
         view.on("code_editor", "change", scriptChange, self);
         view.on("dbg_watch", "change", watchChange, self);
+        view.on("insp_tint_hex", "change", tintChange, self);
+        view.on("light_energy", "change", lightEnergyChange, self);
+        view.on("light_reach", "change", lightRadiusChange, self);
+        view.on("light_cone", "change", lightConeChange, self);
+        view.on("light_dir_deg", "change", lightDirChange, self);
+        view.on("light_hex", "change", lightHexChange, self);
+        view.on("light_shadows", "click", lightShadowsClick, self);
         view.on("panel_hierarchy", "rclick", showContextMenu, self);
         view.on("panel_hierarchy", "contextmenu", showContextMenu, self);
         self.buildGeneratedInspector();
@@ -996,6 +1043,9 @@ pub const UiDriver = struct {
             .act_detach => ed.requestDetach(),
             .act_add_rb => ed.pending_add_component = @intCast(ecs.components.componentId(ecs.components.RigidBody2D)),
             .act_add_col => ed.pending_add_component = @intCast(ecs.components.componentId(ecs.components.Collider2D)),
+            .act_add_light_point => ed.pending_add_component = @intCast(ecs.components.componentId(ecs.components.PointLight2D)),
+            .act_add_light_spot => ed.pending_add_component = @intCast(ecs.components.componentId(ecs.components.SpotLight2D)),
+            .act_add_light_dir => ed.pending_add_component = @intCast(ecs.components.componentId(ecs.components.DirectionalLight2D)),
             .act_remove_rb => ed.pending_remove_component = @intCast(ecs.components.componentId(ecs.components.RigidBody2D)),
             .act_toggle_hierarchy => ed.panels.hierarchy = !ed.panels.hierarchy,
             .act_toggle_inspector => ed.panels.inspector = !ed.panels.inspector,
@@ -1624,6 +1674,8 @@ pub const UiDriver = struct {
             self.view.setText("inspector_value_1", "off");
             self.view.setText("inspector_value_2", "off");
             self.view.setText("inspector_shape", "-");
+            self.view.setVisible("row_sprite_tint", false);
+            self.view.setVisible("light_section", false);
             self.view.setValue("pos_x", "0");
             self.view.setValue("pos_y", "0");
             for (0..24) |fi| if (fieldId(fi, &self.field_buf)) |id| self.view.setValue(id, "0");
@@ -1714,6 +1766,8 @@ pub const UiDriver = struct {
         self.view.setClass("cb_col", "on", has_col);
         self.view.setClass("cb_script", "on", ed.world().has(ent, ecs.components.Script));
         self.view.setText("inspector_shape", if (sp) |s| @tagName(s.shape) else "-");
+        self.syncTint(if (sp) |s| s else null);
+        self.syncLightInspector(ent);
         self.view.setText("inspector_type", if (ed.world().has(ent, ecs.components.Camera2D))
             "Camera2D" else if (has_rb) "RigidBody2D" else "Node2D");
         const bool_inputs = [_][*:0]const u8{ "insp_f9", "insp_f10", "insp_f11", "insp_f12" };
@@ -1922,6 +1976,223 @@ pub const UiDriver = struct {
         self.view.setVisible("comp_col", hits[2] != 0 and has_col);
     }
 
+    /// Write the sprite tint from the inspector's hex field. A partial or
+    /// invalid entry is ignored rather than clobbering the current colour.
+    fn applyTintHex(self: *UiDriver) void {
+        const e = self.ed.selection orelse return;
+        const sp = self.ed.world().get(e, ecs.components.Sprite) orelse return;
+        const raw = self.view.getValue("insp_tint_hex") orelse return;
+        var hex = std.mem.trim(u8, raw, " \t\r\n");
+        if (hex.len != 0 and hex[0] == '#') hex = hex[1..];
+        if (hex.len != 6) return;
+        const r = std.fmt.parseInt(u8, hex[0..2], 16) catch return;
+        const g = std.fmt.parseInt(u8, hex[2..4], 16) catch return;
+        const b = std.fmt.parseInt(u8, hex[4..6], 16) catch return;
+        var next = sp.*;
+        next.tint[0] = @as(f32, @floatFromInt(r)) / 255.0;
+        next.tint[1] = @as(f32, @floatFromInt(g)) / 255.0;
+        next.tint[2] = @as(f32, @floatFromInt(b)) / 255.0;
+        self.ed.queueSet(e, ecs.components.Sprite, next);
+    }
+
+    /// The tint row is a preview AND an editor: the swatch shows the colour the
+    /// sprite actually draws with, and the hex field is the same value spelled
+    /// out. Keeping them adjacent is what makes the row readable at a glance.
+    fn syncTint(self: *UiDriver, sp: ?*const ecs.components.Sprite) void {
+        self.view.setVisible("row_sprite_tint", sp != null);
+        const s = sp orelse return;
+        const r: u8 = @intFromFloat(std.math.clamp(s.tint[0], 0, 1) * 255.0 + 0.5);
+        const g: u8 = @intFromFloat(std.math.clamp(s.tint[1], 0, 1) * 255.0 + 0.5);
+        const b: u8 = @intFromFloat(std.math.clamp(s.tint[2], 0, 1) * 255.0 + 0.5);
+        const hex = std.fmt.bufPrint(self.tint_hex[0 .. self.tint_hex.len - 1], "#{X:0>2}{X:0>2}{X:0>2}", .{ r, g, b }) catch return;
+        self.tint_hex[hex.len] = 0;
+        const css = std.fmt.bufPrint(self.tint_css[0 .. self.tint_css.len - 1], "#{x:0>2}{x:0>2}{x:0>2}", .{ r, g, b }) catch return;
+        self.tint_css[css.len] = 0;
+        self.view.setValue("insp_tint_hex", &self.tint_hex);
+        self.view.setStyle("insp_tint_swatch", "background-color", &self.tint_css);
+    }
+
+    fn applyLightField(self: *UiDriver, field: LightField) void {
+        const e = self.ed.selection orelse return;
+        const world = self.ed.world();
+        const raw = switch (field) {
+            .energy => self.view.getValue("light_energy"),
+            .radius => self.view.getValue("light_reach"),
+            .cone => self.view.getValue("light_cone"),
+            .direction => self.view.getValue("light_dir_deg"),
+        } orelse return;
+        const v = std.fmt.parseFloat(f32, raw) catch return;
+        switch (field) {
+            .energy => {
+                if (world.get(e, ecs.components.PointLight2D)) |l| {
+                    var n = l.*;
+                    n.base.energy = @max(v, 0);
+                    self.ed.queueSet(e, ecs.components.PointLight2D, n);
+                } else if (world.get(e, ecs.components.SpotLight2D)) |l| {
+                    var n = l.*;
+                    n.base.energy = @max(v, 0);
+                    self.ed.queueSet(e, ecs.components.SpotLight2D, n);
+                } else if (world.get(e, ecs.components.DirectionalLight2D)) |l| {
+                    var n = l.*;
+                    n.base.energy = @max(v, 0);
+                    self.ed.queueSet(e, ecs.components.DirectionalLight2D, n);
+                } else if (world.get(e, ecs.components.Light2D)) |l| {
+                    var n = l.*;
+                    n.energy = @max(v, 0);
+                    self.ed.queueSet(e, ecs.components.Light2D, n);
+                }
+            },
+            .radius => {
+                const r = @max(v, 1);
+                if (world.get(e, ecs.components.PointLight2D)) |l| {
+                    var n = l.*;
+                    n.radius = r;
+                    self.ed.queueSet(e, ecs.components.PointLight2D, n);
+                } else if (world.get(e, ecs.components.SpotLight2D)) |l| {
+                    var n = l.*;
+                    n.radius = r;
+                    self.ed.queueSet(e, ecs.components.SpotLight2D, n);
+                } else if (world.get(e, ecs.components.Light2D)) |l| {
+                    var n = l.*;
+                    n.radius = r;
+                    self.ed.queueSet(e, ecs.components.Light2D, n);
+                }
+            },
+            .cone => {
+                const rad = std.math.clamp(v, 6, 170) * std.math.pi / 180.0;
+                if (world.get(e, ecs.components.SpotLight2D)) |l| {
+                    var n = l.*;
+                    n.cone_angle = rad;
+                    self.ed.queueSet(e, ecs.components.SpotLight2D, n);
+                } else if (world.get(e, ecs.components.Light2D)) |l| {
+                    var n = l.*;
+                    n.cone_angle = rad;
+                    self.ed.queueSet(e, ecs.components.Light2D, n);
+                }
+            },
+            .direction => {
+                const rad = v * std.math.pi / 180.0;
+                if (world.get(e, ecs.components.DirectionalLight2D)) |l| {
+                    var n = l.*;
+                    n.angle = rad;
+                    self.ed.queueSet(e, ecs.components.DirectionalLight2D, n);
+                } else if (world.get(e, ecs.components.Light2D)) |l| {
+                    var n = l.*;
+                    n.angle = rad;
+                    self.ed.queueSet(e, ecs.components.Light2D, n);
+                }
+            },
+        }
+    }
+
+    fn applyLightHex(self: *UiDriver) void {
+        const e = self.ed.selection orelse return;
+        const world = self.ed.world();
+        const raw = self.view.getValue("light_hex") orelse return;
+        var hex = std.mem.trim(u8, raw, " \t\r\n");
+        if (hex.len != 0 and hex[0] == '#') hex = hex[1..];
+        if (hex.len != 6) return;
+        const r = std.fmt.parseInt(u8, hex[0..2], 16) catch return;
+        const g = std.fmt.parseInt(u8, hex[2..4], 16) catch return;
+        const b = std.fmt.parseInt(u8, hex[4..6], 16) catch return;
+        const rgb = [3]f32{ @as(f32, @floatFromInt(r)) / 255.0, @as(f32, @floatFromInt(g)) / 255.0, @as(f32, @floatFromInt(b)) / 255.0 };
+        if (world.get(e, ecs.components.PointLight2D)) |l| {
+            var n = l.*;
+            n.base.color[0] = rgb[0];
+            n.base.color[1] = rgb[1];
+            n.base.color[2] = rgb[2];
+            self.ed.queueSet(e, ecs.components.PointLight2D, n);
+        } else if (world.get(e, ecs.components.SpotLight2D)) |l| {
+            var n = l.*;
+            n.base.color[0] = rgb[0];
+            n.base.color[1] = rgb[1];
+            n.base.color[2] = rgb[2];
+            self.ed.queueSet(e, ecs.components.SpotLight2D, n);
+        } else if (world.get(e, ecs.components.DirectionalLight2D)) |l| {
+            var n = l.*;
+            n.base.color[0] = rgb[0];
+            n.base.color[1] = rgb[1];
+            n.base.color[2] = rgb[2];
+            self.ed.queueSet(e, ecs.components.DirectionalLight2D, n);
+        } else if (world.get(e, ecs.components.Light2D)) |l| {
+            var n = l.*;
+            n.color[0] = rgb[0];
+            n.color[1] = rgb[1];
+            n.color[2] = rgb[2];
+            self.ed.queueSet(e, ecs.components.Light2D, n);
+        }
+    }
+
+    fn toggleLightShadows(self: *UiDriver) void {
+        const e = self.ed.selection orelse return;
+        const world = self.ed.world();
+        if (world.get(e, ecs.components.PointLight2D)) |l| {
+            var n = l.*;
+            n.base.cast_shadows = !n.base.cast_shadows;
+            self.ed.queueSet(e, ecs.components.PointLight2D, n);
+        } else if (world.get(e, ecs.components.SpotLight2D)) |l| {
+            var n = l.*;
+            n.base.cast_shadows = !n.base.cast_shadows;
+            self.ed.queueSet(e, ecs.components.SpotLight2D, n);
+        } else if (world.get(e, ecs.components.DirectionalLight2D)) |l| {
+            var n = l.*;
+            n.base.cast_shadows = !n.base.cast_shadows;
+            self.ed.queueSet(e, ecs.components.DirectionalLight2D, n);
+        } else if (world.get(e, ecs.components.Light2D)) |l| {
+            var n = l.*;
+            n.cast_shadows = !n.cast_shadows;
+            self.ed.queueSet(e, ecs.components.Light2D, n);
+        }
+    }
+
+    /// The Light2D block mirrors the gizmo: every value here is one the handles
+    /// can change, so typing and dragging stay two views of the same field.
+    fn syncLightInspector(self: *UiDriver, ent: ecs.Entity) void {
+        const info = viewport_mod.readLight(self.ed.world(), ent);
+        const l = info orelse {
+            self.view.setVisible("light_section", false);
+            return;
+        };
+        self.view.setVisible("light_section", true);
+        self.view.setText("light_kind", @tagName(l.shape));
+        self.view.setVisible("row_light_radius", l.shape == .point or l.shape == .spot);
+        self.view.setVisible("row_light_cone", l.shape == .spot);
+        self.view.setVisible("row_light_dir", l.shape == .directional);
+
+        var buf: [32:0]u8 = undefined;
+        // Energy is not in LightInfo; read it from the component per shape.
+        const energy: f32 = if (self.ed.world().get(ent, ecs.components.PointLight2D)) |x| x.base.energy else if (self.ed.world().get(ent, ecs.components.SpotLight2D)) |x| x.base.energy else if (self.ed.world().get(ent, ecs.components.DirectionalLight2D)) |x| x.base.energy else if (self.ed.world().get(ent, ecs.components.Light2D)) |x| x.energy else 1;
+        const etext = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{d:.2}", .{energy}) catch "1";
+        buf[etext.len] = 0;
+        self.view.setValue("light_energy", &buf);
+
+        const rtext = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{d:.0}", .{l.radius}) catch "0";
+        buf[rtext.len] = 0;
+        self.view.setValue("light_reach", &buf);
+
+        const ctext = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{d:.0}", .{l.cone * 180.0 / std.math.pi}) catch "0";
+        buf[ctext.len] = 0;
+        self.view.setValue("light_cone", &buf);
+
+        var deg = l.angle * 180.0 / std.math.pi;
+        deg = @mod(deg, 360.0);
+        if (deg < 0) deg += 360.0;
+        const dtext = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{d:.0}", .{deg}) catch "0";
+        buf[dtext.len] = 0;
+        self.view.setValue("light_dir_deg", &buf);
+
+        const lc = l.color;
+        const cr: u8 = @intFromFloat(std.math.clamp(lc[0], 0, 1) * 255.0 + 0.5);
+        const cg: u8 = @intFromFloat(std.math.clamp(lc[1], 0, 1) * 255.0 + 0.5);
+        const cb: u8 = @intFromFloat(std.math.clamp(lc[2], 0, 1) * 255.0 + 0.5);
+        const hex = std.fmt.bufPrint(self.light_hex[0 .. self.light_hex.len - 1], "#{X:0>2}{X:0>2}{X:0>2}", .{ cr, cg, cb }) catch return;
+        self.light_hex[hex.len] = 0;
+        self.view.setValue("light_hex", &self.light_hex);
+        self.view.setStyle("light_swatch", "background-color", &self.light_hex);
+        self.view.setText("light_shadows", if (l.cast_shadows) "on" else "off");
+        self.view.setClass("light_shadows", "on", l.cast_shadows);
+    }
+
     fn syncConsole(self: *UiDriver) void {
         const c = &self.ed.console;
         const query = self.view.getValue("console_search") orelse "";
@@ -1999,6 +2270,10 @@ pub const UiDriver = struct {
 
     fn syncGizmo(self: *UiDriver, geom: layout_rmlui.Geometry) void {
         const ids = [_][*:0]const u8{
+            "gizmo_glow",                    "gizmo_light_ring_shadow", "gizmo_light_ring",
+            "gizmo_light_line_a",            "gizmo_light_line_b",      "gizmo_light_dir",
+            "gizmo_light_head",              "gizmo_light_cone_a",      "gizmo_light_cone_b",
+            "gizmo_light_handle",            "gizmo_light_icon",
             "gizmo_box_shadow", "gizmo_box", "gizmo_ring_shadow", "gizmo_ring",
             "gizmo_leader",         "gizmo_knob", "gizmo_angle",      "gizmo_c",
             "gizmo_nw",             "gizmo_ne",   "gizmo_se",         "gizmo_sw",
@@ -2013,6 +2288,7 @@ pub const UiDriver = struct {
             self.view.setClass(id, "hot", false);
             self.view.setClass(id, "drag", false);
         }
+        self.view.setVisible("gizmo_hint", false);
         for (0..24) |i| {
             var tick_buf: [24:0]u8 = undefined;
             const tick_text = std.fmt.bufPrint(tick_buf[0 .. tick_buf.len - 1], "gizmo_tick_{d}", .{i}) catch continue;
@@ -2026,8 +2302,6 @@ pub const UiDriver = struct {
         const hole_h = @max(geom.center_h - geom.view_tabs_h - 10, 10);
         const cx = overlay.centre.x - ox;
         const cy = overlay.centre.y - oy;
-        var min_y: f32 = std.math.floatMax(f32);
-        for (overlay.corners) |c| min_y = @min(min_y, c.y);
 
         // Selection: an orange keyline over a black one, so it reads on a
         // bright sprite and on the dark grid alike. The box is ORIENTED and
@@ -2036,6 +2310,127 @@ pub const UiDriver = struct {
         var rot_buf: [64:0]u8 = undefined;
         const box_rotate = std.fmt.bufPrint(rot_buf[0 .. rot_buf.len - 1], "rotate({d:.1}deg)", .{deg}) catch "";
         rot_buf[box_rotate.len] = 0;
+
+        // A faint keyline four pixels out, like the reference's outer ring:
+        // the selection stays readable over a bright sprite without a shadow.
+        self.view.setVisible("gizmo_glow", true);
+        self.px("gizmo_glow", "left", cx - overlay.box_w * 0.5 - 4);
+        self.px("gizmo_glow", "top", cy - overlay.box_h * 0.5 - 4);
+        self.px("gizmo_glow", "width", overlay.box_w + 8);
+        self.px("gizmo_glow", "height", overlay.box_h + 8);
+        self.view.setStyle("gizmo_glow", "transform", &rot_buf);
+
+        // ── Light gizmo ──────────────────────────────────────────────────
+        // A point light draws its reach as a rim with a radius knob, a spot
+        // adds its two cone edges and width knobs, and a directional light is
+        // a steering ring plus an arrow. The colour comes from the light, so
+        // the chrome and the beam agree without a second palette.
+        if (overlay.light != .none and overlay.light_enabled) {
+            const lc = overlay.light_color;
+            const lr: u8 = @intFromFloat(std.math.clamp(lc[0], 0, 1) * 255.0 + 0.5);
+            const lg: u8 = @intFromFloat(std.math.clamp(lc[1], 0, 1) * 255.0 + 0.5);
+            const lb: u8 = @intFromFloat(std.math.clamp(lc[2], 0, 1) * 255.0 + 0.5);
+            const css = std.fmt.bufPrint(self.light_css[0 .. self.light_css.len - 1], "#{x:0>2}{x:0>2}{x:0>2}", .{ lr, lg, lb }) catch "#ffd166";
+            self.light_css[css.len] = 0;
+            self.view.setStyle("gizmo_light_ring", "border-color", &self.light_css);
+            self.view.setStyle("gizmo_light_line_a", "background-color", &self.light_css);
+            self.view.setStyle("gizmo_light_line_b", "background-color", &self.light_css);
+            self.view.setStyle("gizmo_light_dir", "background-color", &self.light_css);
+            self.view.setStyle("gizmo_light_head_img", "image-color", &self.light_css);
+            self.view.setStyle("gizmo_light_handle", "background-color", &self.light_css);
+            self.view.setStyle("gizmo_light_cone_a", "background-color", &self.light_css);
+            self.view.setStyle("gizmo_light_cone_b", "background-color", &self.light_css);
+            self.view.setStyle("gizmo_light_icon", "background-color", &self.light_css);
+
+            const ring_r = if (overlay.light == .directional)
+                viewport_mod.light_ring_radius
+            else
+                @max(overlay.light_radius, 8.0);
+            self.view.setVisible("gizmo_light_ring_shadow", true);
+            self.px("gizmo_light_ring_shadow", "left", cx - ring_r - 3);
+            self.px("gizmo_light_ring_shadow", "top", cy - ring_r - 3);
+            self.px("gizmo_light_ring_shadow", "width", ring_r * 2 + 6);
+            self.px("gizmo_light_ring_shadow", "height", ring_r * 2 + 6);
+            self.px("gizmo_light_ring_shadow", "border-radius", ring_r + 3);
+            self.view.setVisible("gizmo_light_ring", true);
+            self.px("gizmo_light_ring", "left", cx - ring_r);
+            self.px("gizmo_light_ring", "top", cy - ring_r);
+            self.px("gizmo_light_ring", "width", ring_r * 2);
+            self.px("gizmo_light_ring", "height", ring_r * 2);
+            self.px("gizmo_light_ring", "border-radius", ring_r);
+            self.markGizmo("gizmo_light_ring", overlay, if (overlay.light == .directional) .light_dir else .light_radius);
+
+            // The hub is a two-ring dot: a light with no sprite still needs a
+            // pivot you can see and grab.
+            self.view.setVisible("gizmo_light_icon", true);
+            self.px("gizmo_light_icon", "left", cx - 5);
+            self.px("gizmo_light_icon", "top", cy - 5);
+
+            const a = overlay.light_angle;
+            switch (overlay.light) {
+                .point => {
+                    const hx = cx + @cos(a) * ring_r;
+                    const hy = cy + @sin(a) * ring_r;
+                    self.view.setVisible("gizmo_light_handle", true);
+                    self.px("gizmo_light_handle", "left", hx - 7);
+                    self.px("gizmo_light_handle", "top", hy - 7);
+                    self.markGizmo("gizmo_light_handle", overlay, .light_radius);
+                },
+                .spot => {
+                    const half = overlay.light_cone * 0.5;
+                    const a0 = a - half;
+                    const a1 = a + half;
+                    self.view.setVisible("gizmo_light_line_a", true);
+                    self.px("gizmo_light_line_a", "left", cx);
+                    self.px("gizmo_light_line_a", "top", cy - 1);
+                    self.px("gizmo_light_line_a", "width", ring_r);
+                    self.setRotate("gizmo_light_line_a", a0 * 180.0 / std.math.pi);
+                    self.view.setVisible("gizmo_light_line_b", true);
+                    self.px("gizmo_light_line_b", "left", cx);
+                    self.px("gizmo_light_line_b", "top", cy - 1);
+                    self.px("gizmo_light_line_b", "width", ring_r);
+                    self.setRotate("gizmo_light_line_b", a1 * 180.0 / std.math.pi);
+                    self.markGizmo("gizmo_light_line_a", overlay, .light_cone);
+                    self.markGizmo("gizmo_light_line_b", overlay, .light_cone);
+
+                    const e0x = cx + @cos(a0) * ring_r;
+                    const e0y = cy + @sin(a0) * ring_r;
+                    const e1x = cx + @cos(a1) * ring_r;
+                    const e1y = cy + @sin(a1) * ring_r;
+                    self.view.setVisible("gizmo_light_cone_a", true);
+                    self.px("gizmo_light_cone_a", "left", e0x - 5);
+                    self.px("gizmo_light_cone_a", "top", e0y - 5);
+                    self.markGizmo("gizmo_light_cone_a", overlay, .light_cone);
+                    self.view.setVisible("gizmo_light_cone_b", true);
+                    self.px("gizmo_light_cone_b", "left", e1x - 5);
+                    self.px("gizmo_light_cone_b", "top", e1y - 5);
+                    self.markGizmo("gizmo_light_cone_b", overlay, .light_cone);
+
+                    const hx = cx + @cos(a) * ring_r;
+                    const hy = cy + @sin(a) * ring_r;
+                    self.view.setVisible("gizmo_light_handle", true);
+                    self.px("gizmo_light_handle", "left", hx - 7);
+                    self.px("gizmo_light_handle", "top", hy - 7);
+                    self.markGizmo("gizmo_light_handle", overlay, .light_radius);
+                },
+                .directional => {
+                    const tip_x = cx + @cos(a) * viewport_mod.light_dir_len;
+                    const tip_y = cy + @sin(a) * viewport_mod.light_dir_len;
+                    self.view.setVisible("gizmo_light_dir", true);
+                    self.px("gizmo_light_dir", "left", cx);
+                    self.px("gizmo_light_dir", "top", cy - 1);
+                    self.px("gizmo_light_dir", "width", viewport_mod.light_dir_len - 10);
+                    self.setRotate("gizmo_light_dir", a * 180.0 / std.math.pi);
+                    self.markGizmo("gizmo_light_dir", overlay, .light_dir);
+                    self.view.setVisible("gizmo_light_head", true);
+                    self.px("gizmo_light_head", "left", tip_x - 10);
+                    self.px("gizmo_light_head", "top", tip_y - 10);
+                    self.setRotate("gizmo_light_head", a * 180.0 / std.math.pi);
+                    self.markGizmo("gizmo_light_head", overlay, .light_dir);
+                },
+                .none => {},
+            }
+        }
 
         self.view.setVisible("gizmo_box_shadow", true);
         self.px("gizmo_box_shadow", "left", cx - overlay.box_w * 0.5 - 1);
@@ -2255,8 +2650,42 @@ pub const UiDriver = struct {
         if (overlay.readout_len > 0) {
             self.view.setVisible("gizmo_readout", true);
             self.view.setText("gizmo_readout", overlay.readout[0..overlay.readout_len]);
-            self.px("gizmo_readout", "left", cx - 62);
-            self.px("gizmo_readout", "top", std.math.clamp(min_y - oy - 32, 2, hole_h - 24));
+            // The readout follows the hand, offset above-right like the
+            // reference: the value is where the user is looking anyway.
+            const mx = self.last_mouse_x - ox;
+            const my = self.last_mouse_y - oy;
+            self.px("gizmo_readout", "left", std.math.clamp(mx + 16, 2, geom.center_w - 128));
+            self.px("gizmo_readout", "top", std.math.clamp(my - 36, 2, hole_h - 26));
+        } else if (overlay.held == .none and overlay.hover != .none) {
+            // Name the handle under the pointer. The cursor shape already
+            // hints at the gesture; the label says which axis, which corner.
+            const label: [:0]const u8 = switch (overlay.hover) {
+                .body => "Move object",
+                .move_x => "Move X",
+                .move_y => "Move Y",
+                .rotate => "Rotate",
+                .scale_nw => "Scale NW",
+                .scale_ne => "Scale NE",
+                .scale_se => "Scale SE",
+                .scale_sw => "Scale SW",
+                .scale_n => "Scale N",
+                .scale_e => "Scale E",
+                .scale_s => "Scale S",
+                .scale_w => "Scale W",
+                .scale_center => "Scale uniform",
+                .light_radius => "Light radius",
+                .light_cone => "Cone angle",
+                .light_dir => "Light direction",
+                .none => "",
+            };
+            if (label.len != 0) {
+                self.view.setVisible("gizmo_hint", true);
+                self.view.setText("gizmo_hint", label);
+                const mx = self.last_mouse_x - ox;
+                const my = self.last_mouse_y - oy;
+                self.px("gizmo_hint", "left", std.math.clamp(mx + 14, 2, geom.center_w - 118));
+                self.px("gizmo_hint", "top", std.math.clamp(my + 18, 2, hole_h - 24));
+            }
         }
     }
 
@@ -2312,6 +2741,34 @@ pub const UiDriver = struct {
         out += tail.len;
         self.code_view_buf[out] = 0;
         self.view.setText("code_pane", &self.code_view_buf);
+    }
+
+    /// Two quiet pills borrowed from the viewport reference: what the gizmo
+    /// will do (mode + space + snap), and where the camera is. Both are read
+    /// from the editor, never mirrored in driver state.
+    fn syncViewportHud(self: *UiDriver) void {
+        const vp = &self.ed.viewport;
+        const mode: []const u8 = if (vp.tool == .tile)
+            "Tiles"
+        else switch (vp.gizmo) {
+            .move => "Move",
+            .rotate => "Rotate",
+            .scale => "Scale",
+        };
+        const space: []const u8 = if (self.local_space) "Local" else "Global";
+        var buf: [64:0]u8 = undefined;
+        const text = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s} · {s}{s}", .{
+            mode, space, if (vp.snap) " · Snap" else "",
+        }) catch "Viewport";
+        buf[text.len] = 0;
+        self.view.setText("vp_mode_hud", &buf);
+
+        var cam_buf: [64:0]u8 = undefined;
+        const cam = std.fmt.bufPrint(cam_buf[0 .. cam_buf.len - 1], "cam {d:.1}, {d:.1} · zoom {d:.2}", .{
+            vp.cam.cx, vp.cam.cy, vp.cam.zoom,
+        }) catch "cam";
+        cam_buf[cam.len] = 0;
+        self.view.setText("vp_cam_hud", &cam_buf);
     }
 
     fn syncViewportStats(self: *UiDriver) void {
@@ -2581,7 +3038,12 @@ pub const UiDriver = struct {
         }
         self.view.setVisible("game_view", self.ed.workspace == .game);
         self.view.setVisible("viewport_stats", self.ed.workspace == .scene);
-        if (self.ed.workspace == .scene) self.syncViewportStats();
+        self.view.setVisible("vp_mode_hud", self.ed.workspace == .scene);
+        self.view.setVisible("vp_cam_hud", self.ed.workspace == .scene);
+        if (self.ed.workspace == .scene) {
+            self.syncViewportStats();
+            self.syncViewportHud();
+        }
         self.view.setVisible("view_tools", self.ed.workspace == .scene);
         self.view.setVisible("axis_gizmo", self.ed.workspace == .scene);
         const script_mode = self.ed.workspace == .script;
@@ -2591,6 +3053,7 @@ pub const UiDriver = struct {
             self.view.setVisible("transform_section", false);
             self.view.setVisible("sprite_section", false);
             self.view.setVisible("physics_section", false);
+            self.view.setVisible("light_section", false);
         }
         self.syncGame();
         self.syncDebug();

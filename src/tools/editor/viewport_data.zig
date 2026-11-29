@@ -112,7 +112,18 @@ pub const Handle = enum {
     scale_w,
     /// The centre handle: a uniform scale.
     scale_center,
+    /// The light's reach: the rim of a point light, or the beam length of a
+    /// spot. Dragging it changes `radius`, not the Transform.
+    light_radius,
+    /// A spot's cone edge: dragging widens or narrows `cone_angle`.
+    light_cone,
+    /// A directional light's arrow: dragging turns its `angle`.
+    light_dir,
 };
+
+/// The shape of the light on the selection, if any. The editor draws a
+/// different gizmo per shape, and the hit tests must agree with the pixels.
+pub const LightShape = enum { none, point, spot, directional };
 
 /// What the OS pointer should look like over the scene. The platform maps
 /// these to the standard GLFW cursors; the viewport only says what the
@@ -143,10 +154,19 @@ const grid_min_px: f32 = 12.0;
 const grid_max_px: f32 = 96.0;
 /// Handle hit radius, in screen pixels.
 const handle_hit_px: f32 = 11.0;
-/// How long the move arrows are, in screen pixels.
-const arrow_len: f32 = 86.0;
+/// Bounds for the move arrows' length, in screen pixels.
+const arrow_len_min: f32 = 82.0;
+const arrow_len_max: f32 = 160.0;
+const arrow_pad: f32 = 48.0;
 /// How far the rotation ring sits outside the box, in screen pixels.
 const ring_pad: f32 = 32.0;
+/// The directional light's steering ring and its arrow length, in screen px.
+/// Exported so the RML overlay and the hit test cannot drift apart.
+pub const light_ring_radius: f32 = 52.0;
+pub const light_dir_len: f32 = 78.0;
+/// The cone width a spot drag may reach, in radians.
+const cone_min: f32 = 0.10471976; // 6°
+const cone_max: f32 = 2.9670597; // 170°
 /// The rotation snap step, in radians (15°, Godot's default).
 const rotate_snap: f32 = std.math.pi / 12.0;
 
@@ -167,6 +187,9 @@ const grid_layer: u16 = 0;
 const col_grid_minor = [4]u8{ 26, 36, 50, 18 };
 const col_grid_major = [4]u8{ 34, 46, 64, 30 };
 const col_grid_emphasis = [4]u8{ 46, 62, 84, 46 };
+/// The snap lattice is deliberately a different hue from the (neutral)
+/// grid, so "these are the points I will snap to" is legible at a glance.
+const col_snap_dot = [4]u8{ 88, 166, 255, 96 };
 const col_axis_x = [4]u8{ 255, 77, 106, 84 };
 const col_axis_y = [4]u8{ 62, 224, 138, 84 };
 
@@ -217,7 +240,75 @@ const Box = struct {
     /// own axes, so these are the half extents before rotation — not the
     /// larger axis-aligned bounds.
     screen_half: Vec2,
+    /// The light riding this selection, if any. A light does not need a
+    /// sprite: a spot on an empty actor is the normal way to light a room.
+    light: LightShape = .none,
+    light_enabled: bool = false,
+    light_color: [4]f32 = .{ 1, 1, 1, 1 },
+    /// Reach in SCREEN pixels, so the rim and the hit test are one number.
+    light_radius: f32 = 0,
+    /// Direction the beam points/travels, radians (screen space, y down).
+    light_angle: f32 = 0,
+    /// A spot's full opening, radians.
+    light_cone: f32 = 0,
 };
+
+/// One read of the selection's light components, normalized so the gizmo and
+/// the drag code do not each branch on the component type.
+pub const LightInfo = struct {
+    shape: LightShape,
+    enabled: bool,
+    color: [4]f32,
+    radius: f32,
+    angle: f32,
+    cone: f32,
+    cast_shadows: bool,
+};
+
+pub fn readLight(world: *ecs.World, e: Entity) ?LightInfo {
+    if (world.get(e, ecs.components.DirectionalLight2D)) |l| return .{
+        .shape = .directional,
+        .enabled = l.base.enabled,
+        .color = l.base.color,
+        .radius = 0,
+        .angle = l.angle,
+        .cone = 0,
+        .cast_shadows = l.base.cast_shadows,
+    };
+    if (world.get(e, ecs.components.SpotLight2D)) |l| return .{
+        .shape = .spot,
+        .enabled = l.base.enabled,
+        .color = l.base.color,
+        .radius = l.radius,
+        .angle = l.angle,
+        .cone = @abs(l.cone_angle),
+        .cast_shadows = l.base.cast_shadows,
+    };
+    if (world.get(e, ecs.components.PointLight2D)) |l| return .{
+        .shape = .point,
+        .enabled = l.base.enabled,
+        .color = l.base.color,
+        .radius = l.radius,
+        .angle = 0,
+        .cone = 0,
+        .cast_shadows = l.base.cast_shadows,
+    };
+    if (world.get(e, ecs.components.Light2D)) |l| return .{
+        .shape = switch (l.kind) {
+            .point => .point,
+            .spot => .spot,
+            .directional => .directional,
+            .ambient => .none,
+        },
+        .enabled = true,
+        .color = l.color,
+        .radius = l.radius,
+        .angle = l.angle,
+        .cone = @abs(l.cone_angle),
+        .cast_shadows = l.cast_shadows,
+    };
+    return null;
+}
 
 pub const Viewport = struct {
     tool: Tool = .cursor,
@@ -241,6 +332,10 @@ pub const Viewport = struct {
     /// Whether a drag snaps to the grid. Ctrl holds the override, so this is
     /// the default rather than a lock.
     snap: bool = true,
+    /// Ctrl is down with the cursor tool and snapping enabled. The underlay
+    /// draws the snap lattice exactly while this is true, so the grid shows
+    /// WHERE the next drag will quantise instead of merely saying "snap on".
+    snap_active: bool = false,
 
     /// The camera, persistent across frames and scenes (a viewport that snaps
     /// home on every undo is not a viewport). The runtime's own shape: the
@@ -264,6 +359,12 @@ pub const Viewport = struct {
     grabbed_rot: f32 = 0,
     grabbed_scale: Vec2 = .{ .x = 1, .y = 1 },
     grabbed_size: Vec2 = .{ .x = 1, .y = 1 },
+    // Grab-time light values, so Escape restores a light handle exactly like
+    // it restores a transform.
+    grabbed_light_radius: f32 = 0,
+    grabbed_light_angle: f32 = 0,
+    grabbed_light_cone: f32 = 0,
+    grabbed_light: LightShape = .none,
     /// The world point under the pointer at the grab. Every drag is measured
     /// from it, so a drag is a DELTA and not an absolute position — which is
     /// what makes an axis-constrained move along a rotated axis work.
@@ -455,6 +556,7 @@ pub const Viewport = struct {
         const local = vp.localPoint(mouse);
         vp.cursor_world = vp.cam.targetToWorld(mouse);
         vp.selected_count = ed.selectedCount();
+        vp.snap_active = vp.snap and m.ctrl and vp.tool == .cursor;
 
         // The first frame with a known region — and every frame after a scene
         // is replaced — fits the content into the view. An editor that opens
@@ -609,6 +711,8 @@ pub const Viewport = struct {
             .scale_n, .scale_s => .axis_y,
             .rotate => .rotate,
             .scale_nw, .scale_ne, .scale_se, .scale_sw, .scale_center => .scale,
+            .light_radius => .scale,
+            .light_cone, .light_dir => .rotate,
             .none => .arrow,
         };
     }
@@ -636,9 +740,56 @@ pub const Viewport = struct {
                 }
             }
         }
+        if (vp.grab_entity) |e| {
+            if (ed.world().isAlive(e)) vp.restoreLightGrab(ed, e);
+        }
         vp.releaseGrab();
         vp.edited_this_frame = true;
         return true;
+    }
+
+    fn restoreLightGrab(vp: *Viewport, ed: *Editor, e: Entity) void {
+        const world = ed.world();
+        switch (vp.grabbed) {
+            .light_radius => {
+                if (world.get(e, ecs.components.PointLight2D)) |l| {
+                    var n = l.*;
+                    n.radius = vp.grabbed_light_radius;
+                    ed.queueSet(e, ecs.components.PointLight2D, n);
+                } else if (world.get(e, ecs.components.SpotLight2D)) |l| {
+                    var n = l.*;
+                    n.radius = vp.grabbed_light_radius;
+                    ed.queueSet(e, ecs.components.SpotLight2D, n);
+                } else if (world.get(e, ecs.components.Light2D)) |l| {
+                    var n = l.*;
+                    n.radius = vp.grabbed_light_radius;
+                    ed.queueSet(e, ecs.components.Light2D, n);
+                }
+            },
+            .light_cone => {
+                if (world.get(e, ecs.components.SpotLight2D)) |l| {
+                    var n = l.*;
+                    n.cone_angle = vp.grabbed_light_cone;
+                    ed.queueSet(e, ecs.components.SpotLight2D, n);
+                } else if (world.get(e, ecs.components.Light2D)) |l| {
+                    var n = l.*;
+                    n.cone_angle = vp.grabbed_light_cone;
+                    ed.queueSet(e, ecs.components.Light2D, n);
+                }
+            },
+            .light_dir => {
+                if (world.get(e, ecs.components.DirectionalLight2D)) |l| {
+                    var n = l.*;
+                    n.angle = vp.grabbed_light_angle;
+                    ed.queueSet(e, ecs.components.DirectionalLight2D, n);
+                } else if (world.get(e, ecs.components.Light2D)) |l| {
+                    var n = l.*;
+                    n.angle = vp.grabbed_light_angle;
+                    ed.queueSet(e, ecs.components.Light2D, n);
+                }
+            },
+            else => {},
+        }
     }
 
     fn refreshHover(vp: *Viewport, ed: *Editor, mouse: Vec2, mouse_w: Vec2) void {
@@ -655,7 +806,7 @@ pub const Viewport = struct {
             }
         }
 
-        if (pickEntity(ed.world(), mouse_w)) |e| vp.hover = .{ .entity = e };
+        if (pickEntity(ed.world(), mouse_w, vp.cam.zoom)) |e| vp.hover = .{ .entity = e };
     }
 
     fn beginGrab(vp: *Viewport, ed: *Editor, mouse: Vec2, mouse_w: Vec2, ctrl: bool) void {
@@ -757,6 +908,11 @@ pub const Viewport = struct {
         // (picked in an earlier frame, sprite removed since) still moves.
         const sp = ed.world().get(e, ecs.components.Sprite);
         vp.grabbed_size = if (sp) |s| s.size else .{ .x = 1, .y = 1 };
+        const light = readLight(ed.world(), e);
+        vp.grabbed_light = if (light) |l| l.shape else .none;
+        vp.grabbed_light_radius = if (light) |l| l.radius else 0;
+        vp.grabbed_light_angle = if (light) |l| l.angle else 0;
+        vp.grabbed_light_cone = if (light) |l| l.cone else 0;
         // The angle and the radius at the grab: the rotation and the uniform
         // scale are both measured from here, so the handle does not jump when
         // the drag starts.
@@ -765,6 +921,64 @@ pub const Viewport = struct {
         vp.last_angle = vp.grab_angle;
         vp.turn_accum = 0;
         vp.grab_radius = @sqrt(rel.x * rel.x + rel.y * rel.y);
+    }
+
+    /// Light handles edit the LIGHT, not the Transform: a radius drag that
+    /// also moved the lamp would slide the hotspot out from under the beam.
+    fn dragLight(vp: *Viewport, ed: *Editor, e: Entity, mouse_w: Vec2, snap: bool) void {
+        const world = ed.world();
+        const t = world.get(e, ecs.components.Transform) orelse return;
+        const info = readLight(world, e) orelse return;
+        const rel = mouse_w.sub(t.position);
+
+        if (vp.grabbed == .light_radius) {
+            var r = @max(@sqrt(rel.x * rel.x + rel.y * rel.y), 1);
+            if (snap) r = @max(@round(r / vp.gridCell()) * vp.gridCell(), 1);
+            if (world.get(e, ecs.components.PointLight2D)) |l| {
+                var n = l.*;
+                n.radius = r;
+                ed.queueSet(e, ecs.components.PointLight2D, n);
+            } else if (world.get(e, ecs.components.SpotLight2D)) |l| {
+                var n = l.*;
+                n.radius = r;
+                ed.queueSet(e, ecs.components.SpotLight2D, n);
+            } else if (world.get(e, ecs.components.Light2D)) |l| {
+                var n = l.*;
+                n.radius = r;
+                ed.queueSet(e, ecs.components.Light2D, n);
+            }
+            return;
+        }
+
+        if (vp.grabbed == .light_cone) {
+            if (info.shape != .spot) return;
+            const a = std.math.atan2(rel.y, rel.x);
+            var cone = std.math.clamp(@abs(wrapPi(a - info.angle)) * 2.0, cone_min, cone_max);
+            if (snap) cone = @round(cone / rotate_snap) * rotate_snap;
+            if (world.get(e, ecs.components.SpotLight2D)) |l| {
+                var n = l.*;
+                n.cone_angle = cone;
+                ed.queueSet(e, ecs.components.SpotLight2D, n);
+            } else if (world.get(e, ecs.components.Light2D)) |l| {
+                var n = l.*;
+                n.cone_angle = cone;
+                ed.queueSet(e, ecs.components.Light2D, n);
+            }
+            return;
+        }
+
+        // light_dir: the sun's travel direction. Snap to 15° like a transform.
+        var a = std.math.atan2(rel.y, rel.x);
+        if (snap) a = @round(a / rotate_snap) * rotate_snap;
+        if (world.get(e, ecs.components.DirectionalLight2D)) |l| {
+            var n = l.*;
+            n.angle = wrapPi(a);
+            ed.queueSet(e, ecs.components.DirectionalLight2D, n);
+        } else if (world.get(e, ecs.components.Light2D)) |l| {
+            var n = l.*;
+            n.angle = wrapPi(a);
+            ed.queueSet(e, ecs.components.Light2D, n);
+        }
     }
 
     fn dragTo(vp: *Viewport, ed: *Editor, mouse_w: Vec2, ctrl: bool, shift: bool) void {
@@ -780,6 +994,15 @@ pub const Viewport = struct {
         };
 
         const snap = ctrl and vp.snap;
+
+        switch (vp.grabbed) {
+            .light_radius, .light_cone, .light_dir => {
+                vp.dragLight(ed, e, mouse_w, snap);
+                vp.edited_this_frame = true;
+                return;
+            },
+            else => {},
+        }
 
         switch (vp.grabbed) {
             .none => {},
@@ -954,6 +1177,9 @@ pub const Viewport = struct {
                 }
                 t.scale = s;
             },
+            // Handled above, before the transform write: a light drag edits the
+            // light component, not the Transform.
+            .light_radius, .light_cone, .light_dir => {},
         }
 
         // One undo act per drag (Model.set coalesces the key) — and the
@@ -994,9 +1220,13 @@ pub const Viewport = struct {
     /// draw and no corners to hit).
     fn selectionBox(vp: *Viewport, ed: *Editor, sel: Entity) ?Box {
         const t = ed.world().get(sel, ecs.components.Transform) orelse return null;
-        const sp = ed.world().get(sel, ecs.components.Sprite) orelse return null;
-        const hx = sp.size.x * 0.5 * @abs(t.scale.x);
-        const hy = sp.size.y * 0.5 * @abs(t.scale.y);
+        const sp = ed.world().get(sel, ecs.components.Sprite);
+        const light = readLight(ed.world(), sel);
+        // A light with no sprite is still a selectable actor: that is how a
+        // room gets lit without an invisible quad pretending to be a lamp.
+        if (sp == null and light == null) return null;
+        const hx = if (sp) |s| s.size.x * 0.5 * @abs(t.scale.x) else 0;
+        const hy = if (sp) |s| s.size.y * 0.5 * @abs(t.scale.y) else 0;
 
         // The local corners, in the object's frame (y up): the top-left is at
         // (-x, +y).
@@ -1028,9 +1258,19 @@ pub const Viewport = struct {
         const y_dir = if (is_local) Vec2{ .x = -s, .y = -c } else Vec2{ .x = 0, .y = -1 };
         const half_screen_x = hx * vp.cam.zoom;
         const half_screen_y = hy * vp.cam.zoom;
+        const half_diag = @sqrt(half_screen_x * half_screen_x + half_screen_y * half_screen_y);
+        // The gizmo speaks screen angles (y grows down); the component stores
+        // world angles (y grows up). Convert once, here, so the rim/drag maths
+        // never has to remember which convention it is in.
+        const light_angle_screen = if (light) |l| -l.angle else 0;
         // The arrows radiate from the PIVOT, as in the reference gizmo: the
         // box already says where the sprite ends, and a shaft that starts at
         // its edge reads as part of the box instead of as an axis.
+        //
+        // Their length follows the selection: a fixed 86 px arrow disappears
+        // inside a large sprite and crowds a small one. The reference's own
+        // clamp keeps the gizmo readable at both extremes.
+        const arrow = std.math.clamp(half_diag + arrow_pad, arrow_len_min, arrow_len_max);
         const x_base = centre;
         const y_base = centre;
 
@@ -1040,25 +1280,85 @@ pub const Viewport = struct {
             .centre = centre,
             .x_base = x_base,
             .y_base = y_base,
-            .x_tip = x_base.add(x_dir.scale(arrow_len)),
-            .y_tip = y_base.add(y_dir.scale(arrow_len)),
-            .ring_radius = @max(@sqrt(half_screen_x * half_screen_x + half_screen_y * half_screen_y) + ring_pad, 64.0),
+            .x_tip = x_base.add(x_dir.scale(arrow)),
+            .y_tip = y_base.add(y_dir.scale(arrow)),
+            .ring_radius = @max(half_diag + ring_pad, 64.0),
             .position = t.position,
             .rotation = t.rotation,
             .scale = t.scale,
-            .size = sp.size,
+            .size = if (sp) |spr| spr.size else .{ .x = 0, .y = 0 },
             .screen_half = .{ .x = half_screen_x, .y = half_screen_y },
+            .light = if (light) |l| l.shape else .none,
+            .light_enabled = if (light) |l| l.enabled else false,
+            .light_color = if (light) |l| l.color else .{ 1, 1, 1, 1 },
+            .light_radius = if (light) |l| l.radius * vp.cam.zoom else 0,
+            .light_angle = light_angle_screen,
+            .light_cone = if (light) |l| l.cone else 0,
         };
     }
 
     /// Which handle, if any, is under the pointer.
     fn hitHandle(vp: *Viewport, ed: *Editor, sel: Entity, mouse: Vec2) ?Handle {
         const box = vp.selectionBox(ed, sel) orelse return null;
+        // Light handles win over the transform gizmo: they are the only way
+        // to size a beam, and they sit outside the box where an arrow would
+        // otherwise steal the click. They are drawn under the transform gizmo
+        // but their hit areas do not overlap it except at the pivot.
+        if (box.light != .none and box.light_enabled) {
+            if (vp.hitLightHandle(box, mouse)) |h| return h;
+        }
         return switch (vp.gizmo) {
             .move => vp.hitMoveHandle(box, mouse),
             .rotate => vp.hitRotateHandle(box, mouse),
             .scale => vp.hitScaleHandle(box, mouse),
         };
+    }
+
+    fn hitLightHandle(vp: *Viewport, box: Box, mouse: Vec2) ?Handle {
+        _ = vp;
+        switch (box.light) {
+            .none => {},
+            .point => {
+                const rim: Vec2 = .{
+                    .x = box.centre.x + @cos(box.light_angle) * box.light_radius,
+                    .y = box.centre.y + @sin(box.light_angle) * box.light_radius,
+                };
+                if (near(rim, mouse, 15)) return .light_radius;
+                if (@abs(distance(mouse, box.centre) - box.light_radius) <= 10) return .light_radius;
+            },
+            .spot => {
+                const half = box.light_cone * 0.5;
+                const a0 = box.light_angle - half;
+                const a1 = box.light_angle + half;
+                const rim: Vec2 = .{
+                    .x = box.centre.x + @cos(box.light_angle) * box.light_radius,
+                    .y = box.centre.y + @sin(box.light_angle) * box.light_radius,
+                };
+                if (near(rim, mouse, 15)) return .light_radius;
+                const e0: Vec2 = .{
+                    .x = box.centre.x + @cos(a0) * box.light_radius,
+                    .y = box.centre.y + @sin(a0) * box.light_radius,
+                };
+                const e1: Vec2 = .{
+                    .x = box.centre.x + @cos(a1) * box.light_radius,
+                    .y = box.centre.y + @sin(a1) * box.light_radius,
+                };
+                if (near(e0, mouse, 14) or near(e1, mouse, 14)) return .light_cone;
+                if (segmentNear(box.centre, e0, mouse, 9)) return .light_cone;
+                if (segmentNear(box.centre, e1, mouse, 9)) return .light_cone;
+            },
+            .directional => {
+                const d = distance(mouse, box.centre);
+                if (@abs(d - light_ring_radius) <= 14) return .light_dir;
+                const tip: Vec2 = .{
+                    .x = box.centre.x + @cos(box.light_angle) * light_dir_len,
+                    .y = box.centre.y + @sin(box.light_angle) * light_dir_len,
+                };
+                if (near(tip, mouse, 15)) return .light_dir;
+                if (segmentNear(box.centre, tip, mouse, 10)) return .light_dir;
+            },
+        }
+        return null;
     }
 
     fn hitMoveHandle(vp: *Viewport, box: Box, mouse: Vec2) ?Handle {
@@ -1138,6 +1438,14 @@ pub const Viewport = struct {
         /// the chrome are not guaranteed to carry the delta/degree glyphs.
         readout: [40]u8 = std.mem.zeroes([40]u8),
         readout_len: usize = 0,
+        /// The light on the selection, if any. The driver draws the matching
+        /// rim/cone/arrow and fades nothing in when the light is disabled.
+        light: LightShape = .none,
+        light_enabled: bool = false,
+        light_color: [4]f32 = .{ 1, 1, 1, 1 },
+        light_radius: f32 = 0,
+        light_angle: f32 = 0,
+        light_cone: f32 = 0,
     };
 
     pub fn overlayGeometry(vp: *Viewport, ed: *Editor) ?Overlay {
@@ -1164,6 +1472,12 @@ pub const Viewport = struct {
             .box_h = @max(box.screen_half.y * 2.0, 1.0),
             .hover = hover,
             .held = vp.grabbed,
+            .light = box.light,
+            .light_enabled = box.light_enabled,
+            .light_color = box.light_color,
+            .light_radius = box.light_radius,
+            .light_angle = box.light_angle,
+            .light_cone = box.light_cone,
         };
         vp.fillReadout(&out, box, ed);
         return out;
@@ -1193,6 +1507,9 @@ pub const Viewport = struct {
                 break :blk std.fmt.bufPrint(&out.readout, "{c} {d:.1}", .{ name, along }) catch "";
             },
             .rotate => std.fmt.bufPrint(&out.readout, "{d:.1} deg", .{wrapPi(box.rotation) * 180.0 / std.math.pi}) catch "",
+            .light_radius => std.fmt.bufPrint(&out.readout, "r {d:.0}", .{box.light_radius / vp.cam.zoom}) catch "",
+            .light_cone => std.fmt.bufPrint(&out.readout, "cone {d:.0} deg", .{box.light_cone * 180.0 / std.math.pi}) catch "",
+            .light_dir => std.fmt.bufPrint(&out.readout, "dir {d:.0} deg", .{wrapPi(-box.light_angle) * 180.0 / std.math.pi}) catch "",
             .scale_nw, .scale_ne, .scale_se, .scale_sw,
             .scale_n, .scale_e, .scale_s, .scale_w, .scale_center =>
                 std.fmt.bufPrint(&out.readout, "{d:.2} x {d:.2}", .{ box.scale.x, box.scale.y }) catch "",
@@ -1208,11 +1525,39 @@ pub const Viewport = struct {
     /// grid is under every entity of its layer, every time, with no second
     /// draw pass to pay for.
     pub fn pushUnderlay(vp: *Viewport, r2d: *render2d.Renderer2D) void {
-        if (!vp.show_grid) return;
+        if (!vp.show_grid and !vp.snap_active) return;
 
         const bounds = vp.cam.worldBounds();
         const cell = vp.gridCell();
         const zoom = vp.cam.zoom;
+
+        // The snap lattice: a dot on every second grid intersection while
+        // Ctrl is held. Two cells apart keeps it from reading as a texture at
+        // low zoom; the cap keeps a 4K viewport from flooding the batch.
+        if (vp.snap_active) {
+            const step = cell * 2.0;
+            // A 1080p view at the tightest grid spacing is ~3.6k dots; the cap
+            // is a backstop, not a design limit, so it must sit above that.
+            const cap: usize = 4096;
+            var dots: usize = 0;
+            var dx = @floor(bounds.min.x / step) * step;
+            while (dx <= bounds.max.x and dots < cap) : (dx += step) {
+                var dy = @floor(bounds.min.y / step) * step;
+                while (dy <= bounds.max.y and dots < cap) : (dy += step) {
+                    _ = r2d.pushInstance(.{
+                        .pos = .{ dx, dy },
+                        .half = .{ 1.5 / zoom, 1.5 / zoom },
+                        .uv = .{ 0, 0, std.math.maxInt(u16), std.math.maxInt(u16) },
+                        .color = col_snap_dot,
+                        .slot = debug_slot,
+                        .shape = 0,
+                        .layer = grid_layer,
+                    });
+                    dots += 1;
+                }
+            }
+        }
+        if (!vp.show_grid) return;
 
         // A one-screen-pixel-thick line, which means its world thickness must
         // follow the zoom.
@@ -1428,7 +1773,7 @@ fn entitiesInRect(
 /// layer, then the stable order inside it, then the later slot — the exact
 /// tie-breaks the renderer's painter's sort uses, so picking and drawing
 /// can never disagree about what is on top.
-fn pickEntity(world: *ecs.World, mouse_w: Vec2) ?Entity {
+fn pickEntity(world: *ecs.World, mouse_w: Vec2, zoom: f32) ?Entity {
     var best: ?Entity = null;
     var best_layer: u16 = 0;
     var best_order: i32 = std.math.minInt(i32);
@@ -1456,6 +1801,22 @@ fn pickEntity(world: *ecs.World, mouse_w: Vec2) ?Entity {
             best_order = sp.order;
             best_slot = slot;
         }
+    }
+    if (best != null) return best;
+
+    // A light without a sprite has no quad to click, so its pivot is the
+    // target. The screen-space radius keeps it clickable at every zoom, and
+    // it is deliberately small: clicking inside a 500-unit light should not
+    // select it, or a lamp would swallow every click in the room.
+    var pick_slot: usize = 0;
+    while (pick_slot < world.slotCount()) : (pick_slot += 1) {
+        const e = world.entityAtSlot(pick_slot) orelse continue;
+        if (world.get(e, ecs.components.Sprite) != null) continue;
+        const t = world.get(e, ecs.components.Transform) orelse continue;
+        if (readLight(world, e) == null) continue;
+        const dx = (mouse_w.x - t.position.x) * zoom;
+        const dy = (mouse_w.y - t.position.y) * zoom;
+        if (dx * dx + dy * dy <= 14.0 * 14.0) return e;
     }
     return best;
 }

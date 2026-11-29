@@ -1602,6 +1602,12 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
     defer lighting.deinit();
+    // `collect` appends with `appendAssumeCapacity`, and the editor never
+    // called `reserve`: the first scene with a 2D light panicked on frame one.
+    // One generous reservation covers an editor scene; the list is reused, so
+    // it is paid once at boot, not per frame.
+    lighting.lighting.reserve(1024, 256) catch |err|
+        log.warn("lighting reserve failed: {s}", .{@errorName(err)});
 
     // Automatic occluders in the viewport use the SAME seam as the game: a
     // page's alpha becomes the silhouette the moment that page uploads. Eager

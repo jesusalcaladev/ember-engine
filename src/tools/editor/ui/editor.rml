@@ -248,6 +248,7 @@
       .section.sprite .section-head { background-color: #232323; border-left-color: #4caf78; }
       .section.physics .section-head { background-color: #232323; border-left-color: #e0a458; }
       .section.script .section-head { background-color: #232323; border-left-color: #c792ea; }
+      .section.light .section-head { background-color: #232323; border-left-color: #ffd166; }
       .sec-dot { display: inline-block; width: 6px; height: 6px; border-radius: 3px;
                  background-color: #8a8a8a; margin-right: 8px; }
       .component-head { display: flex; flex-direction: row; align-items: center;
@@ -286,6 +287,9 @@
       .viewport-shading { display: block; position: absolute; left: 10px; top: 28px;
                           background-color: #202020; color: #a9bdd6; font-size: 10px;
                           border-radius: 3px; padding: 3px 8px; pointer-events: none; }
+      .color-swatch { display: inline-block; width: 16px; height: 16px;
+                      border-width: 1px; border-color: #0b0f14; border-radius: 3px;
+                      background-color: #ffffff; margin-right: 6px; }
 
 
       .dock-path { display: block; position: absolute; left: 10px; top: 34px;
@@ -309,10 +313,12 @@
          every colored piece has a dark twin behind it instead. */
       .gizmo-layer { display: block; position: absolute; left: 0; top: 0;
                      width: 100%; height: 100%; pointer-events: none; }
+      .gizmo-glow { display: none; position: absolute; border-width: 1px;
+                    border-color: rgba(255,159,28,0.30); border-radius: 5px; }
       .gizmo-box-shadow { display: none; position: absolute; border-width: 1px;
                           border-color: rgba(3,5,9,0.92); }
       .gizmo-box { display: none; position: absolute; border-width: 2px;
-                   border-color: #ff9f1c; }
+                   border-color: #ff9f1c; border-radius: 3px; }
       .gizmo-box.hot { border-color: #ffffff; }
       .gizmo-box.drag { border-color: #ffd166;
                         background-color: rgba(255,159,28,0.05); }
@@ -386,6 +392,44 @@
                        color: #ffffff; background-color: rgba(10,16,24,0.97);
                        border-width: 1px; border-color: #2a3542;
                        border-radius: 4px; }
+      .gizmo-light-ring-shadow { display: none; position: absolute; border-width: 4px;
+                                  border-color: rgba(3,5,9,0.78); border-radius: 60px; }
+      .gizmo-light-ring { display: none; position: absolute; border-width: 2px;
+                          border-color: #ffd166; border-radius: 60px; }
+      .gizmo-light-ring.hot { border-color: #ffffff; border-width: 3px; }
+      .gizmo-light-ring.drag { border-color: #ffd166; border-width: 3px; }
+      .gizmo-light-line { display: none; position: absolute; height: 2px;
+                          border-radius: 1px; background-color: #ffd166;
+                          transform-origin-x: 0px; transform-origin-y: 50%; }
+      .gizmo-light-line.hot { background-color: #ffffff; }
+      .gizmo-light-line.drag { background-color: #ffd166; }
+      .gizmo-light-handle { display: none; position: absolute; width: 14px; height: 14px;
+                            border-radius: 7px; border-width: 2px; border-color: #0b0f14;
+                            background-color: #ffd166; }
+      .gizmo-light-corner { display: none; position: absolute; width: 10px; height: 10px;
+                            border-radius: 2px; border-width: 1px; border-color: #0b0f14;
+                            background-color: #ffd166; }
+      .gizmo-light-icon { display: none; position: absolute; width: 10px; height: 10px;
+                          border-radius: 5px; border-width: 2px; border-color: #0b0f14;
+                          background-color: #ffd166; }
+      .gizmo-light-head { display: none; position: absolute; width: 20px; height: 20px;
+                          transform-origin-x: 50%; transform-origin-y: 50%; }
+      .gizmo-light-head img { width: 20px; height: 20px; image-color: #ffd166; }
+      .gizmo-light-handle.hot, .gizmo-light-corner.hot, .gizmo-light-icon.hot {
+                          background-color: #ffffff; }
+      .gizmo-light-handle.drag, .gizmo-light-corner.drag, .gizmo-light-icon.drag {
+                          background-color: #ffd166; border-color: #fff0c2; }
+      .gizmo-hint { display: none; position: absolute; width: 112px; height: 20px;
+                    line-height: 19px; text-align: center; font-size: 10px;
+                    color: #e6edf3; background-color: rgba(13,17,23,0.96);
+                    border-width: 1px; border-color: #30363d;
+                    border-radius: 4px; pointer-events: none; }
+      .vp-hud { display: block; position: absolute; padding: 3px 8px;
+                background-color: rgba(13,17,23,0.90); border-width: 1px;
+                border-color: #21262d; border-radius: 4px; color: #8b97a8;
+                font-size: 10px; pointer-events: none; }
+      .vp-hud-mode { right: 8px; top: 32px; }
+      .vp-hud-cam { right: 8px; bottom: 8px; }
 
 
       .ico { display: inline-block; width: 12px; height: 12px; margin-right: 3px; }
@@ -1082,7 +1126,20 @@
         <span class="viewport-crumb">SampleScene / Main Camera</span>
         <span class="viewport-shading">Shaded</span>
         <span id="viewport_stats" class="viewport-stats"></span>
+        <span id="vp_mode_hud" class="vp-hud vp-hud-mode">Move · Local</span>
+        <span id="vp_cam_hud" class="vp-hud vp-hud-cam">cam 0.0, 0.0 · zoom 1.00</span>
         <div id="gizmo_layer" class="gizmo-layer">
+        <div id="gizmo_glow" class="gizmo-glow"></div>
+        <div id="gizmo_light_ring_shadow" class="gizmo-light-ring-shadow"></div>
+        <div id="gizmo_light_ring" class="gizmo-light-ring"></div>
+        <div id="gizmo_light_line_a" class="gizmo-light-line"></div>
+        <div id="gizmo_light_line_b" class="gizmo-light-line"></div>
+        <div id="gizmo_light_dir" class="gizmo-light-line"></div>
+        <div id="gizmo_light_head" class="gizmo-light-head"><img id="gizmo_light_head_img" src="assets/icons/gizmo-arrow.png"/></div>
+        <div id="gizmo_light_cone_a" class="gizmo-light-corner"></div>
+        <div id="gizmo_light_cone_b" class="gizmo-light-corner"></div>
+        <div id="gizmo_light_handle" class="gizmo-light-handle"></div>
+        <div id="gizmo_light_icon" class="gizmo-light-icon"></div>
         <div id="gizmo_box_shadow" class="gizmo-box-shadow"></div>
         <div id="gizmo_box" class="gizmo-box"></div>
         <div id="gizmo_ring_shadow" class="gizmo-ring-shadow"></div>
@@ -1132,6 +1189,7 @@
         <div id="gizmo_head_y" class="gizmo-head y"><img src="assets/icons/gizmo-arrow.png"/></div>
         <div id="gizmo_c" class="gizmo-center"></div>
         <div id="gizmo_readout" class="gizmo-readout"></div>
+        <div id="gizmo_hint" class="gizmo-hint"></div>
         </div>
         <div id="view_tools" class="view-tools">
           <button id="view_space" class="active">Local</button>
@@ -1235,8 +1293,18 @@
             </div>
             <div id="row_sprite_layer" class="prop-row"><span class="prop-name">Layer</span><input type="text" id="insp_sprite_layer" value="0" /></div>
             <div id="row_sprite_order" class="prop-row"><span class="prop-name">Order</span><input type="text" id="insp_sprite_order" value="0" /></div>
+            <div id="row_sprite_tint" class="prop-row"><span class="prop-name">Tint</span><span id="insp_tint_swatch" class="color-swatch"></span><input type="text" id="insp_tint_hex" value="#FFFFFF" /></div>
             <div id="row_sprite_shape" class="prop-row"><span class="prop-name">Shape</span><span id="inspector_shape" class="muted">quad</span></div>
             <div id="generated_sprite" class="generated-rows"></div>
+          </div>
+          <div id="light_section" class="section light">
+            <div class="section-head"><img src="assets/icons/circle-dot.png" class="ico-sm"/>Light2D <span id="light_kind" class="muted">point</span></div>
+            <div class="prop-row"><span class="prop-name">Color</span><span id="light_swatch" class="color-swatch"></span><input type="text" id="light_hex" value="#FFFFFF" /></div>
+            <div id="row_light_energy" class="prop-row"><span class="prop-name">Energy</span><input type="text" id="light_energy" value="1" /></div>
+            <div id="row_light_radius" class="prop-row"><span class="prop-name">Radius</span><input type="text" id="light_reach" value="128" /></div>
+            <div id="row_light_cone" class="prop-row"><span class="prop-name">Cone</span><input type="text" id="light_cone" value="45" /></div>
+            <div id="row_light_dir" class="prop-row"><span class="prop-name">Direction</span><input type="text" id="light_dir_deg" value="0" /></div>
+            <div class="prop-row"><span class="prop-name">Shadows</span><button id="light_shadows" class="toggle">on</button></div>
           </div>
           <div id="outline_section" class="section script">
             <div id="head_outline" class="section-head"><span id="chev_outline" class="chev">v</span><img src="assets/icons/file-code.png" class="ico-sm"/>Script Outline</div>
@@ -1252,6 +1320,9 @@
           <div id="inspector_actions" class="inspector-actions">
             <button id="add_rb"><img src="assets/icons/plus.png" class="ico-sm"/>Body</button>
             <button id="add_col"><img src="assets/icons/plus.png" class="ico-sm"/>Collider</button>
+            <button id="act_add_light_point">+ Point</button>
+            <button id="act_add_light_spot">+ Spot</button>
+            <button id="act_add_light_dir">+ Sun</button>
             <button id="remove_rb"><img src="assets/icons/minus.png" class="ico-sm"/>Remove Body</button>
             <button id="act_detach2"><img src="assets/icons/unlink.png" class="ico-sm"/></button>
           </div>
