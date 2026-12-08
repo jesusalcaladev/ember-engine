@@ -163,6 +163,9 @@ pub const sections: []const Section = &.{
             .{ .name = "bounce_intensity", .type = .float, .default = "0.25", .min = 0, .max = 2, .tooltip = "Fake bounce light, a cheap stand-in for global illumination on surfaces facing other lit surfaces. 0 turns it off." },
             .{ .name = "bleed", .type = .float, .default = "0.35", .min = 0, .max = 1, .tooltip = "How far light wraps around a caster's edge. A little bleed keeps contact shadows from looking like hard cut-outs." },
             .{ .name = "ao_strength", .type = .float, .default = "0.6", .min = 0, .max = 1, .tooltip = "Contact darkening where geometry meets a surface. Keeps props from looking like they float." },
+            .{ .name = "specular", .type = .float, .default = "0", .min = 0, .max = 2, .tooltip = "Strength of specular highlights on sprites with an authored normal map. 0 turns specular off; the highlight's width is the atlas material's roughness (the blue channel of the normal page)." },
+            .{ .name = "default_occluder_height", .type = .float, .default = "64", .min = 0, .max = 4096, .tooltip = "Height of a manual light occluder that left its own height at Auto, in world units. Automatic occluders use their sprite's height instead." },
+            .{ .name = "max_shadow_length", .type = .float, .default = "4096", .min = 64, .max = 65536, .tooltip = "Longest shadow a sun can project, in world units. A sun at the horizon projects an unbounded shadow; this is where it stops." },
         },
     },
     .{
@@ -208,6 +211,8 @@ pub const sections: []const Section = &.{
         .fields = &.{
             .{ .name = "global", .type = .string_list, .list_style = .bare, .max_items = config.max_global_scripts, .tooltip = "Script paths relative to the project root, in LOAD order: the first listed runs first each frame. Each mounts under its basename — \"scripts/globals/game.lua\" is `globals.get(\"game\")` from any script." },
             .{ .name = "behavior", .type = .string_list, .list_style = .bare, .max_items = config.max_behavior_scripts, .tooltip = "The behavior scripts an actor can run, in LOAD order. The ORDER IS THE ID: the first entry is script 0, and that is what a scene file's `Script {script: 0}` refers to." },
+            .{ .name = "parallel", .type = .bool, .default = "false", .tooltip = "Run scripts marked -- @ember-parallel on real worker threads (opt-in). Default off keeps the single-VM behavior." },
+            .{ .name = "parallel_workers", .type = .int, .default = "4", .min = 1, .max = 64, .tooltip = "Worker threads for the parallel Lua host (used only when parallel is enabled)." },
         },
     },
     .{

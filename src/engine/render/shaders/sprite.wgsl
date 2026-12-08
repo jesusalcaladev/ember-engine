@@ -21,6 +21,13 @@ struct Globals {
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(0) @binding(1) var atlas_tex: texture_2d<f32>;
 @group(0) @binding(2) var atlas_smp: sampler;
+/// The slot's authored NORMAL page: same size, same rects as `atlas_tex`.
+///
+/// R,G = tangent normal xy encoded, B = the page material's roughness, A = 1
+/// where a normal was authored. A is the switch that keeps this optional: an
+/// atlas that never authored normals binds a 1x1 flat texel here (128,128,255,0)
+/// and every sprite on it keeps the alpha-derived relief it had before Phase 2.
+@group(0) @binding(3) var atlas_normal_tex: texture_2d<f32>;
 
 /// One sprite: 32 bytes. Matches render.SpriteInstance field for field.
 struct Instance {
@@ -169,6 +176,10 @@ fn fs_main(in: VSOut) -> FragOut {
 
     var out: FragOut;
     let texel = textureSample(atlas_tex, atlas_smp, uv);
+    // The normal page uses the same uv and the same rect clamp: it was packed
+    // rect for rect beside the albedo, so a tap that is inside one is inside
+    // the other.
+    let nmap = textureSample(atlas_normal_tex, atlas_smp, clamp(uv, in.uv_rect.xy, in.uv_rect.zw));
     out.color = in.color * texel;
     // The layer, normalized: the target is R8Unorm, so the light pass multiplies
     // by 255 to get the number back. Unorm rather than an integer format
@@ -176,11 +187,20 @@ fn fs_main(in: VSOut) -> FragOut {
     // in one place is cheaper than a format that some drivers refuse.
     out.layer = f32(in.layer) / 255.0;
 
+    // Strength is allowed past 1.0: a value of 2 exaggerates the tilt without
+    // changing the sprite's colour, which is the whole point of a normal dial.
+    let strength = clamp(in.normal_strength, 0.0, 2.0);
+
     // NORMAL FROM ALPHA. The sprite's own coverage is the height field, so its
     // gradient is the direction the surface leans. Four taps one texel apart,
     // each clamped into this sprite's rect: a tap that crossed into a packed
-    // neighbour would bake a shape that is not ours into our normal.
-    // `inverse` is the one-texel-in-UV scale Globals carries.
+    // neighbour would bake a shape that is not ours into our normal. `inverse`
+    // is the one-texel-in-UV scale Globals carries.
+    //
+    // Computed UNCONDITIONALLY, before the authored-normal test: WGSL forbids a
+    // `textureSample` whose control flow depends on another sample's result, and
+    // `nmap.a` is exactly that. The cost is four taps on texels that a normal
+    // map covers, which is the price of a validate-able shader.
     let t = globals.inverse.xy;
     let a_l = rect_alpha(in.uv - vec2f(t.x, 0.0), in.uv_rect);
     let a_r = rect_alpha(in.uv + vec2f(t.x, 0.0), in.uv_rect);
@@ -192,11 +212,21 @@ fn fs_main(in: VSOut) -> FragOut {
     if (gl > 1e-5) {
         dir = g / gl;
     }
-    // Strength is allowed past 1.0: a value of 2 exaggerates the tilt without
-    // changing the sprite's colour, which is the whole point of a normal dial.
-    let strength = clamp(in.normal_strength, 0.0, 2.0);
-    let enc = clamp(vec2f(0.5) + dir * 0.5 * strength, vec2f(0.0), vec2f(1.0));
-    out.normal = vec4f(enc.x, enc.y, texel.a, strength);
+    var enc = clamp(vec2f(0.5) + dir * 0.5 * strength, vec2f(0.0), vec2f(1.0));
+
+    // AUTHORED NORMAL wins where the page carries one. This is the atlas half
+    // of Phase 2: an artist paints the relief once and every sprite packed from
+    // that image gets it, instead of the engine guessing from coverage. RG are
+    // already the tangent normal; the strength bends it back toward flat rather
+    // than scaling a gradient, so 0 is genuinely no relief.
+    if (nmap.a > 0.5) {
+        enc = clamp((nmap.rg * 2.0 - 1.0) * strength * 0.5 + vec2f(0.5), vec2f(0.0), vec2f(1.0));
+    }
+
+    // B is the page material's ROUGHNESS and it is a pass-through: it does not
+    // depend on whether the normal was authored, so a page can be rough without
+    // a normal map. The flat filler carries 1.0, the matte default.
+    out.normal = vec4f(enc.x, enc.y, nmap.b, strength);
     return out;
 }
 
@@ -219,5 +249,7 @@ fn fs_main_solid(in: VSOut) -> FragOut {
     // A solid sprite has no alpha edge to take a gradient from, so its normal is
     // exactly (0, 0, 1) in tangent space and its strength is zero. The zero also
     // tells the light pass to skip normal work for this pixel entirely.
-    return FragOut(in.color, f32(in.layer), vec4f(0.5, 0.5, 1.0, 0.0));
+    // Roughness is the page's, so a solid surface can still be glossy.
+    let rough = textureSample(atlas_normal_tex, atlas_smp, in.uv).b;
+    return FragOut(in.color, f32(in.layer), vec4f(0.5, 0.5, rough, 0.0));
 }

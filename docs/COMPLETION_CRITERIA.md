@@ -26,19 +26,11 @@ criterion. The criteria below are checkable with commands in the repository;
       pack path traversal, batcher growth and run-table overflow, tilemap layer
       overflow, platform text overflow.
 
-## C3 — 3D is a first-class, serializable, exercised layer
+## C3 — Future 3D connections are preserved, not a shipped 3D layer
 
-- [x] `Transform3D`, `Camera3D`, `Light3D`, `Motion3D` are appended registry
-      entries with dense ids, `.zson` names and a round-trip test.
-- [x] Lua can spawn and drive them: `actor.spawn3d`, `get/set_position3d`,
-      `get/set_camera3d`, `get/set_velocity3d`; metadata, stubs and `test-api`
-      drive the real VM.
-- [x] Runtime has a scene-driven path: a registered `Camera3D` selects the
-      camera, `Light3D` shades the instanced meshes, `Motion3D` is stepped by
-      `physics.System3D`, and the editor's undo acts come from the same world
-      through `Spawn3DHooks`.
-- [x] Dawn executes `mesh3d.wgsl` with a boot-created pipeline, validated by
-      `zig build shaders` and exercised on a real adapter with zero GPU errors.
+- [x] `core.math3d` remains as pure, allocation-free math (Vec3, Quat, Mat4,
+      Aabb3, Ray3, Plane). It is deliberately unused by gameplay; it is the
+      door left open for a future 3D milestone, with its own tests.
 
 ## C4 — Editor-core is a tooling layer, not just tests
 
@@ -50,19 +42,17 @@ criterion. The criteria below are checkable with commands in the repository;
 
 ## C5 — Every important workflow has a measured budget
 
-- [x] `zig build bench` reports and gates: 1k Play snapshot/restore, 50k cull, 10k world3d+camera,
+- [x] `zig build bench` reports and gates: 1k Play snapshot/restore, 100k transforms, 10k world3d+camera,
       2k batch undo+redo, 2k commit+validate, 5k scene3D, 3D prefab,
       Lua spawn+undo, 2k document save/load, 5k collision+light,
       2k motion+collision, and the full 500-actor scene workflow.
 
 ## C6 — One reproducible end-to-end run is green
 
-- [x] `./scripts/verify-core3d.sh` runs test, build, stubs, bench and a
-      real-device GPU smoke of a temporary project (`.zson` scene + Lua
-      behavior + `--undo-demo`), and prints `ALL CORE GATES GREEN`.
+- [x] `./scripts/verify-core.sh` runs test, build, stubs and bench, then
+      prints `ALL CORE GATES GREEN`.
 
 ## Explicit non-goals (so "done" cannot be misread)
 
-- A full deferred 3D renderer, 3D shadows/GI or a 3D content pipeline.
 - Exhaustive proof of third-party Box2D/Dawn/LuaJIT internals.
 - UI panels/visual polish — owned by the other agents.

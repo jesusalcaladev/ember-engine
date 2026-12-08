@@ -67,6 +67,14 @@ extern fn ember_audio_decode(
     out_rate: *u32,
     out_channels: *u32,
 ) c_int;
+extern fn ember_audio_decode_memory(
+    data: [*]const u8,
+    size: usize,
+    out_samples: *?[*]f32,
+    out_frames: *u64,
+    out_rate: *u32,
+    out_channels: *u32,
+) c_int;
 extern fn ember_audio_free(p: ?*anyopaque) void;
 
 /// The shim's streaming decoder, opaque to Zig.
@@ -79,6 +87,7 @@ const CStreamInfo = extern struct {
     channels: u32 = 0,
 };
 extern fn ember_audio_stream_open(path: [*:0]const u8, out: *CStreamInfo) ?*CStream;
+extern fn ember_audio_stream_open_memory(data: [*]const u8, size: usize, out: *CStreamInfo) ?*CStream;
 extern fn ember_audio_stream_read(s: ?*CStream, out: [*]f32, frames: u64) u64;
 extern fn ember_audio_stream_seek(s: ?*CStream, frame: u64) c_int;
 extern fn ember_audio_stream_close(s: ?*CStream) void;
@@ -177,6 +186,20 @@ fn streamOpen(path: []const u8, out: *audio.StreamInfo) audio.StreamError!?*anyo
     return @ptrCast(s);
 }
 
+/// The memory twin of `streamOpen`: the bytes were read through the VFS and
+/// the backend keeps its own copy (the caller frees its buffer on return).
+fn streamOpenMemory(bytes: []const u8, out: *audio.StreamInfo) audio.StreamError!?*anyopaque {
+    if (bytes.len == 0) return error.FileNotFound;
+    var info: CStreamInfo = .{};
+    const s = ember_audio_stream_open_memory(bytes.ptr, bytes.len, &info) orelse return error.UnsupportedFormat;
+    out.* = .{
+        .frames = @intCast(@min(info.frames, std.math.maxInt(u32))),
+        .channels = @intCast(@max(info.channels, 1)),
+        .sample_rate = if (info.rate != 0) info.rate else 48000,
+    };
+    return @ptrCast(s);
+}
+
 fn streamRead(handle: ?*anyopaque, out: [*]f32, frames: u32) u32 {
     const s: ?*CStream = if (handle) |h| @ptrCast(@alignCast(h)) else return 0;
     return @intCast(ember_audio_stream_read(s, out, frames));
@@ -200,6 +223,32 @@ fn decode(allocator: std.mem.Allocator, path: []const u8, out: *audio.Pcm) audio
     var rate: u32 = 0;
     var channels: u32 = 0;
     const rc = ember_audio_decode(c_path, &c_samples, &frames, &rate, &channels);
+    return finishDecode(allocator, rc, c_samples, frames, rate, channels, out);
+}
+
+/// The bytes the caller already read (an export's `.pak` entry): miniaudio
+/// decodes from memory, so nothing here touches a path.
+fn decodeMemory(allocator: std.mem.Allocator, bytes: []const u8, out: *audio.Pcm) audio.DecodeError!void {
+    if (bytes.len == 0) return error.FileNotFound;
+    var c_samples: ?[*]f32 = null;
+    var frames: u64 = 0;
+    var rate: u32 = 0;
+    var channels: u32 = 0;
+    const rc = ember_audio_decode_memory(bytes.ptr, bytes.len, &c_samples, &frames, &rate, &channels);
+    return finishDecode(allocator, rc, c_samples, frames, rate, channels, out);
+}
+
+/// The half both decoders share: status mapping, the C buffer's release and
+/// the copy into the caller's allocator.
+fn finishDecode(
+    allocator: std.mem.Allocator,
+    rc: c_int,
+    c_samples: ?[*]f32,
+    frames: u64,
+    rate: u32,
+    channels: u32,
+    out: *audio.Pcm,
+) audio.DecodeError!void {
     switch (rc) {
         0 => {},
         1 => return error.FileNotFound,
@@ -237,7 +286,9 @@ pub const vtable = audio.VTable{
     .stopDevice = stopDevice,
     .stats = stats,
     .decode = decode,
+    .decodeMemory = decodeMemory,
     .streamOpen = streamOpen,
+    .streamOpenMemory = streamOpenMemory,
     .streamRead = streamRead,
     .streamSeek = streamSeek,
     .streamClose = streamClose,

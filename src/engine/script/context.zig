@@ -19,6 +19,7 @@
 
 const std = @import("std");
 const ecs = @import("ecs");
+const commands = @import("commands.zig");
 const input_mod = @import("input.zig");
 const lua_c = @import("luajit.zig");
 const core_random = @import("core").random;
@@ -118,17 +119,6 @@ pub const ParticleHooks = struct {
 /// The script layer cannot import `behavior.zig` — the dependency runs the
 /// other way — so the two calls that need the Behaviors cross as function
 /// pointers, the same way every other optional system in this file does.
-/// The hook behind `actor.spawn3d`. When an EDITOR owns the world (a prefab
-/// drop, a scripted edit during Play), it installs this so a Lua spawn goes
-/// through the Model's act stack and is undoable. With no hook the binding
-/// still spawns directly into the world — the gameplay runtime, which has no
-/// editor history, keeps working unchanged.
-pub const Spawn3DHooks = struct {
-    ctx: ?*anyopaque,
-    /// Returns the entity BITS, or null on failure. `with_camera` selects the
-    /// second boot-reserved component set.
-    spawn: *const fn (ctx: ?*anyopaque, x: f32, y: f32, z: f32, name: []const u8, with_camera: bool) ?u64,
-};
 
 pub const ActorHooks = struct {
     ctx: ?*anyopaque,
@@ -268,6 +258,12 @@ pub const max_rand_streams: usize = 16;
 /// and the Vm, and this struct is the bridge between them for script calls.
 pub const Context = struct {
     world: *World,
+    /// When set, reads come from a point-in-time snapshot instead of the live
+    /// world. Parallel workers MUST use this: they never touch `World`.
+    snapshot: ?*const ecs.snapshot.Snapshot = null,
+    /// When set, writes are recorded here and applied by the main thread after
+    /// the fence, in entity-index order (spec §6 determinism).
+    commands: ?*commands.CommandBuffer = null,
     input: *const Input,
     /// The one PRNG every Lua `rand.*` call draws from (ROADMAP M4.5). It lives
     /// here rather than in a module global so that two runtimes (the editor and
@@ -390,8 +386,6 @@ pub const Context = struct {
     /// that has no behaviors wired: the two bindings then report failure
     /// rather than spawning an actor nothing can drive.
     actor_hooks: ?*const ActorHooks = null,
-    /// Optional editor-owned 3D spawn path (see `Spawn3DHooks`).
-    spawn3d_hooks: ?*const Spawn3DHooks = null,
 
     /// The tween pool, behind the `tween.*` bindings. Null in a harness that
     /// never wires one: the `tween.*` bindings then report failure rather

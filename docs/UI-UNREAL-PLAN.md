@@ -71,33 +71,37 @@ En la captura `insp-strip.png` (1920×1054):
 
 ### 2.1 Color
 
+La paleta vigente es **grafito frío** (una sola familia neutra, un solo acento).
+Los valores viven en `src/tools/editor/ui/theme.zig` y se repiten en el bloque
+"Design tokens" al inicio de `editor.rml`.
+
 | Token | Hex | Uso |
 |---|---|---|
-| `bg-window` | `#121212` | fondo de ventana / gutter |
-| `bg-panel` | `#1b1b1b` | cuerpo de paneles |
-| `bg-header` | `#232323` | títulos, tabs, toolbar |
-| `bg-raised` | `#2a2a2a` | botones, chips, hover base |
-| `bg-input` | `#141414` | inputs, code, consola |
-| `bg-hover` | `#303030` | hover de fila/control |
-| `bg-active` | `#3a3a3a` | pressed / tab activa |
-| `border` | `#333333` | borde normal |
-| `border-strong` | `#454545` | borde de foco/separador |
-| `text` | `#d6d6d6` | texto principal |
-| `text-dim` | `#9a9a9a` | etiquetas, secundario |
-| `text-faint` | `#6e6e6e` | placeholders, disabled |
-| `accent` | `#2f8fff` | foco, selección, links |
-| `accent-hover` | `#4aa3ff` | hover del acento |
-| `accent-dim` | `#1d4f8c` | selección suave |
-| `selection` | `#1f4f8f` | fila seleccionada |
-| `success` | `#4caf78` | on, guardado |
-| `warning` | `#d9a441` | warnings |
-| `error` | `#e05a5a` | errores |
-| `axis-x` | `#e05a5a` | eje X |
-| `axis-y` | `#6fcf7f` | eje Y |
-| `axis-z` | `#5b9bd5` | eje Z (3D futuro) |
-| `grid-minor` | `#2a2a2a` | grilla 16 px |
-| `grid-major` | `#3a3a3a` | grilla 80 px |
+| `bg` | `#101216` | fondo de ventana / gutter |
+| `input` | `#0d0f13` | inputs, code, consola |
+| `panel` | `#16191e` | cuerpo de paneles |
+| `header` | `#1c2026` | títulos de panel, tabs, toolbar |
+| `raised` | `#23272f` | botones, chips |
+| `hover` | `#2a2f38` | hover de fila/control |
+| `active` | `#333944` | pressed |
+| `line` / `border` | `#262b33` | borde normal |
+| `line-strong` | `#333a45` | borde de control / separador |
+| `text` | `#e4e7eb` | texto principal |
+| `dim` | `#a1a8b2` | etiquetas, secundario |
+| `faint` | `#6d747f` | placeholders, disabled |
+| `accent` | `#3f8cff` | foco, selección, links |
+| `accent-lit` | `#7db2ff` | texto y icono del acento |
+| `accent-soft` | `#1d4b85` | relleno de control activo |
+| `selection` | `#1e4a86` | fila seleccionada |
+| `ok` | `#4cb782` | on, guardado |
+| `warn` | `#d7a545` | warnings |
+| `error` | `#e2605f` | errores |
+| `axis-x` | `#ee6b6b` | eje X |
+| `axis-y` | `#72d18c` | eje Y |
 | `viewport` | `#202020` | fondo del Scene View |
+
+Regla de uso: los encabezados de sección son neutros y el color de tipo va en
+el icono del componente, nunca en el fondo de la cabecera.
 
 ### 2.2 Tipografía
 
@@ -120,7 +124,7 @@ En la captura `insp-strip.png` (1920×1054):
 - Título de panel: **30 px**.
 - Toolbar: **40 px**; menu bar: **30 px**; status bar: **22 px**.
 - Input: **20 px** alto, radio 2 px.
-- Radio de panel: **3 px** (Unreal es casi cuadrado).
+- Radio de panel: **4 px**, controles **3 px** (Unreal es casi cuadrado).
 - Borde: **1 px**; foco: 1 px accent + box-shadow interior sutil.
 - Splitter: **6 px** de hit area, 1 px visual.
 

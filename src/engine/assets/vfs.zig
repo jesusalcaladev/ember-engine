@@ -25,6 +25,17 @@ const pack = @import("pack.zig");
 /// is the ceiling for the resolved form; the extra headroom is the root prefix.
 pub const max_path = 1024;
 
+/// The stat one path is reduced to: enough for the hot reload prefilter
+/// (mtime + size) and for `exists`/`fileSize`. A pak entry has no mtime of
+/// its own (v2/v3 store none), so it reports 0; the prefilter then compares
+/// size only, which is correct because a pak entry cannot change without a
+/// remount. Fase B extends this with the mount kind and the directory
+/// listing.
+pub const FileStat = struct {
+    size: u64,
+    mtime_ns: i96,
+};
+
 pub const Stats = struct {
     /// Entries in the mounted `.pak` (0 when none is mounted).
     pak_entries: usize,
@@ -47,6 +58,9 @@ pub const VFS = struct {
     /// borrows them.
     pak_bytes: ?[]u8 = null,
     archive: ?pack.Archive = null,
+    /// True when the `.pak` is the WHOLE filesystem (an export): a miss is an
+    /// error, never a fallback to the development root.
+    pak_only: bool = false,
     index_budget: usize,
 
     pub fn init(
@@ -86,35 +100,49 @@ pub const VFS = struct {
         self.archive = archive;
     }
 
+    /// Makes the mounted `.pak` the only backend: this is what an export is,
+    /// and it turns "the asset was missing from the pak" into a loud error
+    /// instead of a silent read from the developer's tree.
+    pub fn setPakOnly(self: *VFS, on: bool) void {
+        self.pak_only = on;
+    }
+
     /// Reads an asset by path. The pak wins when it has the entry; otherwise
-    /// the file is read from `root`. Caller owns the bytes.
+    /// the file is read from `root` (unless the pak is the whole filesystem).
+    /// Caller owns the bytes.
     pub fn readFileAlloc(self: *VFS, allocator: std.mem.Allocator, path: []const u8) ![]u8 {
         if (self.archive) |*a| {
             if (a.get(path)) |entry| return a.extractAlloc(allocator, entry);
         }
+        if (self.pak_only) return error.FileNotFound;
         var scratch: [max_path]u8 = undefined;
         const full = self.resolve(&scratch, path) orelse return error.NameTooLong;
         return std.Io.Dir.cwd().readFileAlloc(self.io, full, allocator, .limited(1 << 31));
     }
 
-    pub fn exists(self: *VFS, path: []const u8) bool {
+    /// The stat for `path`, from the winning mount: a pak entry is served
+    /// without touching disk, a disk file is stat'ed once. Null when the
+    /// path does not exist (or is outside the sandbox).
+    pub fn stat(self: *VFS, path: []const u8) ?FileStat {
         if (self.archive) |*a| {
-            if (a.has(path)) return true;
+            if (a.get(path)) |entry| {
+                return .{ .size = entry.raw_size, .mtime_ns = 0 };
+            }
         }
+        if (self.pak_only) return null;
         var scratch: [max_path]u8 = undefined;
-        const full = self.resolve(&scratch, path) orelse return false;
-        _ = std.Io.Dir.cwd().statFile(self.io, full, .{}) catch return false;
-        return true;
+        const full = self.resolve(&scratch, path) orelse return null;
+        const st = std.Io.Dir.cwd().statFile(self.io, full, .{}) catch return null;
+        return .{ .size = st.size, .mtime_ns = st.mtime.nanoseconds };
+    }
+
+    pub fn exists(self: *VFS, path: []const u8) bool {
+        return self.stat(path) != null;
     }
 
     pub fn fileSize(self: *VFS, path: []const u8) ?usize {
-        if (self.archive) |*a| {
-            if (a.get(path)) |entry| return @intCast(entry.raw_size);
-        }
-        var scratch: [max_path]u8 = undefined;
-        const full = self.resolve(&scratch, path) orelse return null;
-        const stat = std.Io.Dir.cwd().statFile(self.io, full, .{}) catch return null;
-        return @intCast(stat.size);
+        const st = self.stat(path) orelse return null;
+        return @intCast(st.size);
     }
 
     /// Builds `root/path` into `scratch`. Returns null (never overflows) when
@@ -240,6 +268,29 @@ test "a mounted pak serves entries and shadows the filesystem" {
     try testing.expectError(error.FileNotFound, vfs.readFileAlloc(testing.allocator, "not/in/the/pak"));
 }
 
+
+test "a pak-only VFS never falls back to the filesystem" {
+    const io = testIo();
+    var path_buf: [128]u8 = undefined;
+    const pak_path = tempPath(&path_buf, "only.pak");
+    defer std.Io.Dir.cwd().deleteFile(io, pak_path) catch {};
+    _ = try pack.writeFile(io, testing.allocator, pak_path, &.{
+        .{ .path = "inside.txt", .data = "from the pak" },
+    }, .{});
+
+    // A loose file the pak does not have: visible only before pak-only.
+    var vfs = try VFS.init(testing.allocator, io, ".", 4096);
+    defer vfs.deinit();
+    try vfs.openPak(pak_path);
+    try testing.expect(vfs.exists("src/engine/assets/vfs.zig"));
+    vfs.setPakOnly(true);
+    try testing.expect(!vfs.exists("src/engine/assets/vfs.zig"));
+    try testing.expectError(error.FileNotFound, vfs.readFileAlloc(testing.allocator, "src/engine/assets/vfs.zig"));
+    // What the pak HAS still reads.
+    const got = try vfs.readFileAlloc(testing.allocator, "inside.txt");
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings("from the pak", got);
+}
 
 test "the VFS refuses paths that escape its root" {
     var vfs = try VFS.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), "/tmp/opencode/ember-vfs-root", 16);

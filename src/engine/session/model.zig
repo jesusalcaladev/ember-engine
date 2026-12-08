@@ -46,9 +46,7 @@ const std = @import("std");
 const ecs = @import("ecs");
 const zson = ecs.zson;
 const components = ecs.components;
-const math3d = @import("core").math3d;
 const undo_mod = @import("undo.zig");
-const scene_validation = @import("scene_validation.zig");
 
 const World = ecs.World;
 const Entity = components.Entity;
@@ -396,13 +394,6 @@ pub const Model = struct {
     /// since the last save. Cheap enough to call after every command (and it
     /// is a test hook for the desync class of bugs this module exists to
     /// prevent). No UI involved — a caller can assert on `ok`.
-    /// Scene-data validation: broken cameras, lights or 3D bodies are reported
-    /// BEFORE Play/export instead of becoming an invisible frame. Static, no
-    /// allocation, caller-owned output.
-    pub fn validateScene(self: *const Model, out: []scene_validation.Problem) []scene_validation.Problem {
-        return scene_validation.validate(self.cell, out);
-    }
-
     pub fn validate(self: *const Model) Validation {
         var out = Validation{
             .ok = false,
@@ -498,29 +489,6 @@ pub const Model = struct {
         });
         return e;
     }
-
-    /// Editor-core prefab hook: creates a 3D node through the SAME act path as
-    /// every other edit. The component set is fixed, so a prefab drop is one
-    /// undo entry and the `.zson` name is the registered `Transform3D`.
-    pub fn spawn3D(self: *Model, position: math3d.Vec3, name: []const u8) !Entity {
-        return self.spawn(.{
-            components.Name.init(name),
-            components.Transform3D{ .position = position },
-            components.Motion3D{},
-        });
-    }
-
-    /// The camera variant: a scene that declares a `Camera3D` component opts
-    /// the runtime into its 3D scene path (see runtime's Camera3DDriver).
-    pub fn spawnCamera3D(self: *Model, position: math3d.Vec3, name: []const u8, camera: components.Camera3D) !Entity {
-        return self.spawn(.{
-            components.Name.init(name),
-            components.Transform3D{ .position = position },
-            camera,
-            components.Motion3D{},
-        });
-    }
-
     /// Journals a row an EDITOR made outside the model's typed API — a prefab
     /// instantiation lands rows through `zson.instantiate`, which creates
     /// archetypes the typed spawn cannot spell — as a spawn act. Undo despawns
@@ -1181,40 +1149,10 @@ test "a large editing session keeps payload, stack and dirty state in lockstep" 
 }
 
 
-test "3D prefab spawns are undoable acts with canonical component names" {
-    var m = try testModel();
-    defer m.deinit();
-
-    const node = try m.spawn3D(.{ .x = 1, .y = 2, .z = 3 }, "node3d");
-    const cam_cfg = components.Camera3D{ .fov_y = 1.2, .near = 0.25, .far = 500 };
-    const cam = try m.spawnCamera3D(.{ .x = 0, .y = 0, .z = 10 }, "camera3d", cam_cfg);
-    try testing.expect(m.world().get(node, components.Transform3D) != null);
-    try testing.expect(m.world().get(cam, components.Camera3D) != null);
-
-    const text = try ecs.zson.encodeToString(m.world(), testing.allocator);
-    defer testing.allocator.free(text);
-    try testing.expect(std.mem.indexOf(u8, text, "Transform3D") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "Camera3D") != null);
-
-    const labels_before = m.historyLen();
-    try testing.expectEqual(@as(usize, 2), labels_before);
-    _ = m.undo();
-    _ = m.undo();
-    try testing.expect(!m.world().isAlive(node));
-    try testing.expect(!m.world().isAlive(cam));
-    try testing.expect(m.validate().ok);
-    _ = m.redo();
-    _ = m.redo();
-    const restored = m.world().findByName("camera3d") orelse return error.NoCamera;
-    try testing.expectApproxEqAbs(@as(f32, 1.2), m.world().get(restored, components.Camera3D).?.fov_y, 0.0001);
-    try testing.expect(m.validate().ok);
-}
-
-
 test "a borrowed Model frees its acts but leaves the runtime's world alive" {
     var world = try testWorld(testing.allocator);
     var m = Model.initBorrowed(testing.allocator, &world);
-    const e = try m.spawn3D(.{ .x = 1, .y = 2, .z = 3 }, "borrowed");
+    const e = try m.spawn(.{components.Transform{}});
     try testing.expect(m.world().isAlive(e));
     m.deinit(); // must NOT deinit `world`
     try testing.expect(world.isAlive(e));
@@ -1224,47 +1162,3 @@ test "a borrowed Model frees its acts but leaves the runtime's world alive" {
 
 var doc_seq: u32 = 0;
 
-test "a 3D document saves and loads exactly, with a clean fresh history" {
-    var m = try testModel();
-    defer m.deinit();
-    _ = try m.spawn3D(.{ .x = 3, .y = 4, .z = 5 }, "saved_node");
-    _ = try m.spawnCamera3D(.{ .x = 0, .y = 0, .z = 12 }, "saved_camera", .{ .fov_y = 1.2 });
-    const before = ecs.zson.hash(m.world());
-    try testing.expect(m.isDirty());
-
-    doc_seq += 1;
-    var path_buf: [160]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "/tmp/opencode/ember-doc-{d}.zson", .{doc_seq});
-    defer std.Io.Dir.cwd().deleteFile(std.Io.Threaded.global_single_threaded.io(), path) catch {};
-
-    try m.saveDocument(testing.allocator, path);
-    try testing.expect(!m.isDirty());
-    // An edit after the save moves the derived dirty flag again.
-    _ = try m.spawn3D(.{ .x = 9, .y = 9, .z = 9 }, "unsaved");
-    try testing.expect(m.isDirty());
-    try testing.expect(m.historyLen() > 0);
-
-    try m.loadDocument(testing.allocator, path);
-    try testing.expectEqual(before, ecs.zson.hash(m.world()));
-    try testing.expect(!m.isDirty());
-    try testing.expectEqual(@as(usize, 0), m.historyLen());
-    try testing.expect(m.validate().ok);
-    try testing.expect(m.world().findByName("saved_camera") != null);
-    try testing.expect(m.world().findByName("unsaved") == null);
-}
-
-
-test "repeated undo/redo of a spawn never leaves duplicate actors" {
-    var m = try testModel();
-    defer m.deinit();
-    const e = try m.spawn3D(.{ .x = 1, .y = 2, .z = 3 }, "repeat");
-    const before = m.entityCount(); // model's world + the spawned actor
-    var i: usize = 0;
-    while (i < 12) : (i += 1) {
-        _ = m.undo();
-        _ = m.redo();
-        try testing.expectEqual(before, m.entityCount());
-        try testing.expect(m.validate().ok);
-    }
-    try testing.expect(m.world().isAlive(e) or m.world().findByName("repeat") != null);
-}

@@ -1,21 +1,27 @@
 <rml>
   <head>
     <style>
+      /* Same design tokens as editor.rml: graphite surfaces, one blue accent. */
       body { width: 100%; height: 100%; margin: 0; padding: 0;
-             font-family: Inter; font-size: 13px; color: #dbe3ef;
-             background-color: #0b0f16; }
-      .title { display: block; padding: 10px 12px; background-color: #1d2430;
-               color: #aabbd1; font-size: 13px; }
-      .row { display: block; padding: 5px 12px; color: #c3cedc; font-size: 12px; }
-      .row:hover { background-color: #263040; }
-      .row.selected { background-color: #3a76b4; color: #ffffff; }
+             font-family: Inter; font-size: 12px; color: #e4e7eb;
+             background-color: #101216; }
+      .title { display: block; height: 30px; padding: 7px 12px;
+               background-color: #1c2026; color: #c9cfd8; font-size: 11px;
+               letter-spacing: 1px;
+               border-bottom-width: 1px; border-bottom-color: #262b33;
+               border-left-width: 2px; border-left-color: #3f8cff; }
+      .row { display: block; height: 24px; padding: 3px 12px;
+             color: #c3cedc; font-size: 12px; }
+      .row:hover { background-color: #2a2f38; }
+      .row.selected { background-color: #1e4a86; color: #ffffff; }
       .foot { display: block; position: absolute; left: 0; bottom: 0; width: 100%;
-              padding: 7px 12px; background-color: #10141c; color: #8493a7;
-              font-size: 11px; }
+              height: 24px; padding: 5px 12px; background-color: #14171b;
+              border-top-width: 1px; border-top-color: #262b33;
+              color: #6d747f; font-size: 11px; }
     </style>
   </head>
   <body>
-    <div id="detached_title" class="title">Hierarchy — detached window</div>
+    <div id="detached_title" class="title">Outliner — detached window</div>
     <div id="det_row_0" class="row"></div>
     <div id="det_row_1" class="row"></div>
     <div id="det_row_2" class="row"></div>

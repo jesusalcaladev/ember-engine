@@ -22,11 +22,21 @@ const std = @import("std");
 const types = @import("asset_types.zig");
 
 /// Decodes a `.tilemap` file ✓.
+///
+/// The file is read HERE, by path, as a load-time convenience: the pipeline
+/// (the asset manager, the hot reload) reads the bytes first and calls
+/// `decodeMemory`, so no decoder in the pipeline needs filesystem access.
 pub fn decode(allocator: std.mem.Allocator, path: []const u8) !types.TileMapData {
     const io = std.Io.Threaded.global_single_threaded.io();
     const text = try std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(16 * 1024 * 1024));
     defer allocator.free(text);
 
+    return decodeMemory(allocator, text);
+}
+
+/// Decodes tile map BYTES ✓ — the same parser, without any filesystem
+/// access: the caller owns `bytes` for the duration of the call.
+pub fn decodeMemory(allocator: std.mem.Allocator, text: []const u8) !types.TileMapData {
     var map = types.TileMapData{};
     errdefer map.deinit(allocator);
 

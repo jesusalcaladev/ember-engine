@@ -17,7 +17,10 @@ const std = @import("std");
 const platform = @import("platform");
 const ecs = @import("ecs");
 const editor_state = @import("editor_state.zig");
+const asset_scan = @import("asset_scan.zig");
+const asset_actions = @import("asset_actions.zig");
 const script = @import("script");
+const assets = @import("assets");
 const layout_rmlui = @import("layout_rmlui.zig");
 const viewport_mod = @import("viewport_data.zig");
 const rmlui_ui = @import("rmlui_ui.zig");
@@ -26,8 +29,28 @@ const command_meta = @import("ui/command_registry.zig");
 const panel_meta = @import("ui/panel_registry.zig");
 
 const max_rows = 64;
-const max_tiles = 24;
+const max_tiles = asset_scan.max_entries;
+
+/// The import picker's fixed row count (one RML row each) and the longest
+/// path it can hold. The listing itself is filled by `main` outside the frame;
+/// the driver only stores and draws it.
+pub const picker_rows = 14;
+pub const picker_max_path = 512;
 const max_logs = 24;
+/// Metrics of the Script pane's text grid. The pane is measured each frame,
+/// so a taller window (or a smaller bottom dock) shows more lines instead of
+/// clipping the last one behind the footer.
+const code_row_h: f32 = 19;
+/// Border (1) + top padding (10) above the first row.
+const code_rows_inset: f32 = 11;
+const code_footer_h: f32 = 22;
+const code_rows_gap: f32 = 4;
+/// One strip of open scripts above the source, the way an editor group lists
+/// its documents. Reserved in Script mode even with a single tab.
+const code_tabs_h: f32 = 22;
+const max_code_tabs = 6;
+/// Rows the Quick Open palette can list at once (its overlay height).
+const pal_visible = 8;
 /// Dashes that make the spot's rim an arc instead of a full ring. Matches the
 /// `gizmo_light_arc_*` elements in `editor.rml`.
 const light_arc_slices = 12;
@@ -39,7 +62,8 @@ pub const action_count = action_ids.len;
 
 pub const ActionKind = enum {
     menu_file, menu_edit, menu_asset, menu_object, menu_component, menu_view, menu_help, menu_layout,
-    act_new_scene, act_open_scene, act_save, act_save_as, act_new_project, act_quit,
+    act_new_scene, act_open_scene, act_save, act_save_as, act_new_project, act_recover_autosave,
+    act_discard_autosave, act_quit,
     act_undo, act_redo, act_duplicate, act_delete, act_prefab,
     act_new_script, act_quick_open, act_import,
     act_create, act_spawn_sprite, act_attach_script, act_set_parent, act_detach,
@@ -52,51 +76,754 @@ pub const ActionKind = enum {
     tab_scene, tab_game, tab_script, dock_project, dock_console, dock_debug,
     tool_cursor, tool_tile, tool_move, tool_rotate, tool_scale, tool_grid, tool_snap, tool_space,
     tool_play, tool_pause, tool_step, tool_stop, tool_frame,
-    hierarchy_add, hierarchy_collapse, inspector_lock, code_edit, code_save, code_reload, code_goto, hierarchy_float, inspector_float, left_tab_hierarchy, left_tab_inspector, dbg_step, dbg_play, dbg_break,
-    folder_scripts, folder_scenes, folder_prefabs,
+    hierarchy_add, hierarchy_collapse, inspector_lock, code_edit, code_save, code_reload, code_goto, hierarchy_float, inspector_float, left_tab_hierarchy, left_tab_inspector, dbg_step, dbg_play, dbg_break, dbg_parallel,
     toggle_f9, toggle_f10, toggle_f11, toggle_f12, enum_f8, reset_f2, reset_f5,
     outliner_all, outliner_sprite, outliner_physics, outliner_camera,
     console_all, console_info, console_warn, console_err,
     code_find_next, code_replace_one,
     ctx_focus, ctx_rename, ctx_delete, ctx_close,
+    tile_rename, tile_duplicate, tile_delete, tile_open_external, tile_copy_path, tile_import,
+    folder_new, file_prompt_apply, file_prompt_cancel,
     dock_reorder,
 };
 
 pub const action_ids = [_][:0]const u8{
-    "menu_file", "menu_edit", "menu_asset", "menu_object", "menu_component", "menu_view", "menu_help", "tool_layout",
-    "act_new_scene", "act_open_scene", "act_save", "act_save_as", "act_new_project", "act_quit",
-    "act_undo", "act_redo", "act_duplicate", "act_delete", "act_prefab",
-    "act_new_script", "act_quick_open", "act_import",
-    "act_create", "act_spawn_sprite", "act_attach_script", "act_set_parent", "act_detach",
-    "act_add_rb", "act_add_col", "act_remove_rb",
-    "act_add_light_point", "act_add_light_spot", "act_add_light_dir",
-    "act_light_torch", "act_light_campfire", "act_light_moon",
-    "act_toggle_hierarchy", "act_toggle_inspector", "act_toggle_project", "act_toggle_console",
-    "act_save_layout", "act_load_layout", "act_layout_default", "act_about", "console_clear",
-    "layout_default", "layout_2by3", "layout_4split", "layout_tall", "layout_wide", "layout_full",
-    "tab_scene", "tab_game", "tab_script", "dock_project", "dock_console", "dock_debug",
-    "tool_cursor", "tool_tile", "tool_move", "tool_rotate", "tool_scale", "tool_grid", "tool_snap", "tool_space",
-    "tool_play", "tool_pause", "tool_step", "tool_stop", "tool_frame",
-    "hierarchy_add", "hierarchy_collapse", "inspector_lock", "code_edit", "code_save", "code_reload", "code_goto", "hierarchy_float", "inspector_float", "left_tab_hierarchy", "left_tab_inspector", "dbg_step", "dbg_play", "dbg_break",
-    "folder_scripts", "folder_scenes", "folder_prefabs",
-    "toggle_f9", "toggle_f10", "toggle_f11", "toggle_f12", "enum_f8", "reset_f2", "reset_f5",
-    "outliner_all", "outliner_sprite", "outliner_physics", "outliner_camera",
-    "console_all", "console_info", "console_warn", "console_err",
-    "code_find_next", "code_replace_one",
-    "ctx_focus", "ctx_rename", "ctx_delete", "ctx_close",
+    "menu_file",          "menu_edit",       "menu_asset",         "menu_object",    "menu_component",       "menu_view",            "menu_help",           "tool_layout",
+    "act_new_scene",      "act_open_scene",  "act_save",           "act_save_as",    "act_new_project",      "act_recover_autosave",
+    "act_discard_autosave", "act_quit",             "act_undo",            "act_redo",
+    "act_duplicate",      "act_delete",      "act_prefab",         "act_new_script", "act_quick_open",       "act_import",           "act_create",          "act_spawn_sprite",
+    "act_attach_script",  "act_set_parent",  "act_detach",         "act_add_rb",     "act_add_col",          "act_remove_rb",        "act_add_light_point", "act_add_light_spot",
+    "act_add_light_dir",  "act_light_torch", "act_light_campfire", "act_light_moon", "act_toggle_hierarchy", "act_toggle_inspector", "act_toggle_project",  "act_toggle_console",
+    "act_save_layout",    "act_load_layout", "act_layout_default", "act_about",      "console_clear",        "layout_default",       "layout_2by3",         "layout_4split",
+    "layout_tall",        "layout_wide",     "layout_full",        "tab_scene",      "tab_game",             "tab_script",           "dock_project",        "dock_console",
+    "dock_debug",         "tool_cursor",     "tool_tile",          "tool_move",      "tool_rotate",          "tool_scale",           "tool_grid",           "tool_snap",
+    "tool_space",         "tool_play",       "tool_pause",         "tool_step",      "tool_stop",            "tool_frame",           "hierarchy_add",       "hierarchy_collapse",
+    "inspector_lock",     "code_edit",       "code_save",          "code_reload",    "code_goto",            "hierarchy_float",      "inspector_float",     "left_tab_hierarchy",
+    "left_tab_inspector", "dbg_step",        "dbg_play",           "dbg_break",      "dbg_parallel",
+    "toggle_f9",
+    "toggle_f10",         "toggle_f11",      "toggle_f12",         "enum_f8",        "reset_f2",             "reset_f5",             "outliner_all",        "outliner_sprite",
+    "outliner_physics",   "outliner_camera", "console_all",        "console_info",   "console_warn",         "console_err",          "code_find_next",      "code_replace_one",
+    "ctx_focus",          "ctx_rename",      "ctx_delete",         "ctx_close",
+    "tile_rename",        "tile_duplicate",  "tile_delete",        "tile_open_external",
+    "tile_copy_path",     "tile_import",     "folder_new",         "file_prompt_apply",
+    "file_prompt_cancel",
     "dock_reorder",
 };
 
 const Menu = enum { file, edit, asset, object, component, view, help, layout };
 
 const menu_ids = [_][:0]const u8{
-    "dropdown_file", "dropdown_edit", "dropdown_asset", "dropdown_object",
-    "dropdown_component", "dropdown_view", "dropdown_help", "layout_dropdown",
+    "dropdown_file",      "dropdown_edit", "dropdown_asset", "dropdown_object",
+    "dropdown_component", "dropdown_view", "dropdown_help",  "layout_dropdown",
 };
 
 const Action = struct { drv: *UiDriver, kind: ActionKind };
 const RowCtx = struct { drv: *UiDriver, slot: usize };
 const TileCtx = struct { drv: *UiDriver, slot: usize };
+/// One row of the content browser's folder tree. Rows are preallocated like
+/// the file tiles, so a folder list is data, never new markup.
+const FolderCtx = struct { drv: *UiDriver, slot: usize };
+const OutlineCtx = struct { drv: *UiDriver, slot: usize };
+
+fn outlineClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const row: *OutlineCtx = @ptrCast(@alignCast(user orelse return));
+    row.drv.jumpCodeLine(row.drv.outline_lines[row.slot]);
+}
+
+fn tabClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const tab: *OutlineCtx = @ptrCast(@alignCast(user orelse return));
+    tab.drv.activateTab(tab.slot);
+}
+
+fn paletteRowClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const row: *OutlineCtx = @ptrCast(@alignCast(user orelse return));
+    const drv = row.drv;
+    const hit = drv.pal_top + row.slot;
+    if (!drv.pal_open or hit >= drv.pal_count) return;
+    drv.pal_sel = hit;
+    drv.acceptPalette();
+}
+
+fn paletteBackdropClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.closePalette();
+}
+
+/// A `function` declaration found by the outline scan: the display name, the
+/// 1-based source line it starts on, and where the next scan should resume.
+const FnHit = struct { name: []const u8, line: usize, next: usize };
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+/// The details footer's size column: integer arithmetic, so the text is the
+/// same on every target (float formatting is not what a file browser tests).
+fn formatSize(buf: []u8, bytes: u64) []const u8 {
+    if (bytes < 1024) return std.fmt.bufPrint(buf, "{d} B", .{bytes}) catch "-";
+    const kb10 = (bytes * 10 + 512) / 1024;
+    if (kb10 < 10 * 1024) return std.fmt.bufPrint(buf, "{d}.{d} KB", .{ kb10 / 10, kb10 % 10 }) catch "-";
+    const mb10 = (kb10 + 512) / 1024;
+    return std.fmt.bufPrint(buf, "{d}.{d} MB", .{ mb10 / 10, mb10 % 10 }) catch "-";
+}
+
+/// The details footer's date column, from a nanosecond mtime. 0 (a pak entry,
+/// or a stat that failed) prints as "-" rather than 1970.
+fn formatDate(buf: []u8, mtime_ns: i96) []const u8 {
+    if (mtime_ns <= 0) return "-";
+    const secs: u64 = @intCast(@divTrunc(mtime_ns, std.time.ns_per_s));
+    const es: std.time.epoch.EpochSeconds = .{ .secs = secs };
+    const yd = es.getEpochDay().calculateYearDay();
+    const md = yd.calculateMonthDay();
+    const ds = es.getDaySeconds();
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{
+        yd.year, md.month.numeric(), md.day_index + 1, ds.getHoursIntoDay(), ds.getMinutesIntoHour(),
+    }) catch "-";
+}
+
+/// What a content-browser tile is. The extension (and, for `.zson`, where it
+/// lives) decides it; the tile icon, the click action and the type filter all
+/// read this one classification.
+const AssetKind = enum { script, scene, prefab, image, audio, font, tilemap, tileset, text, data, other, folder };
+
+fn assetKindOf(path: []const u8) AssetKind {
+    const ext = std.fs.path.extension(path);
+    if (std.mem.eql(u8, ext, ".lua")) return .script;
+    if (std.mem.eql(u8, ext, ".zson")) {
+        if (std.mem.startsWith(u8, path, "prefabs/") or
+            std.mem.indexOf(u8, path, "/prefabs/") != null) return .prefab;
+        return .scene;
+    }
+    if (std.mem.eql(u8, ext, ".png") or std.mem.eql(u8, ext, ".jpg") or
+        std.mem.eql(u8, ext, ".jpeg") or std.mem.eql(u8, ext, ".webp")) return .image;
+    if (std.mem.eql(u8, ext, ".wav") or std.mem.eql(u8, ext, ".ogg") or
+        std.mem.eql(u8, ext, ".mp3")) return .audio;
+    if (std.mem.eql(u8, ext, ".ttf") or std.mem.eql(u8, ext, ".otf")) return .font;
+    if (std.mem.eql(u8, ext, ".tilemap") or std.mem.eql(u8, ext, ".tm")) return .tilemap;
+    if (std.mem.eql(u8, ext, ".tileset") or std.mem.eql(u8, ext, ".ts")) return .tileset;
+    if (std.mem.eql(u8, ext, ".md") or std.mem.eql(u8, ext, ".txt")) return .text;
+    if (std.mem.eql(u8, ext, ".json") or std.mem.eql(u8, ext, ".toml") or
+        std.mem.eql(u8, ext, ".config")) return .data;
+    return .other;
+}
+
+/// The human name of a kind, for the details footer.
+fn kindLabel(kind: AssetKind) []const u8 {
+    return switch (kind) {
+        .script => "Script",
+        .scene => "Scene",
+        .prefab => "Prefab",
+        .image => "Image",
+        .audio => "Audio",
+        .font => "Font",
+        .tilemap => "Tile map",
+        .tileset => "Tile set",
+        .text => "Text",
+        .data => "Data",
+        .other => "File",
+        .folder => "Folder",
+    };
+}
+
+/// A parsed search box: free-text terms (all must appear) plus the
+/// structured filters `type:`, `ext:` and `folder:`. Everything borrows the
+/// query string, so parsing allocates nothing and can run per rebuild.
+const SearchQuery = struct {
+    terms: [8][]const u8 = @splat(""),
+    term_count: usize = 0,
+    kind: ?AssetKind = null,
+    ext: ?[]const u8 = null,
+    folder: ?[]const u8 = null,
+
+    fn matches(self: SearchQuery, entry: []const u8, kind: AssetKind) bool {
+        if (self.kind) |want| if (kind != want) return false;
+        if (self.ext) |want| {
+            const ext = std.fs.path.extension(entry);
+            if (ext.len < 2 or !std.ascii.eqlIgnoreCase(ext[1..], want)) return false;
+        }
+        if (self.folder) |prefix| {
+            const under = std.mem.eql(u8, entry, prefix) or
+                (entry.len > prefix.len and entry[prefix.len] == '/' and
+                    std.mem.startsWith(u8, entry, prefix));
+            if (!under) return false;
+        }
+        for (self.terms[0..self.term_count]) |term| {
+            if (!containsIgnoreCase(entry, term)) return false;
+        }
+        return true;
+    }
+};
+
+/// The kind a `type:` value names, or null for an unknown one (which is then
+/// ignored, so a half-typed `type:im` does not blank the browser).
+fn kindFromName(name: []const u8) ?AssetKind {
+    const map = [_]struct { name: []const u8, kind: AssetKind }{
+        .{ .name = "script", .kind = .script },  .{ .name = "code", .kind = .script },
+        .{ .name = "lua", .kind = .script },     .{ .name = "scene", .kind = .scene },
+        .{ .name = "prefab", .kind = .prefab },  .{ .name = "image", .kind = .image },
+        .{ .name = "texture", .kind = .image },  .{ .name = "audio", .kind = .audio },
+        .{ .name = "sound", .kind = .audio },    .{ .name = "font", .kind = .font },
+        .{ .name = "tilemap", .kind = .tilemap }, .{ .name = "tileset", .kind = .tileset },
+        .{ .name = "text", .kind = .text },      .{ .name = "data", .kind = .data },
+        .{ .name = "folder", .kind = .folder },  .{ .name = "file", .kind = .other },
+    };
+    for (map) |m| if (std.ascii.eqlIgnoreCase(m.name, name)) return m.kind;
+    return null;
+}
+
+/// Parses one query string. Unknown prefixes stay free text; known ones with
+/// an empty/invalid value are ignored rather than matched literally.
+fn parseSearch(query: []const u8) SearchQuery {
+    var q: SearchQuery = .{};
+    var it = std.mem.tokenizeAny(u8, query, " \t");
+    while (it.next()) |token| {
+        if (std.mem.startsWith(u8, token, "type:")) {
+            q.kind = kindFromName(token[5..]);
+            continue;
+        }
+        if (std.mem.startsWith(u8, token, "ext:")) {
+            const value = std.mem.trimStart(u8, token[4..], ".");
+            if (value.len != 0) q.ext = value;
+            continue;
+        }
+        if (std.mem.startsWith(u8, token, "folder:")) {
+            const value = std.mem.trim(u8, token[7..], "/");
+            if (value.len != 0) q.folder = value;
+            continue;
+        }
+        if (q.term_count < q.terms.len) {
+            q.terms[q.term_count] = token;
+            q.term_count += 1;
+        }
+    }
+    return q;
+}
+
+/// The type filter above the grid. `code` and `data` are deliberately
+/// broad: the point is finding an asset by what it IS, not by extension.
+const BrowserFilter = enum { all, code, scene, image, audio, data };
+
+/// What the grid is ordered by. `name` is the scan's own order; the others
+/// read the metadata captured at boot, so sorting never touches the disk.
+const SortKey = enum { name, kind, size, date };
+
+fn sortLabel(key: SortKey) []const u8 {
+    return switch (key) {
+        .name => "Name",
+        .kind => "Type",
+        .size => "Size",
+        .date => "Date",
+    };
+}
+
+/// The button's caption: key and direction in one ASCII string (the editor
+/// font has no arrow glyph to rely on).
+fn sortCaption(key: SortKey, desc: bool, buf: []u8) []const u8 {
+    return std.fmt.bufPrint(buf, "{s} {s}", .{ sortLabel(key), if (desc) "desc" else "asc" }) catch "Name asc";
+}
+
+/// Tile density of the grid. The rows are the same fixed elements; zoom only
+/// changes the RCSS sizes and the wrap arithmetic.
+const TileZoom = enum { small, medium, large };
+
+fn nextZoom(z: TileZoom) TileZoom {
+    return switch (z) {
+        .small => .medium,
+        .medium => .large,
+        .large => .small,
+    };
+}
+
+fn zoomLabel(z: TileZoom) []const u8 {
+    return switch (z) {
+        .small => "Size: S",
+        .medium => "Size: M",
+        .large => "Size: L",
+    };
+}
+
+/// What clicking a column header produces: the same column toggles the
+/// direction, a new one starts ascending. Shared by all four headers.
+fn headerSort(current: SortKey, desc: bool, clicked: SortKey) struct { key: SortKey, desc: bool } {
+    if (current == clicked) return .{ .key = clicked, .desc = !desc };
+    return .{ .key = clicked, .desc = false };
+}
+
+/// Where the sort button moves next: each key ascending, then descending,
+/// then the next key. The full cycle ends back at `name asc`.
+fn nextSort(key: SortKey, desc: bool) SortKey {
+    if (!desc) return key;
+    return switch (key) {
+        .name => .kind,
+        .kind => .size,
+        .size => .date,
+        .date => .name,
+    };
+}
+
+fn cmpIgnoreCase(a: []const u8, b: []const u8) i8 {
+    if (std.ascii.eqlIgnoreCase(a, b)) return 0;
+    return if (std.ascii.lessThanIgnoreCase(a, b)) -1 else 1;
+}
+
+fn cmpInt(a: anytype, b: @TypeOf(a)) i8 {
+    return if (a < b) -1 else if (a > b) 1 else 0;
+}
+
+/// Strict order of two grid entries. The chosen key decides first (reversed
+/// when descending); equal keys always fall back to the name, so the order is
+/// total and a re-sort never shuffles ties.
+fn lessForSort(
+    key: SortKey,
+    desc: bool,
+    a: []const u8,
+    ma: asset_scan.Meta,
+    b: []const u8,
+    mb: asset_scan.Meta,
+) bool {
+    const cmp: i8 = switch (key) {
+        .name => cmpIgnoreCase(a, b),
+        .kind => cmpInt(@intFromEnum(assetKindOf(a)), @intFromEnum(assetKindOf(b))),
+        .size => cmpInt(ma.size, mb.size),
+        .date => cmpInt(ma.mtime_ns, mb.mtime_ns),
+    };
+    const directed = if (desc) -cmp else cmp;
+    if (directed != 0) return directed < 0;
+    return std.ascii.lessThanIgnoreCase(a, b);
+}
+
+fn matchesFilter(kind: AssetKind, filter: BrowserFilter) bool {
+    // A folder is navigation, not content: it stays visible under every chip.
+    if (kind == .folder) return true;
+    return switch (filter) {
+        .all => true,
+        .code => kind == .script or kind == .text,
+        .scene => kind == .scene or kind == .prefab or kind == .tilemap or kind == .tileset,
+        .image => kind == .image,
+        .audio => kind == .audio,
+        .data => kind == .data or kind == .font or kind == .other,
+    };
+}
+
+/// True when `entry` sits directly in `folder`. Both are project-relative
+/// paths and "" is the project root, which is what `std.fs.path.dirname`
+/// returns for a file at the top level.
+fn inFolder(entry: []const u8, folder: []const u8) bool {
+    return std.mem.eql(u8, std.fs.path.dirname(entry) orelse "", folder);
+}
+
+/// A queued content-browser file edit. A click only fills fixed buffers; the
+/// I/O itself happens in `main`, before the frame's allocation guard.
+pub const FileOp = union(enum) {
+    rename: struct { from: [asset_scan.max_name:0]u8, to: [asset_scan.max_name:0]u8 },
+    /// Copy beside the source; the free name is chosen where the copy happens
+    /// (outside the frame), so the UI never stats the disk.
+    duplicate: [asset_scan.max_name:0]u8,
+    /// One or many files: Ctrl+Click builds a selection and Delete removes
+    /// all of it in one drained op.
+    delete: struct { paths: [max_tiles][asset_scan.max_name:0]u8, count: usize },
+    import: struct { source: [256:0]u8, dest: [asset_scan.max_name:0]u8 },
+    new_folder: [asset_scan.max_name:0]u8,
+    /// A whole directory: its rows and the assets inside move with it.
+    rename_folder: struct { from: [asset_scan.max_name:0]u8, to: [asset_scan.max_name:0]u8 },
+    /// Re-run the boot scan: the disk changed outside the editor. The scan
+    /// allocates, so it is drained in `main` like every other op.
+    refresh,
+    /// One or many directories (the tree's Delete folder, over the folder
+    /// multi-selection).
+    delete_folder: struct { paths: [asset_scan.max_folders][asset_scan.max_name:0]u8, count: usize },
+    /// Ask the desktop for a source file and copy it into the open folder.
+    /// Drained in `main`, which owns the process spawn.
+    import_pick,
+    /// Hand a path to the desktop (xdg-open). Drained in `main`.
+    open_external: [asset_scan.max_name:0]u8,
+    /// Put a path on the clipboard (wl-copy/xclip/xsel). Drained in `main`.
+    copy_path: [asset_scan.max_name:0]u8,
+    /// List a directory into the import picker (or import the path when it is
+    /// a file). Drained in `main`: only it may touch the disk.
+    picker_list: [picker_max_path:0]u8,
+};
+
+/// Which inline file prompt is open (the content browser's rename/import box).
+const FilePrompt = enum { none, rename, import, new_folder, rename_folder };
+
+/// The largest image that becomes a real thumbnail in its tile. The texture
+/// is decoded at full size by the renderer, so the cap is a memory policy:
+/// a few hundred KB is a sprite; a multi-megapixel photo is not a tile icon.
+const max_thumbnail_bytes: u64 = 256 * 1024;
+
+/// The icon that stands for a kind when there is no real thumbnail.
+fn kindIcon(kind: AssetKind) []const u8 {
+    return switch (kind) {
+        .script => "assets/icons/file-code.png",
+        .scene => "assets/icons/map.png",
+        .prefab => "assets/icons/sphere.png",
+        .image => "assets/icons/camera.png",
+        .audio => "assets/icons/player-play.png",
+        .font => "assets/icons/list.png",
+        .tilemap => "assets/icons/tilemap.png",
+        .tileset => "assets/icons/tiles.png",
+        .text => "assets/icons/file.png",
+        .data => "assets/icons/layers.png",
+        .other => "assets/icons/file.png",
+        .folder => "assets/icons/folder.png",
+    };
+}
+
+/// Whether the real texture can be shown: small enough to be a tile (the
+/// renderer decodes it at full size) and safe as attribute text.
+fn isSafeThumbnail(entry: []const u8, meta: asset_scan.Meta) bool {
+    if (meta.size == 0 or meta.size > max_thumbnail_bytes) return false;
+    return std.mem.indexOfAny(u8, entry, "\"<>&") == null;
+}
+
+/// A tile icon for an image: the image itself when it is small enough, else
+/// the generic camera. The path goes into RML markup, so anything that could
+/// close the attribute falls back to the icon instead of being escaped into
+/// something unrecognisable.
+fn thumbnailMarkup(entry: []const u8, meta: asset_scan.Meta, buf: []u8) []const u8 {
+    const fallback = "<img src=\"assets/icons/camera.png\" class=\"tile-ico\"/>";
+    if (!isSafeThumbnail(entry, meta)) return fallback;
+    return std.fmt.bufPrint(buf, "<img src=\"{s}\" class=\"tile-thumb\"/>", .{entry}) catch fallback;
+}
+
+/// The image the preview panel shows: the file itself when it is a safe small
+/// image, else its kind's icon. The result is NUL-terminated in `buf`, ready
+/// for the C attribute ABI.
+fn previewSource(path: []const u8, meta: asset_scan.Meta, kind: AssetKind, buf: []u8) [:0]const u8 {
+    const chosen = if (kind == .image and isSafeThumbnail(path, meta)) path else kindIcon(kind);
+    const text = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}", .{chosen}) catch "";
+    buf[text.len] = 0;
+    return buf[0..text.len :0];
+}
+
+/// The list view's three metadata columns, as markup: the widths are the
+/// header's, so a row lines up under Name/Type/Size/Date.
+fn listMetaMarkup(kind: AssetKind, meta: asset_scan.Meta, buf: []u8) []const u8 {
+    var size_buf: [16]u8 = undefined;
+    const size = formatSize(&size_buf, meta.size);
+    var date_buf: [24]u8 = undefined;
+    const date = formatDate(&date_buf, meta.mtime_ns);
+    return std.fmt.bufPrint(
+        buf,
+        "<span class=\"col-type\">{s}</span><span class=\"col-size\">{s}</span><span class=\"col-date\">{s}</span>",
+        .{ kindLabel(kind), size, date },
+    ) catch "";
+}
+
+/// The metadata line shared by the preview panel and a list-view row: kind,
+/// size and date, all from the boot capture.
+fn previewText(kind: AssetKind, meta: asset_scan.Meta, buf: []u8) []const u8 {
+    var size_buf: [16]u8 = undefined;
+    const size = formatSize(&size_buf, meta.size);
+    var date_buf: [24]u8 = undefined;
+    const date = formatDate(&date_buf, meta.mtime_ns);
+    return std.fmt.bufPrint(buf, "{s} · {s} · {s}", .{ kindLabel(kind), size, date }) catch "";
+}
+
+/// Rename/import accept a bare asset name: the destination folder comes from
+/// the tile, so a typed path can never write outside the project.
+fn validAssetFile(name: []const u8) bool {
+    return asset_scan.isListableName(name) and
+        std.mem.indexOfScalar(u8, name, '/') == null and
+        std.mem.indexOfScalar(u8, name, '\\') == null;
+}
+
+/// What a rename did, or why it did not happen. One vocabulary for the
+/// floating prompt and the inline tile editor.
+const RenameResult = enum { ok, queued, unchanged, bad_name, bad_extension, dirty, too_long };
+
+/// The verdict for a folder rename from the names alone: one path segment,
+/// no `.`/`..`, and not the same name.
+fn folderRenameOutcome(from: []const u8, new_name: []const u8) RenameResult {
+    if (from.len == 0) return .unchanged;
+    if (new_name.len == 0 or std.mem.indexOfAny(u8, new_name, "/\\") != null or
+        std.mem.eql(u8, new_name, ".") or std.mem.eql(u8, new_name, ".."))
+        return .bad_name;
+    if (std.mem.eql(u8, std.fs.path.basename(from), new_name)) return .unchanged;
+    return .ok;
+}
+
+/// The verdict from the names alone (no driver state): the rule both rename
+/// paths share.
+fn renameOutcome(old: []const u8, new_name: []const u8) RenameResult {
+    if (old.len == 0) return .unchanged;
+    if (!validAssetFile(new_name)) return .bad_name;
+    // A rename keeps the asset kind: a `.lua` stays a script.
+    if (!std.mem.eql(u8, std.fs.path.extension(old), std.fs.path.extension(new_name)))
+        return .bad_extension;
+    if (std.mem.eql(u8, std.fs.path.basename(old), new_name)) return .unchanged;
+    return .ok;
+}
+
+/// The two desktop actions the content browser offers.
+const ExternalAction = enum { open_external, copy_path };
+
+/// The OS action a menu item queues, or null for an empty path. Pure, so the
+/// payload of each op is testable without a view or a process.
+fn externalOp(comptime which: ExternalAction, path: []const u8) ?FileOp {
+    if (path.len == 0 or path.len >= asset_scan.max_name) return null;
+    switch (which) {
+        .open_external => {
+            var op: FileOp = .{ .open_external = @splat(0) };
+            @memcpy(op.open_external[0..path.len], path);
+            return op;
+        },
+        .copy_path => {
+            var op: FileOp = .{ .copy_path = @splat(0) };
+            @memcpy(op.copy_path[0..path.len], path);
+            return op;
+        },
+    }
+}
+
+/// The destination of a drag-and-drop move: `folder/basename` (or the bare
+/// name for the root). Null when the file is already there or the path does
+/// not fit the caller's buffer.
+fn moveDestination(folder: []const u8, path: []const u8, out: []u8) ?[]u8 {
+    if (path.len == 0) return null;
+    if (std.mem.eql(u8, std.fs.path.dirname(path) orelse "", folder)) return null;
+    const base = std.fs.path.basename(path);
+    if (folder.len == 0) return std.fmt.bufPrint(out, "{s}", .{base}) catch null;
+    return std.fmt.bufPrint(out, "{s}/{s}", .{ folder, base }) catch null;
+}
+
+/// One row of the grid. Keeping the tag is what lets a folder be a tile
+/// (navigable, a drop target, a context-menu target) while the file half keeps
+/// its stable slot identity.
+const GridEntry = union(enum) {
+    file: usize,
+    folder: usize,
+};
+
+/// Marks the folders between `anchor` and `target` as they appear in `order`
+/// (the grid's display order, folders only), clears the rest and returns how
+/// many are set. Shift+Click on a folder tile uses this: the folder INDEX
+/// order is the tree's, not the grid's.
+fn markFolderRange(set: []bool, order: []const GridEntry, anchor: usize, target: usize) usize {
+    var positions: [max_tiles]usize = undefined;
+    var n: usize = 0;
+    for (order) |item| switch (item) {
+        .folder => |fi| {
+            if (fi < set.len and n < positions.len) {
+                positions[n] = fi;
+                n += 1;
+            }
+        },
+        .file => {},
+    };
+    if (n == 0) return 0;
+    var a: usize = 0;
+    var b: usize = 0;
+    for (positions[0..n], 0..) |fi, k| {
+        if (fi == anchor) a = k;
+        if (fi == target) b = k;
+    }
+    const lo = @min(a, b);
+    const hi = @max(a, b);
+    @memset(set, false);
+    for (positions[lo .. hi + 1]) |fi| set[fi] = true;
+    return hi - lo + 1;
+}
+
+/// The row a keyboard move lands on: clamped to the list, starting from the
+/// first row when nothing is highlighted yet. The tree's Up/Down/Home/End all
+/// go through it.
+fn moveRow(current: ?usize, delta: isize, count: usize) ?usize {
+    if (count == 0) return null;
+    const from: isize = if (current) |c| @intCast(c) else if (delta > 0) -1 else 0;
+    return @intCast(std.math.clamp(from + delta, 0, @as(isize, @intCast(count - 1))));
+}
+
+/// Marks `[a..b]` (inclusive, either order) in `set`, clears the rest, and
+/// returns how many are set. The one range rule for both browsers.
+fn markRange(set: []bool, a: usize, b: usize) usize {
+    @memset(set, false);
+    const lo = @min(a, b);
+    const hi = @max(a, b);
+    if (hi >= set.len) return 0;
+    for (set[lo .. hi + 1]) |*on| on.* = true;
+    return hi - lo + 1;
+}
+
+/// A point/rect in view (framebuffer) pixels.
+const Point = struct { x: f32, y: f32 };
+const Rect = struct { x: f32, y: f32, w: f32, h: f32 };
+
+/// Do two rects overlap? A zero-area band (a plain click) touches nothing,
+/// which is what keeps a click from selecting whatever it started on.
+fn rectsIntersect(a: Rect, b: Rect) bool {
+    return a.w > 0 and a.h > 0 and b.w > 0 and b.h > 0 and
+        a.x < b.x + b.w and b.x < a.x + a.w and
+        a.y < b.y + b.h and b.y < a.y + a.h;
+}
+
+/// The stable identity of an asset, printed as the registry prints it
+/// (`asset_<16 hex>`). Same path, same id, across sessions and machines.
+fn guidText(path: []const u8, buf: []u8) []const u8 {
+    return assets.AssetGUID.fromPath(path).toString(buf);
+}
+
+/// `dir/name`, or just `name` for the root. Null when it does not fit.
+fn joinPath(buf: []u8, dir: []const u8, name: []const u8) ?[]const u8 {
+    if (dir.len == 0) return std.fmt.bufPrint(buf, "{s}", .{name}) catch null;
+    return std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, name }) catch null;
+}
+
+/// Listing order of the picker: directories first, then names.
+fn pickerLess(drv: *const UiDriver, a: usize, b: usize) bool {
+    if (drv.picker_is_dir[a] != drv.picker_is_dir[b]) return drv.picker_is_dir[a];
+    return std.ascii.lessThanIgnoreCase(
+        std.mem.sliceTo(&drv.picker_names[a], 0),
+        std.mem.sliceTo(&drv.picker_names[b], 0),
+    );
+}
+
+/// Fills `order` with the grid's rows: the direct child folders first (in the
+/// tree's parent-first order), then the files that pass the filter and the
+/// query, sorted by the active key. Returns how many rows are filled.
+fn buildOrder(
+    order: []GridEntry,
+    folders: []const [asset_scan.max_folder_name:0]u8,
+    current: []const u8,
+    names: []const [asset_scan.max_name:0]u8,
+    metas: []const asset_scan.Meta,
+    filter: BrowserFilter,
+    query: []const u8,
+    key: SortKey,
+    desc: bool,
+) usize {
+    var n: usize = 0;
+
+    // Folders first: a folder is a place, and Unreal keeps places above
+    // content. They are already parent-first, so direct children come out in
+    // name order without a second sort. The parsed query applies to them too
+    // (`type:folder` shows them, `type:image` does not), while the type CHIPS
+    // keep them visible as navigation.
+    const parsed = parseSearch(query);
+    for (folders, 0..) |row, fi| {
+        const path = std.mem.sliceTo(&row, 0);
+        if (path.len == 0) continue;
+        if (!std.mem.eql(u8, std.fs.path.dirname(path) orelse "", current)) continue;
+        if (!parsed.matches(path, .folder)) continue;
+        if (n == order.len) return n;
+        order[n] = .{ .folder = fi };
+        n += 1;
+    }
+
+    // Then the files.
+    const file_start = n;
+    for (names, 0..) |entry, slot| {
+        const path = std.mem.sliceTo(&entry, 0);
+        if (path.len == 0) continue;
+        if (!browserMatches(path, current, filter, query)) continue;
+        if (n == order.len) break;
+        order[n] = .{ .file = slot };
+        n += 1;
+    }
+
+    // Sort the file tail only: the folder head keeps the tree's order.
+    var i: usize = file_start + 1;
+    while (i < n) : (i += 1) {
+        var j = i;
+        while (j > file_start and lessForSort(
+            key,
+            desc,
+            gridPath(order[j], names, folders),
+            gridMeta(order[j], metas),
+            gridPath(order[j - 1], names, folders),
+            gridMeta(order[j - 1], metas),
+        )) : (j -= 1) {
+            const tmp = order[j];
+            order[j] = order[j - 1];
+            order[j - 1] = tmp;
+        }
+    }
+    return n;
+}
+
+fn gridPath(
+    entry: GridEntry,
+    names: []const [asset_scan.max_name:0]u8,
+    folders: []const [asset_scan.max_folder_name:0]u8,
+) []const u8 {
+    return switch (entry) {
+        .file => |slot| std.mem.sliceTo(&names[slot], 0),
+        .folder => |fi| std.mem.sliceTo(&folders[fi], 0),
+    };
+}
+
+fn gridMeta(entry: GridEntry, metas: []const asset_scan.Meta) asset_scan.Meta {
+    return switch (entry) {
+        .file => |slot| metas[slot],
+        .folder => .{},
+    };
+}
+
+/// The content browser's visibility rule, as a pure function: one folder
+/// (direct children only), one type filter, one case-insensitive query.
+fn browserMatches(entry: []const u8, folder: []const u8, filter: BrowserFilter, query: []const u8) bool {
+    if (!inFolder(entry, folder)) return false;
+    const kind = assetKindOf(entry);
+    if (!matchesFilter(kind, filter)) return false;
+    return parseSearch(query).matches(entry, kind);
+}
+
+fn lineOf(source: []const u8, at: usize) usize {
+    var line: usize = 1;
+    for (source[0..@min(at, source.len)]) |ch| {
+        if (ch == '\n') line += 1;
+    }
+    return line;
+}
+
+/// True when the keyword sits after a `--` on its own line, so commented-out
+/// functions never show up in the outline.
+fn commentedOut(source: []const u8, at: usize) bool {
+    const start = if (std.mem.lastIndexOfScalar(u8, source[0..at], '\n')) |nl| nl + 1 else 0;
+    return std.mem.indexOf(u8, source[start..at], "--") != null;
+}
+
+/// Find the next real declaration: `function foo()`, `function M:foo()`,
+/// `local function foo()` and `M.foo = function()` all yield a name. The old
+/// scan only understood the first form, so every callback assigned in a module
+/// table was missing from the outline.
+fn findLuaFunction(source: []const u8, from: usize) ?FnHit {
+    var i = from;
+    while (std.mem.indexOfPos(u8, source, i, "function")) |at| {
+        const after = at + "function".len;
+        const before_word = at != 0 and (std.ascii.isAlphanumeric(source[at - 1]) or source[at - 1] == '_');
+        const after_word = after < source.len and (std.ascii.isAlphanumeric(source[after]) or source[after] == '_');
+        if (!before_word and !after_word and !commentedOut(source, at)) {
+            var p = after;
+            while (p < source.len and (source[p] == ' ' or source[p] == '\t')) p += 1;
+            if (p < source.len and (std.ascii.isAlphabetic(source[p]) or source[p] == '_')) {
+                const start = p;
+                while (p < source.len and (std.ascii.isAlphanumeric(source[p]) or source[p] == '_' or source[p] == ':' or source[p] == '.')) p += 1;
+                return .{ .name = source[start..p], .line = lineOf(source, at), .next = p };
+            }
+            if (p < source.len and source[p] == '(') {
+                var q = at;
+                while (q > 0 and (source[q - 1] == ' ' or source[q - 1] == '\t')) q -= 1;
+                if (q > 0 and source[q - 1] == '=') {
+                    q -= 1;
+                    while (q > 0 and (source[q - 1] == ' ' or source[q - 1] == '\t')) q -= 1;
+                    const end = q;
+                    while (q > 0 and (std.ascii.isAlphanumeric(source[q - 1]) or source[q - 1] == '_' or source[q - 1] == ':' or source[q - 1] == '.')) q -= 1;
+                    if (q < end) return .{ .name = source[q..end], .line = lineOf(source, at), .next = p };
+                }
+            }
+        }
+        i = after;
+    }
+    return null;
+}
 
 fn actionClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
     const a: *Action = @ptrCast(@alignCast(user orelse return));
@@ -122,8 +849,197 @@ fn expandClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]cons
 
 fn tileClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
     const tile: *TileCtx = @ptrCast(@alignCast(user orelse return));
-    tile.drv.selected_tile = tile.slot;
-    tile.drv.openTile(tile.slot);
+    const drv = tile.drv;
+    const entry = drv.entryAtRow(tile.slot) orelse return;
+    switch (entry) {
+        // Unreal-style: a click SELECTS a folder, a double click opens it.
+        // Ctrl toggles it in the shared set, Shift extends over the grid order.
+        .folder => |fi| {
+            if (drv.ctrl_held) {
+                drv.toggleFolderTile(fi);
+            } else if (drv.shift_held) {
+                drv.selectFolderTileRange(fi);
+            } else {
+                drv.selectFolderTile(fi);
+            }
+        },
+        .file => |slot| {
+            if (drv.ctrl_held) {
+                drv.toggleMulti(slot);
+                return;
+            }
+            if (drv.shift_held) {
+                drv.selectRange(drv.asset_row orelse slot, slot);
+                return;
+            }
+            drv.clearMulti();
+            drv.activateSlot(slot, false);
+        },
+    }
+}
+
+/// The inline name input of one tree row committed (Enter or focus loss).
+fn folderInlineChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const row: *FolderCtx = @ptrCast(@alignCast(user orelse return));
+    row.drv.commitFolderInlineRename(row.slot);
+}
+
+/// The inline name input of one tile committed (Enter or focus loss).
+fn inlineRenameChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const tile: *TileCtx = @ptrCast(@alignCast(user orelse return));
+    tile.drv.commitInlineRename(tile.slot);
+}
+
+fn tileDoubleClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const tile: *TileCtx = @ptrCast(@alignCast(user orelse return));
+    const entry = tile.drv.entryAtRow(tile.slot) orelse return;
+    switch (entry) {
+        .folder => |fi| tile.drv.openFolder(fi),
+        .file => |slot| tile.drv.activateSlot(slot, true),
+    }
+}
+
+fn folderClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const row: *FolderCtx = @ptrCast(@alignCast(user orelse return));
+    const drv = row.drv;
+    if (drv.ctrl_held) {
+        drv.toggleFolderMulti(row.slot);
+        return;
+    }
+    if (drv.shift_held) {
+        drv.selectFolderRange(row.slot);
+        return;
+    }
+    drv.clearFolderMulti();
+    drv.openFolder(row.slot);
+}
+
+/// One type-filter chip above the grid.
+const FilterCtx = struct { drv: *UiDriver, filter: BrowserFilter };
+
+/// One sortable column header of the list view.
+const SortCtx = struct { drv: *UiDriver, key: SortKey };
+
+fn colClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const ctx: *SortCtx = @ptrCast(@alignCast(user orelse return));
+    ctx.drv.sortBy(ctx.key);
+}
+
+fn filterClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const ctx: *FilterCtx = @ptrCast(@alignCast(user orelse return));
+    ctx.drv.browser_filter = ctx.filter;
+    ctx.drv.order_dirty = true;
+}
+
+/// One breadcrumb segment: depth 0 is the project root, depth n is the first
+/// n segments of the open folder.
+const CrumbCtx = struct { drv: *UiDriver, depth: usize };
+
+fn crumbClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const ctx: *CrumbCtx = @ptrCast(@alignCast(user orelse return));
+    ctx.drv.navigateToDepth(ctx.depth);
+}
+
+fn pathUpClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.navigateUp();
+}
+
+/// One fixed row of the import picker.
+const PickerRow = struct { drv: *UiDriver, slot: usize };
+
+fn pickerRowClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const row: *PickerRow = @ptrCast(@alignCast(user orelse return));
+    row.drv.picker_selected = row.slot;
+}
+
+fn pickerRowDouble(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const row: *PickerRow = @ptrCast(@alignCast(user orelse return));
+    row.drv.picker_selected = row.slot;
+    row.drv.pickerActivate();
+}
+
+fn pickerGoClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.pickerGo();
+}
+
+fn pickerUpClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.pickerUp();
+}
+
+fn pickerImportClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.pickerActivate();
+}
+
+fn pickerCancelClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.closeImportPicker();
+}
+
+fn pickerBackdropClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.closeImportPicker();
+}
+
+fn pickerBrowseClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.pending_file_op = .import_pick;
+}
+
+fn previewCloseClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.closePreview();
+}
+
+fn browserSortClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.cycleSort();
+}
+
+fn browserZoomClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.tile_zoom = nextZoom(drv.tile_zoom);
+    // A different density is a different visible window: start at the top.
+    drv.tile_scroll = 0;
+}
+
+fn browserListClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.list_view = !drv.list_view;
+    // A different layout is a different visible window: start it at the top.
+    drv.tile_scroll = 0;
+    drv.applyListView();
+}
+
+fn browserNewFolderClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.openFilePrompt(.new_folder);
+}
+
+fn browserImportClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.openImportPicker();
+}
+
+fn browserRefreshClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.pending_file_op = .refresh;
+    drv.setNotice("content browser: refreshing...");
+}
+
+/// The search box. RmlUI reports `input` per keystroke where it can and
+/// `change` on commit; both land here, and the next frame's `syncFiles`
+/// applies the query.
+fn browserSearchChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    const value = drv.view.getValue("browser_search") orelse return;
+    const n = @min(value.len, drv.browser_search.len - 1);
+    @memcpy(drv.browser_search[0..n], value[0..n]);
+    drv.browser_search[n] = 0;
+    drv.order_dirty = true;
 }
 
 fn watchChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
@@ -133,6 +1049,13 @@ fn watchChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]cons
     drv.setNotice("debugger: watch expression updated");
 }
 
+fn workersChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    const value = drv.view.getValue("dbg_workers") orelse return;
+    const n = std.fmt.parseInt(i32, value, 10) catch return;
+    drv.ed.setParallelWorkers(n);
+}
+
 /// Commit a `#RRGGBB` tint typed in the inspector. The swatch and the field
 /// share one value, so entering hex is enough — no colour dialog needed.
 fn tintChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
@@ -140,7 +1063,7 @@ fn tintChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const
     drv.applyTintHex();
 }
 
-const LightField = enum { energy, radius, cone, direction };
+const LightField = enum { energy, radius, cone, direction, elevation, height };
 
 fn lightEnergyChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
     const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
@@ -154,6 +1077,16 @@ fn lightConeChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]
     const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
     drv.applyLightField(.cone);
 }
+fn lightElevationChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user.?));
+    drv.applyLightField(.elevation);
+}
+
+fn lightHeightChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user.?));
+    drv.applyLightField(.height);
+}
+
 fn lightDirChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
     const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
     drv.applyLightField(.direction);
@@ -165,13 +1098,6 @@ fn lightHexChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]c
 fn lightShadowsClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
     const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
     drv.toggleLightShadows();
-}
-
-fn tileDoubleClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
-    const tile: *TileCtx = @ptrCast(@alignCast(user orelse return));
-    tile.drv.selected_tile = tile.slot;
-    tile.drv.openTile(tile.slot);
-    tile.drv.ed.workspace = .script;
 }
 
 fn scriptChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
@@ -188,6 +1114,25 @@ fn norm2(x: f32, y: f32) [2]f32 {
     const len = @sqrt(x * x + y * y);
     if (len < 0.0001) return .{ 1, 0 };
     return .{ x / len, y / len };
+}
+
+/// Moves the `drop-target` class from one row to another (either may be
+/// null) and returns the new row. `id_fmt` is the row id pattern.
+fn lightDropTarget(drv: *UiDriver, from: ?usize, to: ?usize, comptime id_fmt: []const u8) ?usize {
+    var id_buf: [24:0]u8 = undefined;
+    if (from) |row| {
+        if (std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], id_fmt, .{row})) |id| {
+            id_buf[id.len] = 0;
+            drv.view.setClass(&id_buf, "drop-target", false);
+        } else |_| {}
+    }
+    if (to) |row| {
+        if (std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], id_fmt, .{row})) |id| {
+            id_buf[id.len] = 0;
+            drv.view.setClass(&id_buf, "drop-target", true);
+        } else |_| {}
+    }
+    return to;
 }
 
 const GenCtx = struct { drv: *UiDriver, fi: usize };
@@ -241,16 +1186,34 @@ pub const UiDriver = struct {
     const Split = enum { none, left, right, bottom };
     view: rmlui_ui.DocumentView,
     ed: *editor_state.Editor,
-    file_names: *const [max_tiles][64:0]u8,
-    code_cache: *const [max_tiles][8192:0]u8,
-    code_text: *[8192:0]u8,
-    code_source: *[8192:0]u8,
+    file_names: *const [max_tiles][asset_scan.max_name:0]u8,
+    /// The project's real directories, from the same boot scan that fills
+    /// `file_names`; `folder_count` is how many of the slots are in use.
+    folders: *const [asset_scan.max_folders][asset_scan.max_folder_name:0]u8,
+    folder_count: usize,
+    /// Size and mtime per `file_names` slot, from the same boot walk.
+    file_metas: *const asset_scan.Metas,
+    code_cache: *const [max_tiles][16384:0]u8,
+    code_text: *[16384:0]u8,
+    code_source: *[16384:0]u8,
+    /// Per-tile raw source, so switching files also refreshes the outline, the
+    /// syntax check and the footer instead of describing the boot script.
+    code_sources: *const [max_tiles][16384:0]u8,
     router: rmlui_ui.InputRouter,
 
     actions: [action_ids.len]Action = undefined,
     rows: [max_rows]RowCtx = undefined,
     expands: [max_rows]RowCtx = undefined,
     tiles: [max_tiles]TileCtx = undefined,
+    folder_ctx: [asset_scan.max_folders]FolderCtx = undefined,
+    filter_ctx: [6]FilterCtx = undefined,
+    sort_ctx: [4]SortCtx = undefined,
+    crumb_ctx: [6]CrumbCtx = undefined,
+    picker_ctx: [picker_rows]PickerRow = undefined,
+    outline_ctx: [8]OutlineCtx = undefined,
+    outline_lines: [8]usize = @splat(0),
+    /// Last indent written per outliner row; -1 means "never written".
+    row_depth: [max_rows]i16 = @splat(-1),
     field_buf: [24:0]u8 = @splat(0),
 
     prev_keys: [352]u8 = @as([352]u8, @splat(0)),
@@ -268,16 +1231,124 @@ pub const UiDriver = struct {
     preset: LayoutPreset = .default,
     dock: Dock = .project,
     selected_tile: usize = 0,
+    /// The tile the user last clicked. A scene or prefab tile is a real click
+    /// with no code pane behind it, so the highlight cannot follow
+    /// `selected_tile` alone.
+    asset_row: ?usize = null,
     local_space: bool = true,
     search: [64:0]u8 = @splat(0),
     notice: [96:0]u8 = @splat(0),
     notice_frames: u32 = 0,
     frame_tick: u64 = 0,
-    folder_filter: enum { all, scripts, scenes, prefabs } = .all,
+    /// Which folder the tile grid shows: a project-relative path, "" at the
+    /// project root. Clicking a row of the tree changes only this, which makes
+    /// the tree navigate instead of filtering by asset kind.
+    current_folder: [asset_scan.max_folder_name:0]u8 = @splat(0),
+    /// The content browser's own search box and type filter. Separate from
+    /// `search`, which filters the outliner.
+    browser_search: [asset_scan.max_name:0]u8 = @splat(0),
+    browser_filter: BrowserFilter = .all,
+    /// The grid's display order: SLOT indices, filtered and sorted. Slots stay
+    /// stable (tabs and the code caches are indexed by them); only the row a
+    /// file appears on changes, so every row resolves through this list.
+    order: [max_tiles]GridEntry = undefined,
+    order_len: usize = 0,
+    order_dirty: bool = true,
+    sort_key: SortKey = .name,
+    sort_desc: bool = false,
+    /// One file per line with a metadata column, instead of a tile grid.
+    list_view: bool = false,
+    /// Tile density of the grid (small/medium/large), applied as a class.
+    tile_zoom: TileZoom = .medium,
+    /// Multi-selection of the grid, by tile slot. Ctrl+Click toggles a tile;
+    /// a plain click clears it. `multi_count` is kept so the footer and the
+    /// bulk delete never re-count.
+    multi: [max_tiles]bool = @splat(false),
+    multi_count: usize = 0,
+    /// The folder tree's own selection set, by folder row. Ctrl+Click toggles,
+    /// Shift+Click extends from the anchor, a plain click navigates and clears.
+    folder_multi: [asset_scan.max_folders]bool = @splat(false),
+    folder_multi_count: usize = 0,
+    folder_anchor: ?usize = null,
+    /// The keyboard cursor in the folder tree (a row index), independent of
+    /// the open folder and of the multi-selection.
+    folder_cursor: ?usize = null,
+    /// The folder tile selected in the grid (a folder index). A single click
+    /// selects; a double click or Enter navigates. Kept in step with
+    /// `folder_multi`, so the tree row shows the same selection.
+    folder_tile_selected: ?usize = null,
+    /// The tile under a held left button, for drag-and-drop onto a tree row.
+    drag_slot: ?usize = null,
+    /// Rubber-band selection: where the press started, where the pointer is,
+    /// and the selection that existed at press time (the band ADDS to it).
+    marquee_start: ?Point = null,
+    marquee_current: Point = .{ .x = 0, .y = 0 },
+    marquee_base: [max_tiles]bool = @splat(false),
+    marquee_base_count: usize = 0,
+    marquee_base_folder: [asset_scan.max_folders]bool = @splat(false),
+    marquee_base_folder_count: usize = 0,
+    /// The tree row lit as the drop target while dragging.
+    drag_row: ?usize = null,
+    /// The grid row lit as the drop target while dragging (a folder tile).
+    drag_tile: ?usize = null,
+    /// The asset preview panel (double-click or Space): fixed markup filled
+    /// from memory, never from a new disk read.
+    preview_open: bool = false,
+    preview_slot: ?usize = null,
+    /// Fingerprint of what the panel last showed (path + size + mtime): the
+    /// panel re-fills only when the asset behind it changed.
+    preview_stamp: u64 = 0,
+    /// The in-editor import picker: a modal browsing arbitrary directories
+    /// with fixed rows. `main` fills `picker_names`/`picker_is_dir` from the
+    /// disk (`FileOp.picker_list`), the driver only draws and selects them.
+    picker_open: bool = false,
+    picker_dir: [picker_max_path:0]u8 = @splat(0),
+    picker_names: [picker_rows][96:0]u8 = @splat(@splat(0)),
+    picker_is_dir: [picker_rows]bool = @splat(false),
+    picker_count: usize = 0,
+    picker_selected: ?usize = null,
+    picker_status: [128:0]u8 = @splat(0),
+    /// Wheel offsets of the two clipped browser containers. RmlUI's
+    /// scrollable overflow breaks child hit-testing here, so the containers
+    /// stay `overflow: hidden` and the content moves with `SetScrollTop`.
+    folder_scroll: f32 = 0,
+    tile_scroll: f32 = 0,
+    /// Last value written to the document: a per-frame SetScrollTop would
+    /// relayout the grid for nothing.
+    folder_scroll_applied: f32 = -1,
+    tile_scroll_applied: f32 = -1,
+    /// The tile whose context menu is open (right-click target). The menu can
+    /// also open over empty dock space, where only folder actions apply, so
+    /// the slot is optional and `file_menu_open` is the visibility flag.
+    file_menu_open: bool = false,
+    file_menu_slot: ?usize = null,
+    /// The menu was opened on a grid tile (not on a tree row): a folder rename
+    /// then edits the tile in place, not the tree row.
+    file_menu_from_grid: bool = false,
+    /// The tree row the menu targets, when the right-click landed on a folder
+    /// instead of a tile. The root is not renameable, so it is never set.
+    file_menu_folder: ?usize = null,
+    delete_armed: bool = false,
+    /// Rename / import prompt. The slot is kept separately from the menu so
+    /// closing the menu does not forget which file the prompt is about.
+    file_prompt: FilePrompt = .none,
+    file_prompt_slot: ?usize = null,
+    /// The tree row a folder prompt targets. Kept as a copy, because the row
+    /// list can be re-sorted between opening the prompt and applying it.
+    file_prompt_folder: [asset_scan.max_folder_name:0]u8 = @splat(0),
+    file_prompt_buf: [256:0]u8 = @splat(0),
+    /// Drained by `main` outside the frame guard; this is the only place the
+    /// content browser asks for a filesystem write.
+    pending_file_op: ?FileOp = null,
+    /// The grid ROW whose name is being edited in place (its preallocated
+    /// input is shown and focused), if any. A row can be a file or a folder.
+    inline_row: ?usize = null,
+    /// The tree row whose name is being edited in place, if any.
+    folder_inline_row: ?usize = null,
     outliner_filter: enum { all, sprite, physics, camera } = .all,
     console_filter: enum { all, info, warn, err } = .all,
     editing_script: bool = false,
-    script_edit: [8192:0]u8 = @splat(0),
+    script_edit: [16384:0]u8 = @splat(0),
     pending_script_write: bool = false,
     floating_hierarchy: bool = false,
     floating_inspector: bool = false,
@@ -285,10 +1356,44 @@ pub const UiDriver = struct {
     breakpoint: ?ecs.Entity = null,
     breakpoint_line: usize = 0,
     goto_line: usize = 0,
+    /// First visible source line (0-based). The pane has no scrollbar, so the
+    /// wheel moves this window and Go To / the outline scroll it to the target.
+    code_scroll: usize = 0,
+    code_lines: usize = 0,
+    /// Wheel travel not yet worth a whole line (touchpads send fractions).
+    code_scroll_accum: f32 = 0,
+    code_rect: struct { x: f32, y: f32, w: f32, h: f32 } = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
+    /// Open scripts, most recently opened last. `tab_slots` holds content
+    /// browser slots, so a tab never carries its own copy of a filename.
+    tab_slots: [max_code_tabs]usize = @splat(0),
+    tab_count: usize = 0,
+    tab_ctx: [max_code_tabs]OutlineCtx = undefined,
+    /// The boot tab is seeded once; closing every tab must not resurrect one.
+    tabs_seeded: bool = false,
+    /// Ctrl+Shift+T reopens the last closed tab (stack, newest last).
+    closed_tabs: [max_code_tabs]usize = @splat(0),
+    closed_count: usize = 0,
+    /// Quick Open: the filter lives in `pal_query`, matches in `pal_hits`.
+    pal_open: bool = false,
+    pal_sel: usize = 0,
+    pal_top: usize = 0,
+    pal_count: usize = 0,
+    pal_hits: [max_tiles]usize = @splat(0),
+    pal_query: [64:0]u8 = @splat(0),
+    pal_ctx: [pal_visible]OutlineCtx = undefined,
+    pal_rows_state: [pal_visible]i16 = @splat(-1),
+    /// Display state per tab: 0 hidden, 1 visible, 2 active. -1 forces a write.
+    tab_state: [max_code_tabs]i16 = @splat(-1),
+    /// Last find query and the byte offset to resume from, so pressing Enter
+    /// again walks to the next hit instead of re-finding the same word.
+    find_query: [64:0]u8 = @splat(0),
+    find_at: usize = 0,
+    /// What the scroll rail currently shows; styles are written only on change.
+    rail_state: [7]f32 = @splat(-1),
     error_line: usize = 0,
     code_path: [128:0]u8 = @splat(0),
     syntax_errors: usize = 0,
-    code_view_buf: [16384:0]u8 = @splat(0),
+    code_view_buf: [32768:0]u8 = @splat(0),
     collapsed: [4]bool = @as([4]bool, @splat(false)),
     sections: [4]SectionCtx = undefined,
     hints: [6]HintCtx = undefined,
@@ -302,7 +1407,7 @@ pub const UiDriver = struct {
     y: [32:0]u8 = @splat(0),
     fields: [24][32:0]u8 = @splat(@splat(0)),
     last_geometry: ?layout_rmlui.Geometry = null,
-    status_buf: [192:0]u8 = @splat(0),
+    status_buf: [256:0]u8 = @splat(0),
     style_buf: [64:0]u8 = @splat(0),
     tint_hex: [8:0]u8 = @splat(0),
     tint_css: [8:0]u8 = @splat(0),
@@ -320,26 +1425,43 @@ pub const UiDriver = struct {
         self: *UiDriver,
         view: rmlui_ui.DocumentView,
         ed: *editor_state.Editor,
-        file_names: *const [max_tiles][64:0]u8,
-        code_cache: *const [max_tiles][8192:0]u8,
-        code_text: *[8192:0]u8,
-    code_source: *[8192:0]u8,
-    code_path: []const u8,
+        file_names: *const [max_tiles][asset_scan.max_name:0]u8,
+        folders: *const [asset_scan.max_folders][asset_scan.max_folder_name:0]u8,
+        folder_count: usize,
+        file_metas: *const asset_scan.Metas,
+        code_cache: *const [max_tiles][16384:0]u8,
+        code_text: *[16384:0]u8,
+        code_source: *[16384:0]u8,
+        code_sources: *const [max_tiles][16384:0]u8,
+        code_path: []const u8,
     ) void {
         self.* = .{
             .view = view,
             .ed = ed,
             .file_names = file_names,
+            .folders = folders,
+            .folder_count = folder_count,
+            .file_metas = file_metas,
             .code_cache = code_cache,
             .code_text = code_text,
             .code_source = code_source,
+            .code_sources = code_sources,
             .router = .{ .ctx = view.ctx },
         };
         const pn = @min(code_path.len, self.code_path.len - 1);
         @memcpy(self.code_path[0..pn], code_path[0..pn]);
         self.code_path[pn] = 0;
+        // Boot lands on the scripts folder when the project has one: that is
+        // where the file the code pane opens lives, and it keeps the browser
+        // from looking empty just because the project has no root scenes.
+        for (folders[0..@min(folder_count, folders.len)]) |folder| {
+            if (std.mem.eql(u8, std.mem.sliceTo(&folder, 0), "scripts")) {
+                @memcpy(self.current_folder[0.."scripts".len], "scripts");
+                break;
+            }
+        }
         inline for (action_ids, 0..) |id, i| {
-            self.actions[i] = .{ .drv = self, .kind = @enumFromInt(i) };
+            self.actions[i] = .{ .drv = self, .kind = @fromBackingInt(@intCast(i)) };
             view.on(id.ptr, "click", actionClick, &self.actions[i]);
         }
         for (menu_ids) |id| {
@@ -358,20 +1480,106 @@ pub const UiDriver = struct {
             id_buf[exp_id.len] = 0;
             view.on(&id_buf, "click", expandClick, &self.expands[i]);
         }
+        for (0..asset_scan.max_folders) |i| {
+            const row_id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "folder_row_{d}", .{i}) catch continue;
+            id_buf[row_id.len] = 0;
+            self.folder_ctx[i] = .{ .drv = self, .slot = i };
+            view.on(&id_buf, "click", folderClick, &self.folder_ctx[i]);
+            const edit_id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "folder_edit_{d}", .{i}) catch continue;
+            id_buf[edit_id.len] = 0;
+            view.on(&id_buf, "change", folderInlineChange, &self.folder_ctx[i]);
+        }
         for (0..max_tiles) |i| {
             const tile_id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "file_row_{d}", .{i}) catch continue;
             id_buf[tile_id.len] = 0;
             self.tiles[i] = .{ .drv = self, .slot = i };
             view.on(&id_buf, "click", tileClick, &self.tiles[i]);
             view.on(&id_buf, "dblclick", tileDoubleClick, &self.tiles[i]);
+            const edit_id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "file_edit_{d}", .{i}) catch continue;
+            id_buf[edit_id.len] = 0;
+            view.on(&id_buf, "change", inlineRenameChange, &self.tiles[i]);
+
         }
+        view.setStyle("file_context", "display", "none");
+        view.setStyle("file_context", "pointer-events", "none");
+        view.setVisible("file_prompt", false);
+        // Content-browser toolbar: type chips, breadcrumb segments and search.
+        const filter_ids = [_][*:0]const u8{
+            "filter_all", "filter_code", "filter_scene", "filter_image", "filter_audio", "filter_data",
+        };
+        const filters = [_]BrowserFilter{ .all, .code, .scene, .image, .audio, .data };
+        for (filter_ids, filters, 0..) |id, filter, i| {
+            self.filter_ctx[i] = .{ .drv = self, .filter = filter };
+            view.on(id, "click", filterClick, &self.filter_ctx[i]);
+        }
+        for (0..6) |i| {
+            self.crumb_ctx[i] = .{ .drv = self, .depth = i };
+            const crumb_id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "crumb_{d}", .{i}) catch continue;
+            id_buf[crumb_id.len] = 0;
+            view.on(&id_buf, "click", crumbClick, &self.crumb_ctx[i]);
+        }
+        view.on("path_up", "click", pathUpClick, self);
+        view.on("preview_close", "click", previewCloseClick, self);
+        const sort_columns = [_]struct { id: [*:0]const u8, key: SortKey }{
+            .{ .id = "col_name", .key = .name },
+            .{ .id = "col_type", .key = .kind },
+            .{ .id = "col_size", .key = .size },
+            .{ .id = "col_date", .key = .date },
+        };
+        for (sort_columns, 0..) |column, i| {
+            self.sort_ctx[i] = .{ .drv = self, .key = column.key };
+            view.on(column.id, "click", colClick, &self.sort_ctx[i]);
+        }
+        view.on("import_browse", "click", pickerBrowseClick, self);
+        view.on("import_go", "click", pickerGoClick, self);
+        view.on("import_up", "click", pickerUpClick, self);
+        view.on("import_apply", "click", pickerImportClick, self);
+        view.on("import_cancel", "click", pickerCancelClick, self);
+        view.on("import_backdrop", "click", pickerBackdropClick, self);
+        for (0..picker_rows) |i| {
+            const row_id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "import_row_{d}", .{i}) catch continue;
+            id_buf[row_id.len] = 0;
+            self.picker_ctx[i] = .{ .drv = self, .slot = i };
+            view.on(&id_buf, "click", pickerRowClick, &self.picker_ctx[i]);
+            view.on(&id_buf, "dblclick", pickerRowDouble, &self.picker_ctx[i]);
+        }
+        view.on("browser_sort", "click", browserSortClick, self);
+        view.on("browser_list", "click", browserListClick, self);
+        view.on("browser_zoom", "click", browserZoomClick, self);
+        view.on("browser_new_folder", "click", browserNewFolderClick, self);
+        view.on("browser_import", "click", browserImportClick, self);
+        view.on("browser_refresh", "click", browserRefreshClick, self);
+        view.on("browser_search", "input", browserSearchChange, self);
+        view.on("browser_search", "change", browserSearchChange, self);
+        for (0..8) |i| {
+            const row_id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "outline_row_{d}", .{i}) catch continue;
+            id_buf[row_id.len] = 0;
+            self.outline_ctx[i] = .{ .drv = self, .slot = i };
+            view.on(&id_buf, "click", outlineClick, &self.outline_ctx[i]);
+        }
+        for (0..max_code_tabs) |i| {
+            const tab_id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "code_tab_{d}", .{i}) catch continue;
+            id_buf[tab_id.len] = 0;
+            self.tab_ctx[i] = .{ .drv = self, .slot = i };
+            view.on(&id_buf, "click", tabClick, &self.tab_ctx[i]);
+        }
+        for (0..pal_visible) |i| {
+            const row_id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "pal_row_{d}", .{i}) catch continue;
+            id_buf[row_id.len] = 0;
+            self.pal_ctx[i] = .{ .drv = self, .slot = i };
+            view.on(&id_buf, "click", paletteRowClick, &self.pal_ctx[i]);
+        }
+        view.on("pal_backdrop", "click", paletteBackdropClick, self);
         view.on("code_editor", "change", scriptChange, self);
         view.on("dbg_watch", "change", watchChange, self);
+        view.on("dbg_workers", "change", workersChange, self);
         view.on("insp_tint_hex", "change", tintChange, self);
         view.on("light_energy", "change", lightEnergyChange, self);
         view.on("light_reach", "change", lightRadiusChange, self);
         view.on("light_cone", "change", lightConeChange, self);
         view.on("light_dir_deg", "change", lightDirChange, self);
+        view.on("light_elevation", "change", lightElevationChange, self);
+        view.on("light_height", "change", lightHeightChange, self);
         view.on("light_hex", "change", lightHexChange, self);
         view.on("light_shadows", "click", lightShadowsClick, self);
         view.on("panel_hierarchy", "rclick", showContextMenu, self);
@@ -470,12 +1678,9 @@ pub const UiDriver = struct {
             return;
         }
         switch (self.drag_split) {
-            .left => self.ed.layout.left = std.math.clamp(
-                self.drag_value.left + (mx - self.drag_start.x), 140, self.view_width * 0.45),
-            .right => self.ed.layout.right = std.math.clamp(
-                self.drag_value.right - (mx - self.drag_start.x), 180, self.view_width * 0.45),
-            .bottom => self.ed.layout.console = std.math.clamp(
-                self.drag_value.console - (my - self.drag_start.y), 120, self.view_height * 0.6),
+            .left => self.ed.layout.left = std.math.clamp(self.drag_value.left + (mx - self.drag_start.x), 140, self.view_width * 0.45),
+            .right => self.ed.layout.right = std.math.clamp(self.drag_value.right - (mx - self.drag_start.x), 180, self.view_width * 0.45),
+            .bottom => self.ed.layout.console = std.math.clamp(self.drag_value.console - (my - self.drag_start.y), 120, self.view_height * 0.6),
             .none => {},
         }
     }
@@ -489,12 +1694,131 @@ pub const UiDriver = struct {
         self.ctrl_held = input.mouse.ctrl;
         self.shift_held = input.mouse.shift;
         self.router.mouseMove(@intFromFloat(input.mouse.x), @intFromFloat(input.mouse.y), m);
+        // Drag and drop: a left press on a tile released over a folder row
+        // moves the file there. The release is then delivered outside the tile,
+        // so RmlUI clears its pressed element WITHOUT activating the file.
+        var swallow_release = false;
+        if (self.dock == .project and input.mouse.pressed[0]) {
+            self.drag_slot = if (self.gridAt(input.mouse.x, input.mouse.y)) |hit| switch (hit.entry) {
+                .file => |slot| slot,
+                .folder => null,
+            } else null;
+        }
+        if (self.drag_slot) |slot| {
+            if (!input.mouse.buttons[0] and self.prev_buttons[0]) {
+                defer self.drag_slot = null;
+                // A drop lands on a tree row or on a folder tile in the grid.
+                const target: ?usize = if (self.folderRowAt(input.mouse.x, input.mouse.y)) |row|
+                    row
+                else if (self.gridAt(input.mouse.x, input.mouse.y)) |hit| switch (hit.entry) {
+                    .folder => |fi| fi,
+                    .file => null,
+                } else null;
+                if (target) |row| swallow_release = self.queueMoveToFolder(slot, row);
+            }
+        }
+        // Visual feedback: the drop target under the pointer lights up while a
+        // tile is being dragged, so it is visible before release. Both the tree
+        // rows and the folder tiles of the grid can be targets.
+        const dragging = self.drag_slot != null and self.dock == .project;
+        const hover_row: ?usize = if (dragging)
+            self.folderRowAt(input.mouse.x, input.mouse.y)
+        else
+            null;
+        const hover_tile: ?usize = if (dragging) blk: {
+            const hit = self.gridAt(input.mouse.x, input.mouse.y) orelse break :blk null;
+            break :blk switch (hit.entry) {
+                .folder => hit.row,
+                .file => null,
+            };
+        } else null;
+        if (hover_row != self.drag_row) {
+            self.drag_row = lightDropTarget(self, self.drag_row, hover_row, "folder_row_{d}");
+        }
+        if (hover_tile != self.drag_tile) {
+            self.drag_tile = lightDropTarget(self, self.drag_tile, hover_tile, "file_row_{d}");
+        }
+        // Marquee: a left press on EMPTY grid space starts a rubber band;
+        // while it is held, the tiles it touches join the selection that
+        // existed at press time (the base is restored first, so shrinking the
+        // band un-selects what it no longer covers).
+        if (input.mouse.pressed[0] and self.dock == .project and
+            self.overBox("tile_grid", input.mouse.x, input.mouse.y) and
+            self.gridAt(input.mouse.x, input.mouse.y) == null)
+        {
+            self.marquee_start = .{ .x = input.mouse.x, .y = input.mouse.y };
+            self.marquee_current = self.marquee_start.?;
+            self.marquee_base = self.multi;
+            self.marquee_base_count = self.multi_count;
+            self.marquee_base_folder = self.folder_multi;
+            self.marquee_base_folder_count = self.folder_multi_count;
+        }
+        if (self.marquee_start != null) {
+            if (input.mouse.buttons[0]) {
+                self.marquee_current = .{ .x = input.mouse.x, .y = input.mouse.y };
+                self.updateMarquee();
+            } else {
+                self.finishMarquee();
+            }
+        }
         for (0..8) |b| {
             if (input.mouse.pressed[b]) self.router.mouseButton(@intCast(b), true, m);
-            if (!input.mouse.buttons[b] and self.prev_buttons[b]) self.router.mouseButton(@intCast(b), false, m);
+            if (!input.mouse.buttons[b] and self.prev_buttons[b]) {
+                if (b == 0 and swallow_release) {
+                    self.router.mouseMove(-1, -1, m);
+                    self.router.mouseButton(0, false, m);
+                    self.router.mouseMove(@intFromFloat(input.mouse.x), @intFromFloat(input.mouse.y), m);
+                } else {
+                    self.router.mouseButton(@intCast(b), false, m);
+                }
+            }
             self.prev_buttons[b] = input.mouse.buttons[b];
         }
-        if (input.mouse.wheel_x != 0 or input.mouse.wheel_y != 0)
+        if (input.mouse.pressed[0] and self.overCodePane(input.mouse.x, input.mouse.y))
+            self.clickCodeRow(input.mouse.y);
+        // This RmlUI build dispatches no right-click event, so the driver owns
+        // the gesture: a right press inside a visible tile opens the file
+        // menu, a left press anywhere else dismisses it. The hit test is the
+        // same box map the click routing uses.
+        if (self.dock == .project and input.mouse.pressed[1]) {
+            if (self.gridAt(input.mouse.x, input.mouse.y)) |hit| {
+                switch (hit.entry) {
+                    .file => |slot| self.openFileMenu(slot),
+                    .folder => |fi| {
+                        self.file_menu_from_grid = true;
+                        self.openFolderMenu(fi);
+                    },
+                }
+            } else if (self.folderRowAt(input.mouse.x, input.mouse.y)) |row| {
+                self.file_menu_from_grid = false;
+                self.openFolderMenu(row);
+            } else if (self.overBox("project_view", input.mouse.x, input.mouse.y)) {
+                // Empty dock space: folder actions still apply.
+                self.openFileMenu(null);
+            }
+        }
+        if (self.file_menu_open and input.mouse.pressed[0] and
+            !self.overBox("file_context", input.mouse.x, input.mouse.y))
+            self.closeFileMenu();
+        // Wheel: the code pane, then the content browser's two clipped lists,
+        // then RmlUI. A wheel that moved one of them is consumed, so the
+        // document does not also see it.
+        var wheel_used = false;
+        if (input.mouse.wheel_y != 0) {
+            if (self.overCodePane(input.mouse.x, input.mouse.y)) {
+                self.scrollCode(input.mouse.wheel_y);
+                wheel_used = true;
+            } else if (self.dock == .project and self.overBox("folder_tree", input.mouse.x, input.mouse.y)) {
+                self.folder_scroll -= input.mouse.wheel_y * 60;
+                self.applyBrowserScroll();
+                wheel_used = true;
+            } else if (self.dock == .project and self.overBox("tile_grid", input.mouse.x, input.mouse.y)) {
+                self.tile_scroll -= input.mouse.wheel_y * 60;
+                self.applyBrowserScroll();
+                wheel_used = true;
+            }
+        }
+        if (!wheel_used and (input.mouse.wheel_x != 0 or input.mouse.wheel_y != 0))
             self.router.wheel(input.mouse.wheel_x, -input.mouse.wheel_y, m);
 
         for (0..352) |k| {
@@ -512,12 +1836,99 @@ pub const UiDriver = struct {
         self.pointer_over_ui = self.router.pointerOverUi();
     }
 
+    fn overBox(self: *UiDriver, id: [*:0]const u8, x: f32, y: f32) bool {
+        const b = self.view.box(id) orelse return false;
+        return x >= b.x and x <= b.x + b.w and y >= b.y and y <= b.y + b.h;
+    }
+
+    const GridHit = struct { row: usize, entry: GridEntry };
+
+    /// The visible grid row under the pointer, with what it holds: a file
+    /// slot or a folder index.
+    fn gridAt(self: *UiDriver, x: f32, y: f32) ?GridHit {
+        if (self.order_dirty) self.rebuildOrder();
+        var id_buf: [24:0]u8 = undefined;
+        for (0..self.order_len) |row| {
+            const id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "file_row_{d}", .{row}) catch continue;
+            id_buf[id.len] = 0;
+            if (self.overBox(&id_buf, x, y)) return .{ .row = row, .entry = self.order[row] };
+        }
+        return null;
+    }
+
+    /// The folder row under the pointer, if any. Row 0 is the project root:
+    /// it cannot be renamed or moved, so it is not a menu target.
+    fn folderRowAt(self: *UiDriver, x: f32, y: f32) ?usize {
+        var id_buf: [24:0]u8 = undefined;
+        var i: usize = 1;
+        while (i < @min(self.folder_count, asset_scan.max_folders)) : (i += 1) {
+            const id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "folder_row_{d}", .{i}) catch continue;
+            id_buf[id.len] = 0;
+            if (self.overBox(&id_buf, x, y)) return i;
+        }
+        return null;
+    }
+
+    /// Is the pointer over the Script pane? The pane is a plain clipped grid,
+    /// so it is the driver — not the DOM — that owns its vertical scroll.
+    fn overCodePane(self: *UiDriver, x: f32, y: f32) bool {
+        if (self.pal_open) return false;
+        if (self.ed.workspace != .script or self.editing_script) return false;
+        const r = self.code_rect;
+        return r.w > 0 and r.h > 0 and
+            x >= r.x and x <= r.x + r.w and y >= r.y and y <= r.y + r.h;
+    }
+
+    /// Clicking a visible row makes it the current line, the way a caret moves
+    /// in an editor: highlight, outline row and footer all follow. The scroll
+    /// stays where it is — only Go To / the outline re-centre the window.
+    fn clickCodeRow(self: *UiDriver, y: f32) void {
+        const top = self.code_rect.y + code_rows_inset;
+        if (y < top) return;
+        const row: usize = @intFromFloat(@floor((y - top) / code_row_h));
+        if (row >= self.codeWindowRows()) return;
+        const line = self.code_scroll + row + 1;
+        if (line > self.code_lines) return;
+        if (line == self.goto_line) return;
+        self.goto_line = line;
+        var buf: [24:0]u8 = undefined;
+        const text = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{d}", .{line}) catch return;
+        buf[text.len] = 0;
+        self.view.setValue("goto_line", &buf);
+        self.renderHighlighted();
+    }
+
+    /// One wheel notch is three rows (the VS Code feel); touchpads deliver
+    /// fractions, which are accumulated so a slow swipe still moves a line.
+    /// Positive `dy` is wheel-up, which walks the window back up the file.
+    fn scrollCode(self: *UiDriver, dy: f32) void {
+        self.code_scroll_accum += dy * 3.0;
+        const whole = @trunc(self.code_scroll_accum);
+        if (whole == 0) return;
+        self.code_scroll_accum -= whole;
+        const rows = self.codeWindowRows();
+        const max_first = if (self.code_lines > rows) self.code_lines - rows else 0;
+        const step: isize = @intFromFloat(whole);
+        const next = std.math.clamp(
+            @as(isize, @intCast(self.code_scroll)) - step,
+            0,
+            @as(isize, @intCast(max_first)),
+        );
+        if (next == @as(isize, @intCast(self.code_scroll))) return;
+        self.code_scroll = @intCast(next);
+        self.renderHighlighted();
+    }
+
     pub fn keyboardCaptured(self: *UiDriver) bool {
         return self.router.keyboardCaptured();
     }
 
     pub fn closeMenus(self: *UiDriver) void {
         self.menu_open = null;
+        self.closePreview();
+        self.closeImportPicker();
+        self.cancelInlineRename();
+        self.cancelFolderInlineRename();
     }
 
     // ── Actions ───────────────────────────────────────────────────────────
@@ -591,19 +2002,402 @@ pub const UiDriver = struct {
         self.last_geometry = null;
     }
 
+    fn codeFileName(self: *const UiDriver, slot: usize) []const u8 {
+        if (slot >= max_tiles) return "";
+        const entry = &self.file_names[slot];
+        return std.mem.sliceTo(@as([*:0]const u8, @ptrCast(entry)), 0);
+    }
+
+    /// The editor's one definition of "this buffer would lose work if the tile
+    /// changed". Tabs, the content browser and the toolbar all read it.
+    fn scriptDirty(self: *const UiDriver) bool {
+        return self.pending_script_write or
+            (self.editing_script and
+                !std.mem.eql(u8, std.mem.sliceTo(&self.script_edit, 0), std.mem.sliceTo(self.code_source, 0)));
+    }
+
+    /// Opening a script from the browser adds its tab. Eight stay open; the
+    /// oldest is dropped when the strip is full, like a browser's tab bar.
+    fn pushTab(self: *UiDriver, slot: usize) void {
+        if (self.codeFileName(slot).len == 0) return;
+        for (self.tab_slots[0..self.tab_count]) |open_slot| {
+            if (open_slot == slot) return;
+        }
+        if (self.tab_count == max_code_tabs) {
+            std.mem.copyForwards(usize, self.tab_slots[0 .. max_code_tabs - 1], self.tab_slots[1..max_code_tabs]);
+            self.tab_slots[max_code_tabs - 1] = slot;
+        } else {
+            self.tab_slots[self.tab_count] = slot;
+            self.tab_count += 1;
+        }
+        self.tab_state = @splat(-1);
+    }
+
+    /// Closing a tab only forgets it: the file stays on disk and can be opened
+    /// again from the content browser. Closing the active tab opens its
+    /// neighbour, so the pane never points at a document with no tab.
+    fn closeTab(self: *UiDriver, index: usize) void {
+        if (index >= self.tab_count) return;
+        const was_active = self.tab_slots[index] == self.selected_tile;
+        if (self.closed_count < max_code_tabs) {
+            self.closed_tabs[self.closed_count] = self.tab_slots[index];
+            self.closed_count += 1;
+        }
+        std.mem.copyForwards(usize, self.tab_slots[index .. max_code_tabs - 1], self.tab_slots[index + 1 ..]);
+        self.tab_count -= 1;
+        self.tab_slots[self.tab_count] = 0;
+        self.tab_state = @splat(-1);
+        if (!was_active or self.tab_count == 0) return;
+        const next = if (index < self.tab_count) index else self.tab_count - 1;
+        self.selected_tile = self.tab_slots[next];
+        self.openTile(self.selected_tile);
+    }
+
+    /// One element per tab: the close glyph sits in the right 16 px, so a click
+    /// there closes and anywhere else switches. No nested click target, so
+    /// RmlUI's event bubbling cannot fire both actions.
+    fn activateTab(self: *UiDriver, index: usize) void {
+        if (index >= self.tab_count) return;
+        var id_buf: [24:0]u8 = undefined;
+        const id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "code_tab_{d}", .{index}) catch return;
+        id_buf[id.len] = 0;
+        if (self.view.box(&id_buf)) |b| {
+            const in_row = self.last_mouse_y >= b.y and self.last_mouse_y <= b.y + b.h;
+            if (in_row and self.last_mouse_x >= b.x + b.w - 16) {
+                if (self.scriptDirty()) {
+                    self.setNotice("code: save or reload before closing the file");
+                    return;
+                }
+                self.closeTab(index);
+                return;
+            }
+        }
+        const slot = self.tab_slots[index];
+        if (slot == self.selected_tile) return;
+        if (self.scriptDirty()) {
+            self.setNotice("code: save or reload before switching files");
+            return;
+        }
+        self.selected_tile = slot;
+        self.openTile(slot);
+    }
+
+    /// At boot the pane shows the configured behavior script. Its basename is
+    /// the tab the designer expects, even when the first tile of `scripts/` is
+    /// a different file.
+    fn seedTabs(self: *UiDriver) void {
+        if (self.tabs_seeded) return;
+        self.tabs_seeded = true;
+        const path = std.mem.sliceTo(self.code_path[0..], 0);
+        const base = std.fs.path.basename(path);
+        if (base.len != 0) {
+            for (self.file_names, 0..) |entry, i| {
+                const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&entry)), 0);
+                if (name.len == 0) continue;
+                if (std.mem.eql(u8, std.fs.path.basename(name), base)) {
+                    self.selected_tile = i;
+                    self.pushTab(i);
+                    return;
+                }
+            }
+        }
+        self.pushTab(self.selected_tile);
+    }
+
+    // ── Quick Open (Ctrl+P) ───────────────────────────────────────────────────
+
+    pub fn paletteOpen(self: *const UiDriver) bool {
+        return self.pal_open;
+    }
+
+    pub fn openPalette(self: *UiDriver) void {
+        self.pal_open = true;
+        self.pal_sel = 0;
+        self.pal_top = 0;
+        self.pal_query = @splat(0);
+        self.pal_rows_state = @splat(-1);
+        self.view.setValue("pal_input", "");
+        self.refreshPalette();
+        self.view.setVisible("pal_backdrop", true);
+        self.view.setVisible("pal_panel", true);
+        self.syncPaletteRows();
+        // Focus after the panel is visible: RmlUI ignores a hidden element.
+        self.view.focus("pal_input");
+    }
+
+    pub fn closePalette(self: *UiDriver) void {
+        if (!self.pal_open) return;
+        self.pal_open = false;
+        self.pal_rows_state = @splat(-1);
+        self.syncPaletteRows();
+        self.view.setVisible("pal_panel", false);
+        self.view.setVisible("pal_backdrop", false);
+        self.view.clearFocus();
+    }
+
+    pub fn movePalette(self: *UiDriver, delta: isize) void {
+        if (!self.pal_open or self.pal_count == 0) return;
+        const count: isize = @intCast(self.pal_count);
+        const current: isize = @intCast(self.pal_sel);
+        self.pal_sel = @intCast(@mod(current + delta, count));
+        self.clampPalette();
+        self.syncPaletteRows();
+    }
+
+    /// Enter: open the highlighted script in the code pane, exactly as the
+    /// content browser would, and leave the palette.
+    pub fn acceptPalette(self: *UiDriver) void {
+        if (!self.pal_open) return;
+        if (self.pal_count != 0) {
+            const slot = self.pal_hits[@min(self.pal_sel, self.pal_count - 1)];
+            if (self.scriptDirty()) {
+                self.setNotice("code: save or reload before switching files");
+                return;
+            }
+            self.ed.workspace = .script;
+            self.selected_tile = slot;
+            self.openTile(slot);
+            self.pushTab(slot);
+        }
+        self.closePalette();
+    }
+
+    fn clampPalette(self: *UiDriver) void {
+        if (self.pal_count == 0) {
+            self.pal_sel = 0;
+            self.pal_top = 0;
+            return;
+        }
+        self.pal_sel = @min(self.pal_sel, self.pal_count - 1);
+        if (self.pal_sel < self.pal_top) self.pal_top = self.pal_sel;
+        if (self.pal_sel >= self.pal_top + pal_visible) self.pal_top = self.pal_sel + 1 - pal_visible;
+        if (self.pal_top + pal_visible > self.pal_count) self.pal_top = self.pal_count -| pal_visible;
+    }
+
+    fn refreshPalette(self: *UiDriver) void {
+        const typed = self.view.getValue("pal_input") orelse "";
+        const n = @min(typed.len, self.pal_query.len - 1);
+        if (n != 0) @memcpy(self.pal_query[0..n], typed[0..n]);
+        self.pal_query[n] = 0;
+        const query = self.pal_query[0..n];
+        self.pal_count = 0;
+        for (0..max_tiles) |slot| {
+            const name = self.codeFileName(slot);
+            if (name.len == 0) continue;
+            // A tile with no cached source cannot be shown by the pane, so it
+            // is not offered: the palette never lists a dead result.
+            if (self.code_sources[slot][0] == 0) continue;
+            if (!containsIgnoreCase(name, query)) continue;
+            self.pal_hits[self.pal_count] = slot;
+            self.pal_count += 1;
+        }
+        self.clampPalette();
+    }
+
+    fn positionPalette(self: *UiDriver) void {
+        const width: f32 = 520;
+        self.px("pal_panel", "left", @max((self.view_width - width) * 0.5, 4));
+        self.px("pal_panel", "top", 72);
+    }
+
+    fn syncPaletteRows(self: *UiDriver) void {
+        const visible = @min(pal_visible, self.pal_count -| self.pal_top);
+        for (0..pal_visible) |i| {
+            const used = self.pal_open and i < visible;
+            const selected = used and (self.pal_top + i) == self.pal_sel;
+            const state: i16 = if (!used) 0 else if (selected) 2 else 1;
+            var id_buf: [24:0]u8 = undefined;
+            const id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "pal_row_{d}", .{i}) catch continue;
+            id_buf[id.len] = 0;
+            if (self.pal_rows_state[i] != state) {
+                self.pal_rows_state[i] = state;
+                self.view.setStyle(&id_buf, "display", if (used) "block" else "none");
+                self.view.setClass(&id_buf, "selected", selected);
+            }
+            if (!used) continue;
+            const slot = self.pal_hits[self.pal_top + i];
+            var name_buf: [24:0]u8 = undefined;
+            const name_id = std.fmt.bufPrint(name_buf[0 .. name_buf.len - 1], "pal_row_name_{d}", .{i}) catch continue;
+            name_buf[name_id.len] = 0;
+            self.view.setText(&name_buf, &self.file_names[slot]);
+            var hint_id_buf: [24:0]u8 = undefined;
+            const hint_id = std.fmt.bufPrint(hint_id_buf[0 .. hint_id_buf.len - 1], "pal_row_hint_{d}", .{i}) catch continue;
+            hint_id_buf[hint_id.len] = 0;
+            var lines: usize = 1;
+            for (self.code_sources[slot]) |ch| {
+                if (ch == 0) break;
+                if (ch == '\n') lines += 1;
+            }
+            var text_buf: [24:0]u8 = undefined;
+            const text = std.fmt.bufPrint(text_buf[0 .. text_buf.len - 1], "{d} lines", .{lines}) catch "";
+            text_buf[text.len] = 0;
+            self.view.setText(&hint_id_buf, &text_buf);
+        }
+        if (self.pal_count == 0) {
+            self.view.setText("pal_count", "no matching script");
+        } else {
+            var count_buf: [32:0]u8 = undefined;
+            const count_text = std.fmt.bufPrint(count_buf[0 .. count_buf.len - 1], "{d} files", .{self.pal_count}) catch "";
+            count_buf[count_text.len] = 0;
+            self.view.setText("pal_count", &count_buf);
+        }
+    }
+
+    /// The palette's filtered list only changes when the query does, so the
+    /// per-frame work is one value read plus the visible rows.
+    fn syncPalette(self: *UiDriver) void {
+        if (!self.pal_open) return;
+        self.positionPalette();
+        var focus_buf: [32:0]u8 = undefined;
+        if (!std.mem.eql(u8, self.view.focusId(&focus_buf), "pal_input")) self.view.focus("pal_input");
+        var typed_buf: [64:0]u8 = undefined;
+        const typed = self.view.getValue("pal_input") orelse "";
+        const n = @min(typed.len, typed_buf.len - 1);
+        @memcpy(typed_buf[0..n], typed[0..n]);
+        typed_buf[n] = 0;
+        if (!std.mem.eql(u8, std.mem.sliceTo(&self.pal_query, 0), std.mem.sliceTo(typed_buf[0..], 0))) {
+            self.pal_sel = 0;
+            self.pal_top = 0;
+            self.refreshPalette();
+        }
+        self.syncPaletteRows();
+    }
+
+    /// `player` instead of `player.lua`, capped at 14 characters: six tabs have
+    /// to fit one row at 1280 px without painting over the Details panel.
+    fn writeTabLabel(self: *const UiDriver, slot: usize, dirty: bool, out: *[24:0]u8) []const u8 {
+        var n: usize = 0;
+        if (dirty and out.len > 2) {
+            out[n] = '*';
+            n += 1;
+        }
+        const name = std.fs.path.basename(self.codeFileName(slot));
+        const base = if (std.mem.endsWith(u8, name, ".lua")) name[0 .. name.len - 4] else name;
+        const max_chars = 14;
+        if (base.len <= max_chars) {
+            const take = @min(base.len, out.len - 1 - n);
+            @memcpy(out[n..][0..take], base[0..take]);
+            n += take;
+        } else {
+            const take = @min(max_chars - 1, out.len - 1 - n);
+            @memcpy(out[n..][0..take], base[0..take]);
+            n += take;
+            const dots = "…";
+            const room = @min(dots.len, out.len - 1 - n);
+            @memcpy(out[n..][0..room], dots[0..room]);
+            n += room;
+        }
+        out[n] = 0;
+        return out[0..n];
+    }
+
+    /// Ctrl+W: close the tab of the file that is on screen.
+    pub fn closeActiveTab(self: *UiDriver) void {
+        for (self.tab_slots[0..self.tab_count], 0..) |slot, i| {
+            if (slot != self.selected_tile) continue;
+            if (self.scriptDirty()) {
+                self.setNotice("code: save or reload before closing the file");
+                return;
+            }
+            self.closeTab(i);
+            return;
+        }
+        self.setNotice("code: no open tab to close");
+    }
+
+    pub fn reopenTab(self: *UiDriver) void {
+        if (self.closed_count == 0) {
+            self.setNotice("code: no closed tab to reopen");
+            return;
+        }
+        if (self.scriptDirty()) {
+            self.setNotice("code: save or reload before switching files");
+            return;
+        }
+        self.closed_count -= 1;
+        const slot = self.closed_tabs[self.closed_count];
+        self.ed.workspace = .script;
+        self.selected_tile = slot;
+        self.openTile(slot);
+        self.pushTab(slot);
+    }
+
+    /// Ctrl+Tab / Ctrl+Shift+Tab walk the strip in order, wrapping at the ends.
+    pub fn cycleTab(self: *UiDriver, delta: isize) void {
+        if (self.tab_count < 2) return;
+        const count: isize = @intCast(self.tab_count);
+        for (self.tab_slots[0..self.tab_count], 0..) |slot, i| {
+            if (slot != self.selected_tile) continue;
+            const next: usize = @intCast(@mod(@as(isize, @intCast(i)) + delta, count));
+            const target = self.tab_slots[next];
+            if (target == self.selected_tile) return;
+            if (self.scriptDirty()) {
+                self.setNotice("code: save or reload before switching files");
+                return;
+            }
+            self.selected_tile = target;
+            self.openTile(target);
+            return;
+        }
+    }
+
+    fn syncTabs(self: *UiDriver) void {
+        const visible = self.ed.workspace == .script;
+        const dirty = self.scriptDirty();
+        for (0..max_code_tabs) |i| {
+            const used = visible and i < self.tab_count;
+            const active = used and self.tab_slots[i] == self.selected_tile;
+            const state: i16 = if (!used) 0 else if (active) 2 else 1;
+            if (self.tab_state[i] != state) {
+                self.tab_state[i] = state;
+                var id_buf: [24:0]u8 = undefined;
+                const id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "code_tab_{d}", .{i}) catch continue;
+                id_buf[id.len] = 0;
+                self.view.setStyle(&id_buf, "display", if (used) "inline-block" else "none");
+                self.view.setClass(&id_buf, "active", active);
+            }
+            if (!used) continue;
+            var name_buf: [24:0]u8 = undefined;
+            const name_id = std.fmt.bufPrint(name_buf[0 .. name_buf.len - 1], "code_tab_name_{d}", .{i}) catch continue;
+            name_buf[name_id.len] = 0;
+            var label: [24:0]u8 = undefined;
+            const text = self.writeTabLabel(self.tab_slots[i], active and dirty, &label);
+            self.view.setText(&name_buf, text);
+        }
+    }
+
     fn openTile(self: *UiDriver, slot: usize) void {
+        if (slot >= max_tiles) return;
         const src = self.code_cache[slot];
         const n = std.mem.indexOfScalar(u8, &src, 0) orelse src.len;
         @memcpy(self.code_text[0..n], src[0..n]);
         self.code_text[n] = 0;
+        const raw = self.code_sources[slot];
+        const rn = std.mem.indexOfScalar(u8, &raw, 0) orelse raw.len;
+        @memcpy(self.code_source[0..rn], raw[0..rn]);
+        self.code_source[rn] = 0;
+        // The window follows the first line of the newly opened file, and the
+        // textarea (if it was open) belonged to the file being replaced.
+        self.editing_script = false;
+        self.goto_line = 1;
+        self.code_scroll = 0;
+        self.code_scroll_accum = 0;
+        self.find_query = @splat(0);
+        self.find_at = 0;
+        self.error_line = 0;
     }
 
     pub fn selectScript(self: *UiDriver, name: []const u8) bool {
         for (self.file_names, 0..) |entry, i| {
             const current = std.mem.span(@as([*:0]const u8, @ptrCast(&entry)));
-            if (std.mem.eql(u8, current, name)) {
+            // Entries are project-relative paths now; a bare file name still
+            // finds its tile, which is how the probe and the demo ask.
+            if (std.mem.eql(u8, current, name) or
+                std.mem.eql(u8, std.fs.path.basename(current), name))
+            {
                 self.selected_tile = i;
                 self.openTile(i);
+                self.pushTab(i);
                 return true;
             }
         }
@@ -612,10 +2406,12 @@ pub const UiDriver = struct {
 
     /// The queued edit's destination. Built from the SAME tile the designer
     /// opened, not from a second "current file" copy.
-    pub fn scriptPath(self: *UiDriver, buf: *[128:0]u8) ?[*:0]const u8 {
-        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&self.file_names[self.selected_tile])));
+    pub fn scriptPath(self: *UiDriver, buf: *[asset_scan.max_name:0]u8) ?[*:0]const u8 {
+        // The tile already carries the project-relative path the scan found,
+        // so the save writes the file that was opened, wherever it lives.
+        const name = self.codeFileName(self.selected_tile);
         if (name.len == 0) return null;
-        const text = std.fmt.bufPrint(buf[0 .. buf.len - 1], "scripts/{s}", .{name}) catch return null;
+        const text = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}", .{name}) catch return null;
         buf[text.len] = 0;
         return buf;
     }
@@ -804,13 +2600,13 @@ pub const UiDriver = struct {
         if (std.mem.eql(u8, hit_text, id_text)) return true;
         if (std.mem.startsWith(u8, id_text, "file_row_") and
             (std.mem.startsWith(u8, hit_text, "file_icon_") or
-             std.mem.startsWith(u8, hit_text, "file_name_"))) return true;
+                std.mem.startsWith(u8, hit_text, "file_name_"))) return true;
         return std.mem.startsWith(u8, hit_text, id_text) and
             hit_text.len > id_text.len and hit_text[id_text.len] == '_';
     }
 
     fn setMenuOpenIndex(self: *UiDriver, index: ?usize) void {
-        self.menu_open = if (index) |i| @enumFromInt(i) else null;
+        self.menu_open = if (index) |i| @fromBackingInt(@intCast(i)) else null;
         for (menu_ids, 0..) |id, i| {
             const open = index != null and index.? == i;
             self.view.setVisible(id, open);
@@ -825,22 +2621,21 @@ pub const UiDriver = struct {
         var ok: usize = 0;
         var total: usize = 0;
         const visible = [_][*:0]const u8{
-            "menu_file", "menu_edit", "menu_asset", "menu_object",
-            "menu_component", "menu_view", "menu_help",
-            "tool_cursor", "tool_tile", "tool_move", "tool_rotate", "tool_scale",
-            "tool_grid", "tool_snap", "tool_play", "tool_pause", "tool_step",
-            "tool_stop", "tool_frame",
-            "dock_project", "dock_console", "dock_debug", "console_clear",
-            "tab_scene", "tab_game", "tab_script",
-            "hierarchy_add", "hierarchy_collapse", "hierarchy_float",
-            "folder_scripts", "folder_scenes", "folder_prefabs",
-            "inspector_float", "inspector_lock", "inspector_search",
-            "add_rb", "add_col", "remove_rb",
-            "tree_toggle_0", "hierarchy_row_0", "file_row_0",
-            "outliner_all", "outliner_sprite", "outliner_physics", "outliner_camera",
-            "console_all", "console_info", "console_warn", "console_err",
-            "code_edit", "code_save", "code_reload", "code_goto",
-            "dbg_step", "dbg_play", "dbg_break",
+            "menu_file",       "menu_edit",      "menu_asset",       "menu_object",
+            "menu_component",  "menu_view",      "menu_help",        "tool_cursor",
+            "tool_tile",       "tool_move",      "tool_rotate",      "tool_scale",
+            "tool_grid",       "tool_snap",      "tool_play",        "tool_pause",
+            "tool_step",       "tool_stop",      "tool_frame",       "dock_project",
+            "dock_console",    "dock_debug",     "console_clear",    "tab_scene",
+            "tab_game",        "tab_script",     "hierarchy_add",    "hierarchy_collapse",
+            "hierarchy_float", "folder_row_0",
+            "inspector_float", "inspector_lock", "inspector_search", "add_rb",
+            "add_col",         "remove_rb",      "tree_toggle_0",    "hierarchy_row_0",
+            "file_row_0",      "outliner_all",   "outliner_sprite",  "outliner_physics",
+            "outliner_camera", "console_all",    "console_info",     "console_warn",
+            "console_err",     "code_edit",      "code_save",        "code_reload",
+            "code_goto",       "dbg_step",       "dbg_play",         "dbg_break",
+            "dbg_parallel",
         };
         for (visible) |id| {
             if (self.view.box(id) == null) continue;
@@ -856,12 +2651,13 @@ pub const UiDriver = struct {
                 if (std.mem.eql(u8, debug_disp, "none")) continue;
             }
             if (std.mem.startsWith(u8, id_text, "folder_") or
-                std.mem.startsWith(u8, id_text, "file_row_")) {
+                std.mem.startsWith(u8, id_text, "file_row_"))
+            {
                 const project_disp = self.view.getStyle("project_view", "display") orelse "block";
                 if (std.mem.eql(u8, project_disp, "none")) continue;
             }
             if ((std.mem.eql(u8, id_text, "add_rb") or std.mem.eql(u8, id_text, "add_col") or
-                 std.mem.eql(u8, id_text, "remove_rb")) and
+                std.mem.eql(u8, id_text, "remove_rb")) and
                 (std.mem.startsWith(u8, label, "narrow") or std.mem.startsWith(u8, label, "wide"))) continue;
             if (std.mem.startsWith(u8, id_text, "code_")) continue;
             total += 1;
@@ -887,19 +2683,17 @@ pub const UiDriver = struct {
             _ = self.editing_script;
             self.editing_script = before_edit;
             total += 1;
-            if (toggled) ok += 1 else
-                std.debug.print("CLICK AUDIT FAIL script: code_edit did not toggle\n", .{});
+            if (toggled) ok += 1 else std.debug.print("CLICK AUDIT FAIL script: code_edit did not toggle\n", .{});
         }
         if (do_menus) {
             const menu_items = [_][*:0]const u8{
-                "act_new_scene", "act_undo", "act_new_script", "act_create",
-                "act_add_rb", "act_toggle_hierarchy", "act_about", "layout_default",
+                "act_new_scene", "act_undo",             "act_new_script", "act_create",
+                "act_add_rb",    "act_toggle_hierarchy", "act_about",      "layout_default",
             };
             for (0..8) |i| {
                 self.setMenuOpenIndex(i);
                 total += 1;
-                if (self.hitMatches(menu_items[i])) ok += 1 else
-                    std.debug.print("CLICK AUDIT FAIL menu {d}: {s}\n", .{ i, menu_items[i] });
+                if (self.hitMatches(menu_items[i])) ok += 1 else std.debug.print("CLICK AUDIT FAIL menu {d}: {s}\n", .{ i, menu_items[i] });
                 const state_before = self.stateSignature();
                 const b = self.view.box(menu_items[i]) orelse continue;
                 const cx: c_int = @intFromFloat(b.x + b.w / 2);
@@ -908,8 +2702,7 @@ pub const UiDriver = struct {
                 self.router.mouseButton(0, true, 0);
                 self.router.mouseButton(0, false, 0);
                 const state_after = self.stateSignature();
-                if (!std.mem.eql(u8, std.mem.sliceTo(&state_before, 0), std.mem.sliceTo(&state_after, 0))) ok += 1 else
-                    std.debug.print("CLICK AUDIT FAIL menu action {d}: {s}\n", .{ i, menu_items[i] });
+                if (!std.mem.eql(u8, std.mem.sliceTo(&state_before, 0), std.mem.sliceTo(&state_after, 0))) ok += 1 else std.debug.print("CLICK AUDIT FAIL menu action {d}: {s}\n", .{ i, menu_items[i] });
                 total += 1;
             }
             self.setMenuOpenIndex(null);
@@ -1021,6 +2814,8 @@ pub const UiDriver = struct {
             .act_save => ed.requestSave(),
             .act_save_as => ed.requestSaveAs(),
             .act_new_project => ed.requestNewProject(),
+            .act_recover_autosave => ed.requestRecoverAutosave(),
+            .act_discard_autosave => ed.requestDiscardAutosave(),
             .act_quit => ed.requestQuit(),
             .act_undo => ed.requestUndo(),
             .act_redo => ed.requestRedo(),
@@ -1028,9 +2823,11 @@ pub const UiDriver = struct {
             .act_delete => ed.requestDelete(),
             .act_prefab => ed.requestCreatePrefab(),
             .act_new_script => ed.requestNewScript("scripts", ed.selection),
-            .act_quick_open => ed.requestQuickOpen(),
+            .act_quick_open => self.openPalette(),
             .act_import => {
-                self.folder_filter = .all;
+                // The scan happens at boot, so "import" returns the tree to the
+                // project root where the drop target lives.
+                self.openFolder(0);
                 self.setNotice("assets: project folders rescanned");
             },
             .act_create => ed.requestCreate(),
@@ -1038,9 +2835,9 @@ pub const UiDriver = struct {
                 if (ed.selection) |e| ed.requestSpawnSpriteUnder("", e) else ed.requestSpawnSprite("");
             },
             .act_attach_script => {
-                const name = std.mem.span(@as([*:0]const u8, @ptrCast(&self.file_names[self.selected_tile])));
+                const name = self.codeFileName(self.selected_tile);
                 if (name.len != 0) {
-                    const path = std.fmt.bufPrint(&self.style_buf, "scripts/{s}", .{name}) catch "";
+                    const path = std.fmt.bufPrint(&self.style_buf, "{s}", .{name}) catch "";
                     if (ed.selection) |e| ed.requestAttachScript(path, e) else ed.log(.warn, "select an actor before attaching a script", .{});
                 }
             },
@@ -1132,7 +2929,7 @@ pub const UiDriver = struct {
                 self.setNotice("script edit queued for save");
             },
             .code_reload => {
-                var path_buf: [128:0]u8 = undefined;
+                var path_buf: [asset_scan.max_name:0]u8 = undefined;
                 if (self.scriptPath(&path_buf)) |path| {
                     ed.requestOpenDocument(std.mem.span(path));
                     self.editing_script = false;
@@ -1141,8 +2938,7 @@ pub const UiDriver = struct {
             },
             .code_goto => {
                 const value = self.view.getValue("goto_line") orelse "1";
-                self.goto_line = std.fmt.parseInt(usize, value, 10) catch 0;
-                self.renderHighlighted();
+                self.jumpCodeLine(std.fmt.parseInt(usize, value, 10) catch 0);
                 self.setNotice("code: goto line");
             },
             .hierarchy_float => {
@@ -1167,7 +2963,7 @@ pub const UiDriver = struct {
             },
             .dbg_step => {
                 script.debug.stepOne(); // execute one Lua line, then halt again
-                ed.step();              // and advance exactly one fixed world tick
+                ed.step(); // and advance exactly one fixed world tick
                 self.setNotice("debugger: one source line stepped");
             },
             .dbg_play => {
@@ -1192,21 +2988,18 @@ pub const UiDriver = struct {
                     self.setNotice("debugger: select an actor first");
                 }
             },
+            .dbg_parallel => {
+                ed.toggleParallelLua();
+            },
             .hierarchy_add => ed.requestCreate(),
             .hierarchy_collapse => ed.setAllTreeOpen(false),
             .inspector_lock => ed.toggleInspectorLock(),
-            .folder_scripts => {
-                self.folder_filter = .scripts;
-                self.setNotice("content browser: scripts");
-            },
-            .folder_scenes => {
-                self.folder_filter = .scenes;
-                self.setNotice("content browser: scenes");
-            },
             .toggle_f9, .toggle_f10, .toggle_f11, .toggle_f12 => {
                 const id: [*:0]const u8 = switch (kind) {
-                    .toggle_f9 => "insp_f9", .toggle_f10 => "insp_f10",
-                    .toggle_f11 => "insp_f11", else => "insp_f12",
+                    .toggle_f9 => "insp_f9",
+                    .toggle_f10 => "insp_f10",
+                    .toggle_f11 => "insp_f11",
+                    else => "insp_f12",
                 };
                 const current = std.fmt.parseFloat(f32, self.view.getValue(id) orelse "0") catch 0;
                 self.setDetailField(id, if (current >= 0.5) 0 else 1);
@@ -1222,49 +3015,8 @@ pub const UiDriver = struct {
                 self.setDetailField(id, field.default);
                 self.setNotice("property reset to default");
             },
-            .code_find_next => {
-                const query = self.view.getValue("code_find") orelse "";
-                if (query.len == 0) {
-                    self.setNotice("code: enter a search string");
-                } else {
-                    const source = std.mem.sliceTo(self.code_source, 0);
-                    const from = if (self.goto_line > 0) self.goto_line - 1 else 0;
-                    var search_from: usize = 0;
-                    for (0..from) |_| {
-                        const nl = std.mem.indexOfScalarPos(u8, source, search_from, '\n') orelse break;
-                        search_from = nl + 1;
-                    }
-                    if (std.mem.indexOfPos(u8, source, search_from, query)) |at| {
-                        var line_no: usize = from + 1;
-                        for (source[search_from..at]) |ch| {
-                            if (ch == '\n') line_no += 1;
-                        }
-                        self.goto_line = line_no;
-                        self.renderHighlighted();
-                        self.setNotice("code: match found");
-                    } else self.setNotice("code: no match");
-                }
-            },
-            .code_replace_one => {
-                const query = self.view.getValue("code_find") orelse "";
-                const replacement = self.view.getValue("code_replace") orelse "";
-                if (!self.editing_script or query.len == 0) {
-                    self.setNotice("code: enter Edit mode and a search string");
-                } else if (std.mem.indexOf(u8, std.mem.sliceTo(&self.script_edit, 0), query)) |at| {
-                    const edited = std.mem.sliceTo(&self.script_edit, 0);
-                    if (at + replacement.len < self.script_edit.len) {
-                        var tail_buf: [8192:0]u8 = @splat(0);
-                        const tail_pos = at + query.len;
-                        const tn = @min(edited.len - tail_pos, tail_buf.len - 1);
-                        @memcpy(tail_buf[0..tn], edited[tail_pos .. tail_pos + tn]);
-                        @memcpy(self.script_edit[at..][0..replacement.len], replacement);
-                        @memcpy(self.script_edit[at + replacement.len ..][0..tn], tail_buf[0..tn]);
-                        self.script_edit[at + replacement.len + tn] = 0;
-                        self.view.setValue("code_editor", &self.script_edit);
-                        self.setNotice("code: replaced 1 occurrence");
-                    }
-                } else self.setNotice("code: no match to replace");
-            },
+            .code_find_next => self.findNext(),
+            .code_replace_one => self.replaceNext(),
             .ctx_focus => {
                 ed.viewport.centerOnSelection(ed);
                 self.view.setStyle("hierarchy_context", "display", "none");
@@ -1284,6 +3036,110 @@ pub const UiDriver = struct {
                 self.setNotice("outliner: delete requested");
             },
             .ctx_close => self.view.setStyle("hierarchy_context", "display", "none"),
+            .tile_rename => {
+                if (self.file_menu_folder) |fi| {
+                    const from_grid = self.file_menu_from_grid;
+                    self.closeFileMenu();
+                    // A folder TILE is renamed where it is drawn; a tree row
+                    // uses its own input.
+                    if (from_grid) {
+                        if (self.rowOfFolder(fi)) |row| {
+                            self.startInlineRename(row);
+                            return;
+                        }
+                    }
+                    self.startFolderInlineRename(fi);
+                    return;
+                }
+                const slot = self.file_menu_slot orelse {
+                    self.setNotice("content browser: right-click a file first");
+                    return;
+                };
+                self.closeFileMenu();
+                if (self.rowOfFile(slot)) |row| self.startInlineRename(row);
+            },
+            .tile_duplicate => {
+                const slot = self.file_menu_slot orelse {
+                    self.setNotice("content browser: right-click a file first");
+                    return;
+                };
+                const entry = self.codeFileName(slot);
+                if (entry.len == 0) {
+                    self.closeFileMenu();
+                    return;
+                }
+                // A duplicate copies the file on disk: an unsaved buffer would
+                // not be in the copy, so save first.
+                if (slot == self.selected_tile and self.scriptDirty()) {
+                    self.setNotice("code: save or reload before duplicating this file");
+                    return;
+                }
+                var from: [asset_scan.max_name:0]u8 = @splat(0);
+                @memcpy(from[0..entry.len], entry);
+                self.pending_file_op = .{ .duplicate = from };
+                self.closeFileMenu();
+                self.setNotice("file: duplicate queued");
+            },
+            .tile_delete => {
+                if (self.file_menu_folder != null) {
+                    _ = self.deleteSelectedFolders();
+                    return;
+                }
+                const slot = self.file_menu_slot orelse {
+                    self.setNotice("content browser: right-click a file first");
+                    return;
+                };
+                const entry = self.codeFileName(slot);
+                if (entry.len == 0) {
+                    self.closeFileMenu();
+                    return;
+                }
+                if (!self.delete_armed) {
+                    // A delete is not undoable, so the first click only arms it
+                    // and says which file is at stake.
+                    self.delete_armed = true;
+                    self.view.setText("tile_delete", "Delete (confirm)");
+                    self.setNotice("content browser: click Delete again to remove the file");
+                    return;
+                }
+                if (slot == self.selected_tile and self.scriptDirty()) {
+                    self.setNotice("code: save or reload before deleting this file");
+                    return;
+                }
+                var op: FileOp = .{ .delete = .{
+                    .paths = @splat(@splat(0)),
+                    .count = 0,
+                } };
+                if (self.multi_count > 1) {
+                    for (self.multi, 0..) |on, i| {
+                        if (!on) continue;
+                        const path = self.codeFileName(i);
+                        if (path.len == 0) continue;
+                        @memcpy(op.delete.paths[op.delete.count][0..path.len], path);
+                        op.delete.count += 1;
+                    }
+                } else {
+                    @memcpy(op.delete.paths[0][0..entry.len], entry);
+                    op.delete.count = 1;
+                }
+                self.pending_file_op = op;
+                self.delete_armed = false;
+                self.closeFileMenu();
+                self.setNotice(if (op.delete.count > 1) "files: delete queued" else "file: delete queued");
+            },
+            .tile_open_external => self.queueExternal(.open_external),
+            .tile_copy_path => self.queueExternal(.copy_path),
+            .tile_import => {
+                self.closeFileMenu();
+                self.openImportPicker();
+            },
+            .folder_new => self.openFilePrompt(.new_folder),
+            .file_prompt_apply => self.applyFilePrompt(),
+            .file_prompt_cancel => {
+                self.closeFilePrompt();
+                self.closeFileMenu();
+                self.setNotice("content browser: cancelled");
+            },
             .dock_reorder => {
                 const from = self.dock_order[0];
                 const to = self.dock_order[1];
@@ -1307,10 +3163,6 @@ pub const UiDriver = struct {
                 };
                 self.setNotice("console filter changed");
             },
-            .folder_prefabs => {
-                self.folder_filter = .prefabs;
-                self.setNotice("content browser: prefabs");
-            },
             else => {},
         }
         // Every control must leave a visible trace. Actions whose preconditions
@@ -1332,25 +3184,69 @@ pub const UiDriver = struct {
     fn nonMutating(kind: ActionKind) bool {
         return switch (kind) {
             // Modals / queued file operations.
-            .act_save, .act_save_as, .act_open_scene, .act_about, .act_import,
-            .act_quick_open, .act_new_script, .act_attach_script,
-            .act_save_layout, .act_load_layout, .code_edit,
+            .act_save,
+            .act_save_as,
+            .act_open_scene,
+            .act_about,
+            .act_import,
+            .act_quick_open,
+            .act_new_script,
+            .act_attach_script,
+            .act_save_layout,
+            .act_load_layout,
+            .code_edit,
             // Transient menu state is recorded as menu/- in the signature;
             // switching between two menus can legitimately stay "menu".
-            .menu_file, .menu_edit, .menu_asset, .menu_object, .menu_component,
-            .menu_view, .menu_help, .menu_layout,
+            .menu_file,
+            .menu_edit,
+            .menu_asset,
+            .menu_object,
+            .menu_component,
+            .menu_view,
+            .menu_help,
+            .menu_layout,
             // Selection-guarded intents: the probe toggles selection several
             // times, so these are no-ops on the frames where nothing is selected.
-            .act_add_rb, .act_add_col, .act_remove_rb, .act_create, .act_duplicate,
-            .act_delete, .act_prefab, .act_set_parent, .act_detach, .act_spawn_sprite,
-            .act_undo, .act_redo,
+            .act_add_rb,
+            .act_add_col,
+            .act_remove_rb,
+            .act_create,
+            .act_duplicate,
+            .act_delete,
+            .act_prefab,
+            .act_set_parent,
+            .act_detach,
+            .act_spawn_sprite,
+            .act_undo,
+            .act_redo,
             // Toggles/tabs that can return to the state they started from.
-            .tool_grid, .tool_snap, .tool_play, .tool_pause, .tool_cursor, .tool_move,
-            .tool_frame, .tab_scene, .dock_project, .inspector_lock,
-            .hierarchy_float, .inspector_float, .left_tab_hierarchy, .left_tab_inspector,
-            .hierarchy_collapse, .hierarchy_add, .dbg_step, .dbg_play, .dbg_break,
-            .act_reset_layout, .act_clear_console, .tool_space, .tool_step,
-            .tool_stop, .tool_tile => true,
+            .tool_grid,
+            .tool_snap,
+            .tool_play,
+            .tool_pause,
+            .tool_cursor,
+            .tool_move,
+            .tool_frame,
+            .tab_scene,
+            .dock_project,
+            .inspector_lock,
+            .hierarchy_float,
+            .inspector_float,
+            .left_tab_hierarchy,
+            .left_tab_inspector,
+            .hierarchy_collapse,
+            .hierarchy_add,
+            .dbg_step,
+            .dbg_play,
+            .dbg_break,
+            .dbg_parallel,
+            .act_reset_layout,
+            .act_clear_console,
+            .tool_space,
+            .tool_step,
+            .tool_stop,
+            .tool_tile,
+            => true,
             else => false,
         };
     }
@@ -1380,17 +3276,17 @@ pub const UiDriver = struct {
         if (ed.pending_add_component != null) flags |= 1 << 18;
         if (ed.pending_remove_component != null) flags |= 1 << 19;
         if (ed.selection != null) flags |= 1 << 20;
-        flags |= @as(u32, @intFromEnum(self.left_tab)) << 21;
+        flags |= @as(u32, @backingInt(self.left_tab)) << 21;
+        if (self.file_menu_open) flags |= 1 << 22;
+        if (self.file_prompt != .none) flags |= 1 << 23;
         const menu_name: []const u8 = if (self.menu_open) |m| @tagName(m) else "-";
-        const text = std.fmt.bufPrint(buf[0 .. buf.len - 1],
-            "{s}/{s}/{s}/{d},{d},{d}/{s}/{s}/{s}/{s}/{x}/{d}/{d}/{d}/{d}/{d}{d}{d}", .{
-            @tagName(ed.workspace), @tagName(self.dock), @tagName(self.folder_filter),
-            ed.layout.left, ed.layout.right, ed.layout.console,
-            @tagName(ed.play), @tagName(ed.viewport.gizmo), @tagName(ed.viewport.tool),
-            menu_name, flags,
-            ed.pendingActionCount(), ed.pending_open_len,
-            self.selected_tile, ed.console.count,
-            self.dock_order[0], self.dock_order[1], self.dock_order[2],
+        const text = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}/{s}/{s}/{d},{d},{d}/{s}/{s}/{s}/{s}/{x}/{d}/{d}/{d}/{d}/{d}{d}{d}", .{
+            @tagName(ed.workspace), @tagName(self.dock),         std.mem.sliceTo(&self.current_folder, 0),
+            ed.layout.left,         ed.layout.right,             ed.layout.console,
+            @tagName(ed.play),      @tagName(ed.viewport.gizmo), @tagName(ed.viewport.tool),
+            menu_name,              flags,                       ed.pendingActionCount(),
+            ed.pending_open_len,    self.selected_tile,          ed.console.count,
+            self.dock_order[0],     self.dock_order[1],          self.dock_order[2],
         }) catch "?";
         buf[text.len] = 0;
         return buf;
@@ -1433,16 +3329,21 @@ pub const UiDriver = struct {
         self.editing_script = false;
         self.breakpoint = null;
         self.notice_frames = 0;
-        self.folder_filter = .all;
+        self.current_folder = @splat(0);
         self.selected_tile = 0;
         self.menu_open = null;
+        // A probe must never leave a queued delete behind: the file actions
+        // are the one place a stray click could hit the disk.
+        self.closeFilePrompt();
+        self.closeFileMenu();
+        self.pending_file_op = null;
         if (ed.world().entityAtSlot(0)) |e| ed.selection = e;
         script.debug.resumeRun();
     }
 
     pub fn probeAll(self: *UiDriver) void {
         for (action_ids, 0..) |id, i| {
-            const kind: ActionKind = @enumFromInt(i);
+            const kind: ActionKind = @fromBackingInt(@intCast(i));
             if (kind == .act_quit or kind == .act_new_project) continue;
             self.resetProbeState();
             var before = self.stateSignature();
@@ -1467,6 +3368,16 @@ pub const UiDriver = struct {
         const text = std.fmt.bufPrint(self.style_buf[0 .. self.style_buf.len - 1], "{d:.0}px", .{value}) catch return;
         self.style_buf[text.len] = 0;
         self.view.setStyle(id, prop, &self.style_buf);
+    }
+
+    /// Source rows that fit between the first line and the footer. Derived from
+    /// the measured pane instead of a fixed 11, so resizing the window (or the
+    /// bottom dock) never hides a row under the chrome.
+    fn codeWindowRows(self: *const UiDriver) usize {
+        const room = self.code_rect.h - code_rows_inset - code_footer_h - code_rows_gap;
+        if (room <= 0) return 11;
+        const rows = @as(usize, @intFromFloat(@floor(room / code_row_h)));
+        return std.math.clamp(rows, 3, 64);
     }
 
     fn dockGeometry(self: *UiDriver, geom_in: layout_rmlui.Geometry) void {
@@ -1502,6 +3413,8 @@ pub const UiDriver = struct {
         v.setStyle("viewport_hole", "bottom", "auto");
         v.setStyle("code_pane", "right", "auto");
         v.setStyle("code_pane", "bottom", "auto");
+        v.setStyle("code_editor", "right", "auto");
+        v.setStyle("code_editor", "bottom", "auto");
 
         const top: f32 = geom.y0;
         const bottom: f32 = layout_rmlui.status_h + 4;
@@ -1523,12 +3436,46 @@ pub const UiDriver = struct {
         self.px("main_tabs", "height", 32);
         const hole_top = top + geom.view_tabs_h;
         const hole_h = @max(geom.center_h - geom.view_tabs_h, 1);
-        for ([_][*:0]const u8{ "viewport_hole", "code_pane" }) |id| {
+        self.px("viewport_hole", "left", geom.left);
+        self.px("viewport_hole", "top", hole_top);
+        self.px("viewport_hole", "width", geom.center_w);
+        self.px("viewport_hole", "height", hole_h);
+        // The source starts under the open-file tabs. The strip is reserved in
+        // Script mode, so opening the first file never shifts the code by 22 px.
+        const code_top = hole_top + code_tabs_h;
+        const code_h = @max(hole_h - code_tabs_h, 1);
+        // Edges, not sizes: the pane has padding and a border, and an explicit
+        // width/height would be the content box and overflow the centre column.
+        const pane_bottom: f32 = geom.status_y - geom.console_h;
+        for ([_][*:0]const u8{ "code_pane", "code_editor" }) |id| {
+            v.setStyle(id, "width", "auto");
+            v.setStyle(id, "height", "auto");
             self.px(id, "left", geom.left);
-            self.px(id, "top", hole_top);
-            self.px(id, "width", geom.center_w);
-            self.px(id, "height", hole_h);
+            self.px(id, "right", geom.right);
+            self.px(id, "top", code_top);
+            self.px(id, "bottom", @max(self.view_height - pane_bottom, 0));
         }
+        self.code_rect = .{ .x = geom.left, .y = code_top, .w = geom.center_w, .h = code_h };
+        // The Script chrome used to be pinned to the 1280x720 defaults
+        // (`left: 264px; right: 364px`), so it stopped 44 px short of the pane as
+        // soon as a side panel or the window changed size. Everything below
+        // follows the same rectangle as the source it annotates.
+        for ([_][*:0]const u8{ "code_actions", "code_tabs", "code_footer", "code_diag" }) |id| {
+            v.setStyle(id, "width", "auto");
+            v.setStyle(id, "bottom", "auto");
+            self.px(id, "left", geom.left);
+            self.px(id, "right", geom.right);
+        }
+        // 1px border under the tabs and the footer; 3px of padding in the bar.
+        self.px("code_tabs", "top", hole_top);
+        self.px("code_tabs", "height", code_tabs_h - 1);
+        self.px("code_actions", "top", top);
+        // content + 3px padding top/bottom + 1px rule = the band exactly.
+        self.px("code_actions", "height", @max(geom.view_tabs_h - 7, 18));
+        self.px("code_footer", "top", code_top + code_h - code_footer_h);
+        self.px("code_footer", "height", code_footer_h - 1);
+        self.px("code_diag", "top", code_top + code_h - code_footer_h * 2);
+        self.px("code_diag", "height", code_footer_h - 1);
         const divider_y = geom.status_y - geom.console_h;
         for ([_][*:0]const u8{ "split_left", "split_right", "split_bottom" }) |id| {
             v.setStyle(id, "right", "auto");
@@ -1552,8 +3499,11 @@ pub const UiDriver = struct {
     fn syncHierarchy(self: *UiDriver) void {
         const ed = self.ed;
         const filter = std.mem.span(@as([*:0]const u8, @ptrCast(&self.search)));
+        // Rows hidden by the search box or a type filter used to leave the
+        // Outliner blank with no explanation.
+        var shown: usize = 0;
         for ([_][*:0]const u8{ "outliner_all", "outliner_sprite", "outliner_physics", "outliner_camera" }, 0..) |id, i| {
-            const active = self.outliner_filter == @as(@TypeOf(self.outliner_filter), @enumFromInt(i));
+            const active = self.outliner_filter == @as(@TypeOf(self.outliner_filter), @fromBackingInt(@intCast(i)));
             self.view.setClass(id, "active", active);
         }
         var row_buf: [40:0]u8 = undefined;
@@ -1561,6 +3511,19 @@ pub const UiDriver = struct {
         var name_buf: [40:0]u8 = undefined;
         var exp_buf: [40:0]u8 = undefined;
         var text_buf: [80:0]u8 = undefined;
+        // Which entities are somebody's parent, collected once. The old check
+        // scanned all 64 slots for every row (4096 lookups/frame) just to
+        // decide whether to show a chevron.
+        var parent_bits: [max_rows]u64 = undefined;
+        var parent_count: usize = 0;
+        for (0..max_rows) |j| {
+            const other = ed.world().entityAtSlot(j) orelse continue;
+            if (ed.world().get(other, ecs.components.Parent)) |p| {
+                if (parent_count == parent_bits.len) break;
+                parent_bits[parent_count] = p.parent.toBits();
+                parent_count += 1;
+            }
+        }
         for (0..max_rows) |i| {
             const row = std.fmt.bufPrint(row_buf[0 .. row_buf.len - 1], "hierarchy_row_{d}", .{i}) catch continue;
             row_buf[row.len] = 0;
@@ -1601,6 +3564,7 @@ pub const UiDriver = struct {
             };
             self.view.setVisible(&row_buf, matches and kind_ok);
             if (!matches or !kind_ok) continue;
+            shown += 1;
             const n = @min(label.len, text_buf.len - 1);
             // The fallback label may already live in text_buf; copyForwards
             // is the overlap-safe form of this one copy.
@@ -1626,46 +3590,1800 @@ pub const UiDriver = struct {
             while (parent != null and depth < 8) : (depth += 1) {
                 parent = ed.world().get(parent.?.parent, ecs.components.Parent);
             }
-            self.px(&row_buf, "padding-left", @as(f32, @floatFromInt(6 + depth * 11)));
+            // Indentation only changes with depth; skip the style write when
+            // the row already sits at that depth.
+            const depth_px: i16 = @intCast(6 + depth * 11);
+            if (self.row_depth[i] != depth_px) {
+                self.row_depth[i] = depth_px;
+                self.px(&row_buf, "padding-left", @as(f32, @floatFromInt(depth_px)));
+            }
 
             var has_children = false;
-            for (0..max_rows) |j| {
-                const other = ed.world().entityAtSlot(j) orelse continue;
-                if (ed.world().get(other, ecs.components.Parent)) |p| {
-                    if (p.parent.toBits() == e.toBits()) has_children = true;
+            for (parent_bits[0..parent_count]) |pb| {
+                if (pb == e.toBits()) {
+                    has_children = true;
+                    break;
                 }
             }
             self.view.setVisible(&exp_buf, has_children);
             self.view.setText(&exp_buf, if (ed.treeOpen(e)) "v" else ">");
         }
+        self.view.setVisible("outliner_empty", shown == 0);
+        if (shown == 0) {
+            self.view.setText("outliner_empty", if (ed.world().entityCount() == 0)
+                "Scene is empty. Use Create Actor."
+            else
+                "No actors match the current search or filter.");
+        }
+    }
+
+    /// Navigate the content browser to one row of the folder tree. Only which
+    /// folder the grid lists changes: open tabs and the current script stay
+    /// put, so browsing never closes the file the designer is reading.
+    fn openFolder(self: *UiDriver, slot: usize) void {
+        const path = if (slot < self.folder_count)
+            std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&self.folders[slot])), 0)
+        else
+            "";
+        self.navigateTo(path);
+    }
+
+    /// Point the grid at `path` (project-relative, "" for the root).
+    fn navigateTo(self: *UiDriver, path: []const u8) void {
+        self.closeFileMenu();
+        self.closeFilePrompt();
+        const n = @min(path.len, self.current_folder.len - 1);
+        @memcpy(self.current_folder[0..n], path[0..n]);
+        self.current_folder[n] = 0;
+        // A new folder is a new list: start it at the top, with no selection
+        // left over from the folder the user just left.
+        self.tile_scroll = 0;
+        self.clearMulti();
+        self.clearFolderMulti();
+        self.folder_cursor = null;
+        self.folder_tile_selected = null;
+        self.cancelInlineRename();
+        self.cancelFolderInlineRename();
+        self.order_dirty = true;
+        var buf: [96:0]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "content browser: {s}", .{
+            if (path.len == 0) "assets" else path,
+        }) catch "content browser: folder";
+        self.setNotice(text);
+    }
+
+    /// Navigate to `depth` path segments of the open folder: the breadcrumb's
+    /// "go back up to here".
+    fn navigateToDepth(self: *UiDriver, depth: usize) void {
+        if (depth == 0) return self.navigateTo("");
+        const folder = std.mem.sliceTo(&self.current_folder, 0);
+        var end: usize = 0;
+        var seen: usize = 0;
+        var it = std.mem.splitScalar(u8, folder, '/');
+        while (it.next()) |seg| {
+            seen += 1;
+            end += seg.len;
+            if (seen == depth) break;
+            end += 1; // the separator
+        }
+        self.navigateTo(folder[0..@min(end, folder.len)]);
+    }
+
+    /// One level up; the root stays the root.
+    fn navigateUp(self: *UiDriver) void {
+        const folder = std.mem.sliceTo(&self.current_folder, 0);
+        self.navigateTo(std.fs.path.dirname(folder) orelse "");
+    }
+
+    /// The path bar: `Assets / scripts / ai`, one clickable segment per level,
+    /// plus the up arrow. Six segments cover any stored folder path.
+    fn syncBreadcrumb(self: *UiDriver) void {
+        const folder = std.mem.sliceTo(&self.current_folder, 0);
+        var starts: [6]usize = @splat(0);
+        var ends: [6]usize = @splat(0);
+        var segments: usize = 1; // the root is always segment 0
+        if (folder.len != 0) {
+            var it = std.mem.splitScalar(u8, folder, '/');
+            var pos: usize = 0;
+            while (it.next()) |seg| : (pos += seg.len + 1) {
+                if (segments >= starts.len) break;
+                starts[segments] = pos;
+                ends[segments] = pos + seg.len;
+                segments += 1;
+            }
+        }
+        var id_buf: [16:0]u8 = undefined;
+        var sep_buf: [20:0]u8 = undefined;
+        for (0..6) |i| {
+            const visible = i < segments;
+            const id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "crumb_{d}", .{i}) catch continue;
+            id_buf[id.len] = 0;
+            self.view.setVisible(&id_buf, visible);
+            const sep_id = std.fmt.bufPrint(sep_buf[0 .. sep_buf.len - 1], "crumb_sep_{d}", .{i}) catch continue;
+            sep_buf[sep_id.len] = 0;
+            self.view.setVisible(&sep_buf, i != 0 and visible);
+            if (i != 0 and visible) self.view.setText(&sep_buf, " / ");
+            if (!visible) continue;
+            const label = if (i == 0) "Assets" else folder[starts[i]..ends[i]];
+            self.view.setText(&id_buf, label);
+            self.view.setClass(&id_buf, "here", i + 1 == segments);
+        }
+        self.view.setVisible("path_up", folder.len != 0);
+        const chip_ids = [_][*:0]const u8{
+            "filter_all", "filter_code", "filter_scene", "filter_image", "filter_audio", "filter_data",
+        };
+        const filters = [_]BrowserFilter{ .all, .code, .scene, .image, .audio, .data };
+        for (chip_ids, filters) |id, filter| {
+            self.view.setClass(id, "active", self.browser_filter == filter);
+        }
+        var sort_buf: [32:0]u8 = undefined;
+        const sort_text = sortCaption(self.sort_key, self.sort_desc, sort_buf[0 .. sort_buf.len - 1]);
+        sort_buf[sort_text.len] = 0;
+        self.view.setText("browser_sort", &sort_buf);
+        // Column headers carry the direction marker of the active key.
+        const columns = [_]struct { id: [*:0]const u8, key: SortKey }{
+            .{ .id = "col_name", .key = .name },
+            .{ .id = "col_type", .key = .kind },
+            .{ .id = "col_size", .key = .size },
+            .{ .id = "col_date", .key = .date },
+        };
+        for (columns) |column| {
+            const active = self.sort_key == column.key;
+            self.view.setClass(column.id, "active", active);
+            if (active) {
+                var label_buf: [24:0]u8 = undefined;
+                const label = std.fmt.bufPrint(label_buf[0 .. label_buf.len - 1], "{s} {s}", .{
+                    sortLabel(column.key),
+                    if (self.sort_desc) "v" else "^",
+                }) catch sortLabel(column.key);
+                label_buf[label.len] = 0;
+                self.view.setText(column.id, &label_buf);
+            } else {
+                self.view.setText(column.id, sortLabel(column.key));
+            }
+        }
+        self.view.setText("browser_list", if (self.list_view) "Grid" else "List");
+        self.view.setClass("browser_list", "active", self.list_view);
+        self.view.setClass("tile_grid", "list", self.list_view);
+        self.view.setText("browser_zoom", zoomLabel(self.tile_zoom));
+        // The zoom classes are for the tile grid only: the list view has its
+        // own fixed row height and must not inherit a tile size.
+        self.view.setClass("tile_grid", "zoom-small", !self.list_view and self.tile_zoom == .small);
+        self.view.setClass("tile_grid", "zoom-large", !self.list_view and self.tile_zoom == .large);
+    }
+
+    /// The details footer under the grid: what the selected tile is, how big
+    /// it is and when it last changed. All of it was captured at boot, so a
+    /// selection costs no syscall.
+    fn syncDetails(self: *UiDriver) void {
+        // More than one folder selected (grid or tree): say how many.
+        if (self.folder_multi_count > 1) {
+            var buf: [64:0]u8 = undefined;
+            const text = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{d} folders selected", .{self.folder_multi_count}) catch "";
+            buf[text.len] = 0;
+            self.view.setText("details_name", &buf);
+            self.view.setText("details_meta", "Delete removes all of them · Ctrl+click to adjust");
+            return;
+        }
+        // A selected folder tile is described before any file details.
+        if (self.folder_tile_selected) |fi| {
+            if (fi < self.folder_count) {
+                const path = std.mem.sliceTo(&self.folders[fi], 0);
+                self.view.setText("details_name", if (path.len == 0) "Assets" else std.fs.path.basename(path));
+                self.view.setText("details_meta", "Folder · double-click or Enter to open");
+                return;
+            }
+        }
+        if (self.multi_count > 1) {
+            var buf: [64:0]u8 = undefined;
+            const text = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{d} assets selected", .{self.multi_count}) catch "";
+            buf[text.len] = 0;
+            self.view.setText("details_name", &buf);
+            self.view.setText("details_meta", "Ctrl+click to add or remove · Delete to remove them");
+            return;
+        }
+        const row = self.asset_row orelse self.selected_tile;
+        const entry = self.codeFileName(row);
+        if (entry.len == 0) {
+            var held: usize = 0;
+            for (self.file_names) |e| {
+                if (std.mem.sliceTo(&e, 0).len != 0) held += 1;
+            }
+            var buf: [64:0]u8 = undefined;
+            const text = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{d} assets · {d} folders", .{ held, self.folder_count }) catch "";
+            buf[text.len] = 0;
+            self.view.setText("details_name", "No asset selected");
+            self.view.setText("details_meta", &buf);
+            return;
+        }
+        self.view.setText("details_name", std.fs.path.basename(entry));
+        const kind = assetKindOf(entry);
+        const meta = if (row < self.file_metas.len) self.file_metas[row] else asset_scan.Meta{};
+        var size_buf: [16:0]u8 = undefined;
+        const size = formatSize(&size_buf, meta.size);
+        var date_buf: [24:0]u8 = undefined;
+        const date = formatDate(&date_buf, meta.mtime_ns);
+        var text_buf: [160:0]u8 = undefined;
+        const text = std.fmt.bufPrint(text_buf[0 .. text_buf.len - 1], "{s} · {s} · {s}", .{
+            kindLabel(kind), size, date,
+        }) catch "file";
+        text_buf[text.len] = 0;
+        self.view.setText("details_meta", &text_buf);
+    }
+
+    /// Draw the tree from the boot scan's folder list. A row is indent +
+    /// basename; the list is sorted parent-first, so indenting by segments is
+    /// enough to show the hierarchy without per-row parent pointers.
+    fn syncFolderTree(self: *UiDriver) void {
+        var id_buf: [24:0]u8 = undefined;
+        var label_buf: [30:0]u8 = undefined;
+        // Long enough for the deepest indent plus a full 160-byte basename.
+        var text_buf: [200:0]u8 = undefined;
+        const here = std.mem.sliceTo(&self.current_folder, 0);
+        for (0..asset_scan.max_folders) |i| {
+            const id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "folder_row_{d}", .{i}) catch continue;
+            id_buf[id.len] = 0;
+            const visible = i < self.folder_count;
+            self.view.setVisible(&id_buf, visible);
+            if (!visible) continue;
+            const path = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&self.folders[i])), 0);
+            var depth: usize = 1;
+            for (path) |ch| {
+                if (ch == '/') depth += 1;
+            }
+            var pad_buf: [16]u8 = undefined;
+            @memset(&pad_buf, ' ');
+            const indent = pad_buf[0..@min(depth * 2, pad_buf.len)];
+            const label = if (path.len == 0) "Assets" else std.fs.path.basename(path);
+            const text = std.fmt.bufPrint(&text_buf, "{s}{s}", .{ indent, label }) catch continue;
+            // The label span, not the row: the row also holds the inline
+            // rename input, and a row-level text write would destroy it.
+            const label_id = std.fmt.bufPrint(label_buf[0 .. label_buf.len - 1], "folder_label_{d}", .{i}) catch continue;
+            label_buf[label_id.len] = 0;
+            self.view.setText(&label_buf, text);
+            const chosen = i < self.folder_count and self.folder_multi[i];
+            self.view.setClass(&id_buf, "selected", std.mem.eql(u8, path, here) or chosen);
+            self.view.setClass(&id_buf, "cursor", self.folder_cursor == i);
+        }
+    }
+
+
+    /// Anchor a floating panel at the pointer, inside the content browser so
+    /// it can never open over the tree or outside the dock.
+    fn placeFloating(self: *UiDriver, id: [*:0]const u8, w: f32, h: f32) void {
+        const b = self.view.box("project_view") orelse return;
+        const lx = std.math.clamp(self.last_mouse_x - b.x, 4, @max(b.w - w, 4));
+        const ly = std.math.clamp(self.last_mouse_y - b.y, 4, @max(b.h - h, 4));
+        self.px(id, "left", lx);
+        self.px(id, "top", ly);
+    }
+
+    /// Right-click opens the menu on a tile, or on empty dock space where the
+    /// folder actions (import / new folder) still apply. The title names the
+    /// target, so the file or folder it will touch is visible up front.
+    fn openFileMenu(self: *UiDriver, slot: ?usize) void {
+        var entry: []const u8 = "";
+        if (slot) |s| {
+            const path = self.codeFileName(s);
+            if (path.len == 0 or !inFolder(path, std.mem.sliceTo(&self.current_folder, 0))) return;
+            entry = path;
+        }
+        self.closeFilePrompt();
+        self.file_menu_slot = slot;
+        self.file_menu_folder = null;
+        self.file_menu_open = true;
+        self.delete_armed = false;
+        self.view.setText("tile_delete", "Delete");
+        self.view.setText("tile_rename", "Rename");
+        // File-only items on a file, folder items on empty space.
+        for ([_][*:0]const u8{ "tile_rename", "tile_duplicate", "tile_delete" }) |id| {
+            self.view.setVisible(id, slot != null);
+        }
+        for ([_][*:0]const u8{ "tile_open_external", "tile_copy_path", "tile_import", "folder_new" }) |id| {
+            self.view.setVisible(id, true);
+        }
+        if (slot != null) {
+            self.view.setText("file_ctx_name", std.fs.path.basename(entry));
+        } else {
+            const folder = std.mem.sliceTo(&self.current_folder, 0);
+            self.view.setText("file_ctx_name", if (folder.len == 0) "Assets" else std.fs.path.basename(folder));
+        }
+        self.placeFloating("file_context", 170, 205);
+        self.view.setStyle("file_context", "display", "block");
+        self.view.setStyle("file_context", "pointer-events", "auto");
+    }
+
+    /// Right-click on a tree row. Only the folder itself is at stake here, so
+    /// the file items (duplicate/delete) and the import/new-folder items (which
+    /// target the *open* folder) are hidden instead of misleading.
+    fn openFolderMenu(self: *UiDriver, row: usize) void {
+        const path = if (row < self.folder_count)
+            std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&self.folders[row])), 0)
+        else
+            "";
+        if (path.len == 0) return;
+        self.closeFilePrompt();
+        self.file_menu_slot = null;
+        self.file_menu_folder = row;
+        self.file_menu_open = true;
+        self.delete_armed = false;
+        self.view.setText("tile_rename", "Rename folder");
+        self.view.setText("tile_delete", "Delete folder");
+        self.view.setText("file_ctx_name", std.fs.path.basename(path));
+        self.view.setVisible("tile_rename", true);
+        self.view.setVisible("tile_delete", true);
+        for ([_][*:0]const u8{ "tile_duplicate", "tile_import", "folder_new" }) |id| {
+            self.view.setVisible(id, false);
+        }
+        for ([_][*:0]const u8{ "tile_open_external", "tile_copy_path" }) |id| {
+            self.view.setVisible(id, true);
+        }
+        self.placeFloating("file_context", 170, 205);
+        self.view.setStyle("file_context", "display", "block");
+        self.view.setStyle("file_context", "pointer-events", "auto");
+    }
+
+    fn closeFileMenu(self: *UiDriver) void {
+        // The target and the arm belong to the gesture, not to the menu's
+        // visibility: a keyboard delete never opened the menu, and leaving
+        // them set would make the NEXT action target the wrong thing.
+        self.file_menu_slot = null;
+        self.file_menu_folder = null;
+        self.file_menu_from_grid = false;
+        self.delete_armed = false;
+        self.view.setText("tile_delete", "Delete");
+        self.view.setText("tile_rename", "Rename");
+        if (!self.file_menu_open) return;
+        self.file_menu_open = false;
+        self.view.setStyle("file_context", "display", "none");
+        self.view.setStyle("file_context", "pointer-events", "none");
+    }
+
+    fn openFilePrompt(self: *UiDriver, mode: FilePrompt) void {
+        // Rename needs a target; import and new-folder only need the open
+        // folder. Refuse before touching state, so a stale click cannot open
+        // a prompt with no file behind it.
+        if (mode == .rename and self.file_menu_slot == null) return;
+        if (mode == .rename_folder and self.file_menu_folder == null) return;
+        // The menu is only a launcher: the prompt owns the gesture from here.
+        self.file_prompt_slot = if (mode == .rename) self.file_menu_slot else null;
+        const folder_row = self.file_menu_folder;
+        self.closeFileMenu();
+        self.file_prompt = mode;
+        var title: [96:0]u8 = undefined;
+        const folder = std.mem.sliceTo(&self.current_folder, 0);
+        switch (mode) {
+            .none => return,
+            .rename_folder => {
+                const row = folder_row orelse return;
+                const path = if (row < self.folder_count)
+                    std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&self.folders[row])), 0)
+                else
+                    "";
+                if (path.len == 0) return;
+                const pn = @min(path.len, self.file_prompt_folder.len - 1);
+                @memcpy(self.file_prompt_folder[0..pn], path[0..pn]);
+                self.file_prompt_folder[pn] = 0;
+                const base = std.fs.path.basename(path);
+                const text = std.fmt.bufPrint(title[0 .. title.len - 1], "Rename folder {s}", .{base}) catch "Rename folder";
+                title[text.len] = 0;
+                self.view.setText("file_prompt_title", text);
+                var value: [asset_scan.max_name:0]u8 = @splat(0);
+                const n = @min(base.len, value.len - 1);
+                @memcpy(value[0..n], base[0..n]);
+                self.view.setValue("file_prompt_input", &value);
+            },
+            .rename => {
+                const slot = self.file_prompt_slot orelse return;
+                const base = std.fs.path.basename(self.codeFileName(slot));
+                const text = std.fmt.bufPrint(title[0 .. title.len - 1], "Rename {s}", .{base}) catch "Rename file";
+                title[text.len] = 0;
+                self.view.setText("file_prompt_title", text);
+                var value: [asset_scan.max_name:0]u8 = @splat(0);
+                @memcpy(value[0..base.len], base);
+                self.view.setValue("file_prompt_input", &value);
+            },
+            .import, .new_folder => {
+                const text = std.fmt.bufPrint(title[0 .. title.len - 1], "{s} into {s}", .{
+                    if (mode == .import) "Import" else "New folder",
+                    if (folder.len == 0) "assets" else folder,
+                }) catch "Name";
+                title[text.len] = 0;
+                self.view.setText("file_prompt_title", text);
+                self.view.setValue("file_prompt_input", "");
+            },
+        }
+        self.placeFloating("file_prompt", 360, 92);
+        self.view.setVisible("file_prompt", true);
+        // Focus after the panel is visible: RmlUI ignores a hidden element.
+        self.view.focus("file_prompt_input");
+    }
+
+    fn closeFilePrompt(self: *UiDriver) void {
+        if (self.file_prompt == .none) return;
+        self.file_prompt = .none;
+        self.file_prompt_slot = null;
+        self.file_prompt_folder = @splat(0);
+        self.view.setVisible("file_prompt", false);
+        self.view.clearFocus();
+    }
+
+    fn applyFilePrompt(self: *UiDriver) void {
+        if (self.file_prompt == .none) {
+            self.setNotice("content browser: no file prompt open");
+            return;
+        }
+        const raw = self.view.getValue("file_prompt_input") orelse "";
+        const name = std.mem.trim(u8, raw, " \t");
+        if (name.len == 0) {
+            self.setNotice("file: the name is empty");
+            return;
+        }
+        switch (self.file_prompt) {
+            .none => {},
+            .rename => {
+                const slot = self.file_prompt_slot orelse {
+                    self.closeFilePrompt();
+                    return;
+                };
+                switch (self.queueFileRename(slot, name)) {
+                    .queued => {
+                        self.closeFilePrompt();
+                        self.setNotice("file: rename queued");
+                    },
+                    .unchanged => {
+                        self.closeFilePrompt();
+                        self.setNotice("file: name unchanged");
+                    },
+                    .bad_name => self.setNotice("file: use one file name, without folders"),
+                    .bad_extension => self.setNotice("rename: keep the file extension"),
+                    .dirty => self.setNotice("code: save or reload before renaming this file"),
+                    .too_long => self.setNotice("file: name too long"),
+                    .ok => unreachable,
+                }
+            },
+            .rename_folder => {
+                // Same rule as New Folder: one segment, so a rename can never
+                // move a directory elsewhere or escape the project.
+                if (std.mem.indexOfAny(u8, name, "/\\") != null or
+                    std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, ".."))
+                {
+                    self.setNotice("folder: one name, no slashes");
+                    return;
+                }
+                const from = std.mem.sliceTo(&self.file_prompt_folder, 0);
+                if (from.len == 0) {
+                    self.closeFilePrompt();
+                    return;
+                }
+                if (std.mem.eql(u8, std.fs.path.basename(from), name)) {
+                    self.closeFilePrompt();
+                    self.setNotice("folder: name unchanged");
+                    return;
+                }
+                var op: FileOp = .{ .rename_folder = .{
+                    .from = @as([asset_scan.max_name:0]u8, @splat(0)),
+                    .to = @as([asset_scan.max_name:0]u8, @splat(0)),
+                } };
+                const dir = std.fs.path.dirname(from) orelse "";
+                const to = if (dir.len == 0)
+                    std.fmt.bufPrint(op.rename_folder.to[0 .. op.rename_folder.to.len - 1], "{s}", .{name}) catch return
+                else
+                    std.fmt.bufPrint(op.rename_folder.to[0 .. op.rename_folder.to.len - 1], "{s}/{s}", .{ dir, name }) catch return;
+                op.rename_folder.to[to.len] = 0;
+                @memcpy(op.rename_folder.from[0..from.len], from);
+                op.rename_folder.from[from.len] = 0;
+                self.pending_file_op = op;
+                self.closeFilePrompt();
+                self.setNotice("folder: rename queued");
+            },
+            .new_folder => {
+                // One segment only: the prompt cannot create a tree or escape
+                // the open folder, and the usual special names are refused.
+                if (std.mem.indexOfAny(u8, name, "/\\") != null or
+                    std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, ".."))
+                {
+                    self.setNotice("folder: one name, no slashes");
+                    return;
+                }
+                const folder = std.mem.sliceTo(&self.current_folder, 0);
+                var op: FileOp = .{ .new_folder = @splat(0) };
+                const dest = if (folder.len == 0)
+                    std.fmt.bufPrint(op.new_folder[0 .. op.new_folder.len - 1], "{s}", .{name}) catch return
+                else
+                    std.fmt.bufPrint(op.new_folder[0 .. op.new_folder.len - 1], "{s}/{s}", .{ folder, name }) catch return;
+                op.new_folder[dest.len] = 0;
+                self.pending_file_op = op;
+                self.closeFilePrompt();
+                self.setNotice("folder: create queued");
+            },
+            .import => {
+                const dest_name = std.fs.path.basename(name);
+                if (!validAssetFile(dest_name)) {
+                    self.setNotice("file: use one file name, without folders");
+                    return;
+                }
+                var op: FileOp = .{ .import = .{
+                    .source = @as([256:0]u8, @splat(0)),
+                    .dest = @as([asset_scan.max_name:0]u8, @splat(0)),
+                } };
+                const copy = name[0..@min(name.len, op.import.source.len - 1)];
+                @memcpy(op.import.source[0..copy.len], copy);
+                const folder = std.mem.sliceTo(&self.current_folder, 0);
+                const dest = if (folder.len == 0)
+                    std.fmt.bufPrint(op.import.dest[0 .. op.import.dest.len - 1], "{s}", .{dest_name}) catch return
+                else
+                    std.fmt.bufPrint(op.import.dest[0 .. op.import.dest.len - 1], "{s}/{s}", .{ folder, dest_name }) catch return;
+                op.import.dest[dest.len] = 0;
+                self.pending_file_op = op;
+                self.closeFilePrompt();
+                self.setNotice("file: import queued");
+            },
+        }
+    }
+
+    /// Navigate to a folder by path. Used after "New Folder" so the new row is
+    /// selected and its (empty) grid is what the designer sees next.
+    /// A column header: sort by it, or flip the direction if it already is
+    /// the active key. The same state the toolbar's cycle button drives.
+    fn sortBy(self: *UiDriver, key: SortKey) void {
+        const next = headerSort(self.sort_key, self.sort_desc, key);
+        self.sort_key = next.key;
+        self.sort_desc = next.desc;
+        self.order_dirty = true;
+        self.tile_scroll = 0;
+    }
+
+    /// Show or hide the column header with the list view, and give the grid
+    /// back its row when the header goes away.
+    fn applyListView(self: *UiDriver) void {
+        self.view.setVisible("list_header", self.list_view);
+        self.view.setStyle("tile_grid", "top", if (self.list_view) "52px" else "30px");
+    }
+
+    /// Cycle the grid order: every key ascending then descending, back to
+    /// name. Reads the boot metadata, never the disk.
+    fn cycleSort(self: *UiDriver) void {
+        const next = nextSort(self.sort_key, self.sort_desc);
+        self.sort_desc = !self.sort_desc;
+        self.sort_key = next;
+        self.order_dirty = true;
+        self.tile_scroll = 0;
+    }
+
+    /// Files changed outside the order rebuild (a drained file op): the grid
+    /// re-derives its rows on the next sync.
+    pub fn markBrowserDirty(self: *UiDriver) void {
+        self.order_dirty = true;
+    }
+
+    /// Space: preview the selected asset.
+    pub fn browserPreview(self: *UiDriver) void {
+        const slot = self.browserSelectedRow() orelse return;
+        self.openPreview(slot);
+    }
+
+    /// Fill and show the preview panel for one slot. Everything comes from
+    /// memory: the boot metadata and the VFS-cached path list.
+    fn openPreview(self: *UiDriver, slot: usize) void {
+        if (self.pathAt(slot).len == 0) return;
+        self.preview_open = true;
+        self.preview_slot = slot;
+        self.asset_row = slot;
+        self.view.setVisible("asset_preview", true);
+        self.fillPreview(slot);
+    }
+
+    /// One fingerprint of the asset behind a slot: path, size and mtime.
+    fn stampAt(self: *const UiDriver, slot: usize) u64 {
+        const meta = self.file_metas[slot];
+        var h = assets.registry.hashBytes(self.pathAt(slot));
+        h ^= meta.size;
+        h *%= 0x100000001b3;
+        h ^= @as(u64, @bitCast(@as(i64, @truncate(meta.mtime_ns))));
+        h *%= 0x100000001b3;
+        return h;
+    }
+
+    /// Everything the details panel shows, from memory: name, thumbnail,
+    /// type/size/date, full project path and the stable GUID.
+    fn fillPreview(self: *UiDriver, slot: usize) void {
+        const path = self.pathAt(slot);
+        if (path.len == 0) return;
+        const kind = assetKindOf(path);
+        const meta = self.file_metas[slot];
+        self.view.setText("preview_title", std.fs.path.basename(path));
+
+        var src_buf: [asset_scan.max_name + 96:0]u8 = undefined;
+        const src = previewSource(path, meta, kind, &src_buf);
+        _ = self.view.setAttributeById("preview_img", "src", src.ptr);
+
+        var meta_buf: [96:0]u8 = undefined;
+        const meta_text = previewText(kind, meta, meta_buf[0 .. meta_buf.len - 1]);
+        meta_buf[meta_text.len] = 0;
+        self.view.setText("preview_meta", &meta_buf);
+        self.view.setText("preview_path", path);
+
+        var guid_buf: [32:0]u8 = undefined;
+        const guid = guidText(path, guid_buf[0 .. guid_buf.len - 1]);
+        guid_buf[guid.len] = 0;
+        self.view.setText("preview_guid", &guid_buf);
+
+        self.preview_stamp = self.stampAt(slot);
+    }
+
+    /// The panel follows the asset it describes: a rename or a rescan while it
+    /// is open re-fills it, and a deleted asset closes it.
+    fn syncPreview(self: *UiDriver) void {
+        if (!self.preview_open) return;
+        const slot = self.preview_slot orelse return;
+        if (self.pathAt(slot).len == 0) {
+            self.closePreview();
+            return;
+        }
+        if (self.stampAt(slot) != self.preview_stamp) self.fillPreview(slot);
+    }
+
+    pub fn closePreview(self: *UiDriver) void {
+        if (!self.preview_open) return;
+        self.preview_open = false;
+        self.preview_slot = null;
+        self.view.setVisible("asset_preview", false);
+    }
+
+    /// The tile a keyboard shortcut acts on: the one the details footer
+    /// describes, or the code pane's file when nothing was clicked yet.
+    pub fn browserSelectedRow(self: *const UiDriver) ?usize {
+        const row = self.asset_row orelse self.selected_tile;
+        if (row >= max_tiles) return null;
+        if (self.codeFileName(row).len == 0) return null;
+        return row;
+    }
+
+    /// Enter: the same action a click runs.
+    /// The action behind a click on `slot` (a file slot, not a row).
+    fn activateSlot(self: *UiDriver, slot: usize, double: bool) void {
+        self.folder_tile_selected = null;
+        self.closeFileMenu();
+        // Opening another file while the textarea owns unsaved edits would
+        // drop them without a word; an editor never does that. A saved buffer
+        // (the text matches the file again) opens normally, even in Edit mode.
+        if (self.scriptDirty()) {
+            self.setNotice("code: save or reload before opening another file");
+            return;
+        }
+        const name = self.pathAt(slot);
+        if (name.len == 0) return;
+        self.asset_row = slot;
+        switch (assetKindOf(name)) {
+            .script => {
+                self.selected_tile = slot;
+                self.openTile(slot);
+                self.pushTab(slot);
+                if (double) self.ed.workspace = .script;
+            },
+            // A scene is a world, not a buffer: it goes through the same
+            // queued open the File menu uses, so the load stays outside the
+            // frame guard.
+            .scene => {
+                self.ed.requestOpenSceneFile(name);
+                self.setNotice("scene queued for open");
+            },
+            .prefab => {
+                self.ed.requestInstantiatePrefab(name);
+                self.setNotice("prefab queued for instantiate");
+            },
+            else => {
+                // Only `asset_row`: `selected_tile` is the file the code pane
+                // edits, and pointing it at an image would make a save
+                // overwrite that image with the buffer still on screen. A
+                // double-click opens the preview instead of an editor view.
+                if (double) {
+                    self.openPreview(slot);
+                } else {
+                    self.setNotice("content browser: no editor view for this file yet");
+                }
+            },
+        }
+    }
+
+    pub fn browserOpen(self: *UiDriver) void {
+        if (self.folder_tile_selected) |fi| {
+            self.openFolder(fi);
+            return;
+        }
+        const slot = self.browserSelectedRow() orelse return;
+        self.activateSlot(slot, false);
+    }
+
+    /// F2: rename the selected tile. Files rename IN PLACE (the preallocated
+    /// input row); folders keep the floating prompt, which is the only editor
+    /// that can also create and move them.
+    pub fn browserRename(self: *UiDriver) void {
+        if (self.folder_tile_selected) |fi| {
+            if (self.rowOfFolder(fi)) |row| {
+                self.startInlineRename(row);
+                return;
+            }
+            self.startFolderInlineRename(fi);
+            return;
+        }
+        const slot = self.browserSelectedRow() orelse return;
+        if (self.rowOfFile(slot)) |row| self.startInlineRename(row);
+    }
+
+    /// Show and focus the tile's name input, prefilled with its basename.
+    /// Works for a file row and for a folder row: the input belongs to the
+    /// ROW, so a folder tile is edited where it is drawn.
+    fn startInlineRename(self: *UiDriver, row: usize) void {
+        const entry = self.entryAtRow(row) orelse return;
+        const path = self.entryPath(entry);
+        if (path.len == 0) return;
+        self.cancelInlineRename();
+        var name_buf: [24:0]u8 = undefined;
+        var edit_buf: [24:0]u8 = undefined;
+        const name_id = std.fmt.bufPrint(name_buf[0 .. name_buf.len - 1], "file_name_{d}", .{row}) catch return;
+        name_buf[name_id.len] = 0;
+        const edit_id = std.fmt.bufPrint(edit_buf[0 .. edit_buf.len - 1], "file_edit_{d}", .{row}) catch return;
+        edit_buf[edit_id.len] = 0;
+        var value: [asset_scan.max_name:0]u8 = @splat(0);
+        const base = std.fs.path.basename(path);
+        @memcpy(value[0..base.len], base);
+        self.view.setValue(&edit_buf, &value);
+        self.inline_row = row;
+        self.view.setVisible(&name_buf, false);
+        self.view.setVisible(&edit_buf, true);
+        self.view.focus(&edit_buf);
+    }
+
+    /// Enter / focus loss on an inline edit: validate with the rule of the
+    /// entry's kind and queue the matching rename.
+    fn commitInlineRename(self: *UiDriver, row: usize) void {
+        if (self.inline_row != row) return;
+        const entry = self.entryAtRow(row) orelse {
+            self.cancelInlineRename();
+            return;
+        };
+        var edit_buf: [24:0]u8 = undefined;
+        const edit_id = std.fmt.bufPrint(edit_buf[0 .. edit_buf.len - 1], "file_edit_{d}", .{row}) catch return;
+        edit_buf[edit_id.len] = 0;
+        const raw = self.view.getValue(&edit_buf) orelse "";
+        const name = std.mem.trim(u8, raw, " \t");
+        const result = switch (entry) {
+            .file => |slot| self.queueFileRename(slot, name),
+            .folder => |fi| self.queueFolderRename(fi, name),
+        };
+        switch (result) {
+            .queued => {
+                self.cancelInlineRename();
+                self.setNotice(switch (entry) {
+                    .file => "file: rename queued",
+                    .folder => "folder: rename queued",
+                });
+            },
+            .unchanged => self.cancelInlineRename(),
+            .bad_name => self.setNotice(switch (entry) {
+                .file => "file: use one file name, without folders",
+                .folder => "folder: one name, no slashes",
+            }),
+            .bad_extension => self.setNotice("rename: keep the file extension"),
+            .dirty => self.setNotice("code: save or reload before renaming this file"),
+            .too_long => self.setNotice("rename: name too long"),
+            .ok => unreachable,
+        }
+    }
+
+    /// Hide the inline editor and restore the name cell. The input is set back
+    /// to the current name first, so a late `change` from the blur is a no-op.
+    fn cancelInlineRename(self: *UiDriver) void {
+        const row = self.inline_row orelse return;
+        self.inline_row = null;
+        var name_buf: [24:0]u8 = undefined;
+        var edit_buf: [24:0]u8 = undefined;
+        const name_id = std.fmt.bufPrint(name_buf[0 .. name_buf.len - 1], "file_name_{d}", .{row}) catch return;
+        name_buf[name_id.len] = 0;
+        const edit_id = std.fmt.bufPrint(edit_buf[0 .. edit_buf.len - 1], "file_edit_{d}", .{row}) catch return;
+        edit_buf[edit_id.len] = 0;
+        var value: [asset_scan.max_name:0]u8 = @splat(0);
+        const path = if (self.entryAtRow(row)) |entry| self.entryPath(entry) else "";
+        const base = std.fs.path.basename(path);
+        @memcpy(value[0..base.len], base);
+        self.view.setValue(&edit_buf, &value);
+        self.view.setVisible(&edit_buf, false);
+        self.view.setVisible(&name_buf, true);
+        self.view.clearFocus();
+    }
+
+    /// Show and focus a tree row's name input, prefilled with its basename.
+    /// The root is not renameable.
+    fn startFolderInlineRename(self: *UiDriver, row: usize) void {
+        if (row == 0 or row >= self.folder_count) return;
+        self.cancelFolderInlineRename();
+        var label_buf: [30:0]u8 = undefined;
+        var edit_buf: [30:0]u8 = undefined;
+        const label_id = std.fmt.bufPrint(label_buf[0 .. label_buf.len - 1], "folder_label_{d}", .{row}) catch return;
+        label_buf[label_id.len] = 0;
+        const edit_id = std.fmt.bufPrint(edit_buf[0 .. edit_buf.len - 1], "folder_edit_{d}", .{row}) catch return;
+        edit_buf[edit_id.len] = 0;
+        var value: [asset_scan.max_folder_name:0]u8 = @splat(0);
+        const base = std.fs.path.basename(std.mem.sliceTo(&self.folders[row], 0));
+        @memcpy(value[0..base.len], base);
+        self.view.setValue(&edit_buf, &value);
+        self.folder_inline_row = row;
+        self.view.setVisible(&label_buf, false);
+        self.view.setVisible(&edit_buf, true);
+        self.view.focus(&edit_buf);
+    }
+
+    fn commitFolderInlineRename(self: *UiDriver, row: usize) void {
+        if (self.folder_inline_row != row) return;
+        var edit_buf: [30:0]u8 = undefined;
+        const edit_id = std.fmt.bufPrint(edit_buf[0 .. edit_buf.len - 1], "folder_edit_{d}", .{row}) catch return;
+        edit_buf[edit_id.len] = 0;
+        const raw = self.view.getValue(&edit_buf) orelse "";
+        const name = std.mem.trim(u8, raw, " \t");
+        switch (self.queueFolderRename(row, name)) {
+            .queued => {
+                self.cancelFolderInlineRename();
+                self.setNotice("folder: rename queued");
+            },
+            .unchanged => self.cancelFolderInlineRename(),
+            .bad_name => self.setNotice("folder: one name, no slashes"),
+            .too_long => self.setNotice("folder: name too long"),
+            else => self.setNotice("folder: rename refused"),
+        }
+    }
+
+    /// Hide the tree's inline editor and restore its label.
+    fn cancelFolderInlineRename(self: *UiDriver) void {
+        const row = self.folder_inline_row orelse return;
+        self.folder_inline_row = null;
+        var label_buf: [30:0]u8 = undefined;
+        var edit_buf: [30:0]u8 = undefined;
+        const label_id = std.fmt.bufPrint(label_buf[0 .. label_buf.len - 1], "folder_label_{d}", .{row}) catch return;
+        label_buf[label_id.len] = 0;
+        const edit_id = std.fmt.bufPrint(edit_buf[0 .. edit_buf.len - 1], "folder_edit_{d}", .{row}) catch return;
+        edit_buf[edit_id.len] = 0;
+        // Rewrite the input to the current name first: the blur's `change`
+        // then compares equal and does nothing.
+        var value: [asset_scan.max_folder_name:0]u8 = @splat(0);
+        const base = std.fs.path.basename(std.mem.sliceTo(&self.folders[row], 0));
+        @memcpy(value[0..base.len], base);
+        self.view.setValue(&edit_buf, &value);
+        self.view.setVisible(&edit_buf, false);
+        self.view.setVisible(&label_buf, true);
+        self.view.clearFocus();
+    }
+
+    /// Validates and queues a rename of tree row `row` to `new_name`.
+    fn queueFolderRename(self: *UiDriver, row: usize, new_name: []const u8) RenameResult {
+        if (row == 0 or row >= self.folder_count) return .unchanged;
+        const from = std.mem.sliceTo(&self.folders[row], 0);
+        switch (folderRenameOutcome(from, new_name)) {
+            .unchanged => return .unchanged,
+            .bad_name => return .bad_name,
+            .ok => {},
+            else => unreachable,
+        }
+        var op: FileOp = .{ .rename_folder = .{
+            .from = @as([asset_scan.max_name:0]u8, @splat(0)),
+            .to = @as([asset_scan.max_name:0]u8, @splat(0)),
+        } };
+        const dir = std.fs.path.dirname(from) orelse "";
+        const to = if (dir.len == 0)
+            std.fmt.bufPrint(op.rename_folder.to[0 .. op.rename_folder.to.len - 1], "{s}", .{new_name}) catch return .too_long
+        else
+            std.fmt.bufPrint(op.rename_folder.to[0 .. op.rename_folder.to.len - 1], "{s}/{s}", .{ dir, new_name }) catch return .too_long;
+        op.rename_folder.to[to.len] = 0;
+        @memcpy(op.rename_folder.from[0..from.len], from);
+        op.rename_folder.from[from.len] = 0;
+        self.pending_file_op = op;
+        return .queued;
+    }
+
+    /// Queue an OS action for the menu's target: a file slot or a tree row.
+    fn queueExternal(self: *UiDriver, comptime which: ExternalAction) void {
+        const path = if (self.file_menu_folder) |row| blk: {
+            if (row >= self.folder_count) break :blk "";
+            break :blk std.mem.sliceTo(&self.folders[row], 0);
+        } else if (self.file_menu_slot) |slot|
+            self.codeFileName(slot)
+        else
+            "";
+        const op = externalOp(which, path) orelse {
+            self.setNotice("content browser: nothing to act on");
+            return;
+        };
+        self.pending_file_op = op;
+        self.closeFileMenu();
+        self.setNotice(if (which == .open_external) "open: queued" else "path: copy queued");
+    }
+
+    /// The folder menu's Delete, in two steps. Targets the whole selection
+    /// when there is one, else the row the menu was opened on. Returns true
+    /// when a delete was queued; the drain in `main` does the disk work.
+    pub fn deleteSelectedFolders(self: *UiDriver) bool {
+        var targets: [asset_scan.max_folders][]const u8 = undefined;
+        var n: usize = 0;
+        if (self.folder_multi_count > 1) {
+            for (self.folder_multi, 0..) |on, i| {
+                if (!on or i >= self.folder_count) continue;
+                const path = std.mem.sliceTo(&self.folders[i], 0);
+                if (path.len == 0) continue;
+                targets[n] = path;
+                n += 1;
+            }
+        } else if (self.file_menu_folder) |row| {
+            if (row < self.folder_count) {
+                const path = std.mem.sliceTo(&self.folders[row], 0);
+                if (path.len != 0) {
+                    targets[0] = path;
+                    n = 1;
+                }
+            }
+        }
+        if (n == 0) {
+            self.closeFileMenu();
+            return false;
+        }
+        if (!self.delete_armed) {
+            self.delete_armed = true;
+            self.view.setText("tile_delete", "Delete folder (confirm)");
+            self.setNotice("content browser: click again to delete the folder(s) and their files");
+            return false;
+        }
+        var op: FileOp = .{ .delete_folder = .{
+            .paths = @splat(@splat(0)),
+            .count = 0,
+        } };
+        for (targets[0..n]) |path| {
+            @memcpy(op.delete_folder.paths[op.delete_folder.count][0..path.len], path);
+            op.delete_folder.count += 1;
+        }
+        self.pending_file_op = op;
+        // Reset here, not only through `closeFileMenu`: a keyboard delete never
+        // opened the menu, and its early return would leave the next delete
+        // pre-armed.
+        self.delete_armed = false;
+        self.closeFileMenu();
+        self.setNotice(if (op.delete_folder.count > 1) "folders: delete queued" else "folder: delete queued");
+        return true;
+    }
+
+    /// Ctrl+Click on a tree row: add or remove one folder.
+    fn toggleFolderMulti(self: *UiDriver, row: usize) void {
+        if (row >= self.folder_count) return;
+        if (self.folder_multi[row]) {
+            self.folder_multi[row] = false;
+            self.folder_multi_count -= 1;
+        } else {
+            self.folder_multi[row] = true;
+            self.folder_multi_count += 1;
+        }
+        self.folder_anchor = row;
+    }
+
+    /// Shift+Click on a tree row: select the range from the anchor.
+    fn selectFolderRange(self: *UiDriver, row: usize) void {
+        if (row >= self.folder_count) return;
+        const anchor = self.folder_anchor orelse row;
+        self.folder_multi_count = markRange(&self.folder_multi, anchor, row);
+        self.folder_anchor = anchor;
+    }
+
+    /// Drops the folder selection set.
+    pub fn clearFolderMulti(self: *UiDriver) void {
+        if (self.folder_multi_count == 0) return;
+        self.folder_multi = @splat(false);
+        self.folder_multi_count = 0;
+        self.folder_anchor = null;
+    }
+
+    /// Ctrl+Click on a folder tile: toggle it in the same set the tree uses.
+    fn toggleFolderTile(self: *UiDriver, fi: usize) void {
+        if (fi >= self.folder_count) return;
+        self.clearMulti();
+        self.toggleFolderMulti(fi);
+        self.folder_tile_selected = if (self.folder_multi[fi]) fi else null;
+        self.folder_cursor = null;
+        self.asset_row = null;
+        self.setNotice("content browser: folder selection toggled");
+    }
+
+    /// Shift+Click on a folder tile: select the range in GRID order.
+    fn selectFolderTileRange(self: *UiDriver, fi: usize) void {
+        if (fi >= self.folder_count) return;
+        if (self.order_dirty) self.rebuildOrder();
+        const anchor = self.folder_anchor orelse fi;
+        self.folder_multi_count = markFolderRange(&self.folder_multi, &self.order, anchor, fi);
+        self.folder_anchor = anchor;
+        self.folder_tile_selected = fi;
+        self.folder_cursor = null;
+        self.clearMulti();
+        self.asset_row = null;
+        self.setNotice("content browser: folder range selected");
+    }
+
+    /// Click on a folder tile: select it (tile, tree row, details and the
+    /// menu's default target), never navigate. Double click or Enter opens it.
+    fn selectFolderTile(self: *UiDriver, fi: usize) void {
+        if (fi >= self.folder_count) return;
+        self.clearMulti();
+        self.folder_tile_selected = fi;
+        self.folder_multi = @splat(false);
+        self.folder_multi[fi] = true;
+        self.folder_multi_count = 1;
+        self.folder_anchor = fi;
+        self.folder_cursor = null;
+        self.asset_row = null;
+        self.setNotice("content browser: folder selected (double-click or Enter to open)");
+    }
+
+    /// True when the pointer is over the folder tree: the shortcut layer uses
+    /// it to decide whether Up/Down drive the tree or the grid.
+    pub fn pointerOverFolderTree(self: *const UiDriver) bool {
+        const b = self.view.box("folder_tree") orelse return false;
+        return self.last_mouse_x >= b.x and self.last_mouse_x <= b.x + b.w and
+            self.last_mouse_y >= b.y and self.last_mouse_y <= b.y + b.h;
+    }
+
+    /// Up/Down in the tree, scrolling the cursor row into view.
+    pub fn folderMove(self: *UiDriver, delta: isize) void {
+        self.folder_tile_selected = null;
+        self.folder_cursor = moveRow(self.folder_cursor, delta, self.folder_count);
+        self.revealFolderCursor();
+    }
+
+    /// Home/End in the tree.
+    pub fn folderJump(self: *UiDriver, to_end: bool) void {
+        if (self.folder_count == 0) return;
+        self.folder_tile_selected = null;
+        self.folder_cursor = if (to_end) self.folder_count - 1 else 0;
+        self.revealFolderCursor();
+    }
+
+    /// Enter in the tree or on a selected folder tile: opens the tile
+    /// selection, else the cursor row, else the row under the pointer.
+    /// Returns false when there is nothing to open, so Enter can fall
+    /// through to the file grid.
+    pub fn folderOpenCursor(self: *UiDriver) bool {
+        if (self.folder_tile_selected) |fi| {
+            if (fi < self.folder_count) {
+                self.openFolder(fi);
+                return true;
+            }
+        }
+        const row = self.folder_cursor orelse
+            self.folderRowAt(self.last_mouse_x, self.last_mouse_y) orelse return false;
+        if (row >= self.folder_count) return false;
+        self.openFolder(row);
+        return true;
+    }
+
+    /// Keep the cursor row inside the clipped tree: one row is 22 px.
+    fn revealFolderCursor(self: *UiDriver) void {
+        const row = self.folder_cursor orelse return;
+        const top = @as(f32, @floatFromInt(row + 1)) * 22.0; // the PROJECT head row
+        const viewport: f32 = if (self.view.box("folder_tree")) |b| b.h else 0;
+        if (top < self.folder_scroll) self.folder_scroll = top;
+        if (top + 22.0 > self.folder_scroll + viewport)
+            self.folder_scroll = top + 22.0 - viewport;
+        self.applyBrowserScroll();
+    }
+
+    /// Recompute the selection from the base plus every tile the band touches,
+    /// then move the band's rectangle.
+    fn updateMarquee(self: *UiDriver) void {
+        const start = self.marquee_start orelse return;
+        const rect = Rect{
+            .x = @min(start.x, self.marquee_current.x),
+            .y = @min(start.y, self.marquee_current.y),
+            .w = @abs(self.marquee_current.x - start.x),
+            .h = @abs(self.marquee_current.y - start.y),
+        };
+        self.multi = self.marquee_base;
+        self.multi_count = self.marquee_base_count;
+        self.folder_multi = self.marquee_base_folder;
+        self.folder_multi_count = self.marquee_base_folder_count;
+        if (self.order_dirty) self.rebuildOrder();
+        var id_buf: [24:0]u8 = undefined;
+        for (self.order[0..self.order_len], 0..) |item, row| {
+            const id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "file_row_{d}", .{row}) catch continue;
+            id_buf[id.len] = 0;
+            const b = self.view.box(&id_buf) orelse continue;
+            if (!rectsIntersect(rect, .{ .x = b.x, .y = b.y, .w = b.w, .h = b.h })) continue;
+            switch (item) {
+                .file => |slot| if (!self.multi[slot]) {
+                    self.multi[slot] = true;
+                    self.multi_count += 1;
+                },
+                .folder => |fi| if (!self.folder_multi[fi]) {
+                    self.folder_multi[fi] = true;
+                    self.folder_multi_count += 1;
+                },
+            }
+        }
+        // Draw the band, relative to the panel that clips it.
+        const origin = self.view.box("project_view") orelse return;
+        self.view.setVisible("marquee_box", true);
+        self.px("marquee_box", "left", rect.x - origin.x);
+        self.px("marquee_box", "top", rect.y - origin.y);
+        self.px("marquee_box", "width", @max(rect.w, 1));
+        self.px("marquee_box", "height", @max(rect.h, 1));
+    }
+
+    fn finishMarquee(self: *UiDriver) void {
+        self.marquee_start = null;
+        self.view.setVisible("marquee_box", false);
+    }
+
+    /// Ctrl+Click: add or remove one tile from the selection.
+    fn toggleMulti(self: *UiDriver, slot: usize) void {
+        if (slot >= max_tiles) return;
+        self.folder_tile_selected = null;
+        if (self.codeFileName(slot).len == 0) return;
+        if (self.multi[slot]) {
+            self.multi[slot] = false;
+            self.multi_count -= 1;
+        } else {
+            self.multi[slot] = true;
+            self.multi_count += 1;
+        }
+        self.asset_row = slot;
+    }
+
+    /// Shift+Click: select every visible tile between the anchor and `slot`,
+    /// in display order (the same order the grid draws).
+    fn selectRange(self: *UiDriver, anchor: usize, slot: usize) void {
+        self.folder_tile_selected = null;
+        if (self.order_dirty) self.rebuildOrder();
+        const n = self.order_len;
+        if (n == 0) return;
+        var a: usize = 0;
+        var b: usize = 0;
+        for (self.order[0..n], 0..) |item, k| switch (item) {
+            .folder => {},
+            .file => |file_slot| {
+                if (file_slot == anchor) a = k;
+                if (file_slot == slot) b = k;
+            },
+        };
+        const lo = @min(a, b);
+        const hi = @max(a, b);
+        self.multi = @splat(false);
+        self.multi_count = 0;
+        // A folder inside the range is navigation, not part of the selection.
+        for (self.order[lo .. hi + 1]) |item| switch (item) {
+            .folder => {},
+            .file => |file_slot| {
+                self.multi[file_slot] = true;
+                self.multi_count += 1;
+            },
+        };
+        self.asset_row = slot;
+    }
+
+    /// F2 / Delete on the selected tile. A folder target uses the same
+    /// two-step FileOp the menu does.
+    pub fn browserDelete(self: *UiDriver) void {
+        if (self.folder_tile_selected) |fi| {
+            self.file_menu_folder = fi;
+            self.perform(.tile_delete);
+            return;
+        }
+        const row = self.browserSelectedRow() orelse return;
+        self.file_menu_slot = row;
+        self.perform(.tile_delete);
+    }
+
+    /// Validates and queues a rename of `slot` to `new_name`. Shared by the
+    /// prompt and the inline editor so the two cannot disagree.
+    fn queueFileRename(self: *UiDriver, slot: usize, new_name: []const u8) RenameResult {
+        const old = self.codeFileName(slot);
+        switch (renameOutcome(old, new_name)) {
+            .unchanged => return .unchanged,
+            .bad_name => return .bad_name,
+            .bad_extension => return .bad_extension,
+            .ok => {},
+            .queued, .dirty, .too_long => unreachable,
+        }
+        if (slot == self.selected_tile and self.scriptDirty()) return .dirty;
+        var op: FileOp = .{ .rename = .{
+            .from = @as([asset_scan.max_name:0]u8, @splat(0)),
+            .to = @as([asset_scan.max_name:0]u8, @splat(0)),
+        } };
+        const dir = std.fs.path.dirname(old) orelse "";
+        const to = if (dir.len == 0)
+            std.fmt.bufPrint(op.rename.to[0 .. op.rename.to.len - 1], "{s}", .{new_name}) catch return .too_long
+        else
+            std.fmt.bufPrint(op.rename.to[0 .. op.rename.to.len - 1], "{s}/{s}", .{ dir, new_name }) catch return .too_long;
+        op.rename.to[to.len] = 0;
+        @memcpy(op.rename.from[0..old.len], old);
+        op.rename.from[old.len] = 0;
+        self.pending_file_op = op;
+        return .queued;
+    }
+
+    /// Drops the whole multi-selection (a plain click, a refresh, a bulk op).
+    pub fn clearMulti(self: *UiDriver) void {
+        if (self.multi_count == 0) return;
+        self.multi = @splat(false);
+        self.multi_count = 0;
+    }
+
+    /// Queue a move of `slot`'s file into folder `row` (drag and drop). The
+    /// rename is drained outside the frame like every other file op. Returns
+    /// true when the release must not reach the tile as a click.
+    fn queueMoveToFolder(self: *UiDriver, slot: usize, row: usize) bool {
+        if (row >= self.folder_count) return false;
+        const folder = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&self.folders[row])), 0);
+        const path = self.codeFileName(slot);
+        var op: FileOp = .{ .rename = .{
+            .from = @as([asset_scan.max_name:0]u8, @splat(0)),
+            .to = @as([asset_scan.max_name:0]u8, @splat(0)),
+        } };
+        const to = moveDestination(folder, path, op.rename.to[0 .. op.rename.to.len - 1]) orelse return false;
+        op.rename.to[to.len] = 0;
+        @memcpy(op.rename.from[0..path.len], path);
+        op.rename.from[path.len] = 0;
+        self.pending_file_op = op;
+        self.setNotice("file: move queued");
+        return true;
+    }
+
+    /// Arrow-key navigation over the visible grid: one tile for left/right,
+    /// one wrapped row for up/down. The move scrolls the tile into view.
+    pub fn browserMove(self: *UiDriver, dx: isize, dy: isize) void {
+        if (self.order_dirty) self.rebuildOrder();
+        const n = self.order_len;
+        if (n == 0) return;
+
+        const current = self.asset_row orelse self.selected_tile;
+        var at: usize = 0;
+        for (self.order[0..n], 0..) |item, k| {
+            const file_slot: ?usize = switch (item) {
+                .file => |fs| fs,
+                .folder => null,
+            };
+            if (file_slot == current) {
+                at = k;
+                break;
+            }
+        }
+        // The grid wraps by its real column count; in list view every entry is
+        // its own row, so up/down is one step.
+        const columns = if (self.list_view) 1 else self.gridColumns();
+        var next = at;
+        if (dx < 0 and at % columns != 0) next = at - 1;
+        if (dx > 0) next = @min(at + 1, n - 1);
+        if (dy < 0) next = if (at < columns) 0 else at - columns;
+        if (dy > 0) next = @min(at + columns, n - 1);
+
+        // Folders are navigation, not selection: step to the nearest file.
+        var probe = next;
+        while (probe < n and self.order[probe] != .file) : (probe += 1) {}
+        if (probe >= n) {
+            probe = next;
+            while (probe > 0 and self.order[probe] != .file) : (probe -= 1) {}
+        }
+        const file_slot = switch (self.order[probe]) {
+            .file => |fs| fs,
+            .folder => return,
+        };
+        self.clearMulti();
+        self.asset_row = file_slot;
+        // Keep the selected row on screen: whole-row wheel offsets.
+        const row_h: f32 = if (self.list_view) 24.0 else self.tileRowHeight();
+        const top = @as(f32, @floatFromInt(next / columns)) * row_h;
+        const viewport: f32 = if (self.view.box("tile_grid")) |b| b.h else 0;
+        if (top < self.tile_scroll) self.tile_scroll = top;
+        if (top + row_h > self.tile_scroll + viewport) self.tile_scroll = top + row_h - viewport;
+        self.applyBrowserScroll();
+    }
+
+    /// Horizontal pitch of one tile at the current zoom (tile + margins).
+    fn tileStride(self: *const UiDriver) f32 {
+        return switch (self.tile_zoom) {
+            .small => 78,
+            .medium => 112,
+            .large => 152,
+        };
+    }
+
+    /// Vertical pitch of one tile row at the current zoom.
+    fn tileRowHeight(self: *const UiDriver) f32 {
+        return switch (self.tile_zoom) {
+            .small => 70,
+            .medium => 94,
+            .large => 124,
+        };
+    }
+
+    /// How many tiles fit across the grid at the current zoom.
+    fn gridColumns(self: *UiDriver) usize {
+        const w: f32 = if (self.view.box("tile_grid")) |b| b.w else 0;
+        return @max(1, @as(usize, @intFromFloat(@max(w, 1) / self.tileStride())));
+    }
+
+    /// The folder the grid is showing, borrowed.
+    pub fn currentFolder(self: *const UiDriver) []const u8 {
+        return std.mem.sliceTo(&self.current_folder, 0);
+    }
+
+    /// Queue a rescan for an external change, unless a user action is already
+    /// pending: that one runs first and the watcher fires again for the next
+    /// write. The rescan itself happens in `main`, outside the frame.
+    pub fn requestRefresh(self: *UiDriver) void {
+        if (self.pending_file_op == null) self.pending_file_op = .refresh;
+    }
+
+    // ── Import picker ─────────────────────────────────────────────────────
+
+    pub fn pickerIsOpen(self: *const UiDriver) bool {
+        return self.picker_open;
+    }
+
+    /// Show the picker, starting in the project root the first time, and ask
+    /// `main` for the listing of the current directory.
+    pub fn openImportPicker(self: *UiDriver) void {
+        self.closeFileMenu();
+        self.closeFilePrompt();
+        if (self.picker_dir[0] == 0) {
+            const root = asset_scan.projectRoot();
+            const n = @min(root.len, self.picker_dir.len - 1);
+            @memcpy(self.picker_dir[0..n], root[0..n]);
+            self.picker_dir[n] = 0;
+        }
+        self.picker_open = true;
+        self.picker_selected = null;
+        self.pickerStatus("");
+        self.view.setVisible("import_backdrop", true);
+        self.view.setVisible("import_picker", true);
+        self.view.setValue("import_path", &self.picker_dir);
+        self.queuePickerList(std.mem.sliceTo(&self.picker_dir, 0));
+    }
+
+    pub fn closeImportPicker(self: *UiDriver) void {
+        if (!self.picker_open) return;
+        self.picker_open = false;
+        self.view.setVisible("import_picker", false);
+        self.view.setVisible("import_backdrop", false);
+        self.view.clearFocus();
+    }
+
+    fn queuePickerList(self: *UiDriver, path: []const u8) void {
+        if (path.len == 0) return;
+        var op: FileOp = .{ .picker_list = @splat(0) };
+        const n = @min(path.len, op.picker_list.len - 1);
+        @memcpy(op.picker_list[0..n], path[0..n]);
+        self.pending_file_op = op;
+    }
+
+    /// The listing of `path` arrived: it becomes the picker's directory.
+    pub fn pickerBegin(self: *UiDriver, path: []const u8) void {
+        const n = @min(path.len, self.picker_dir.len - 1);
+        @memcpy(self.picker_dir[0..n], path[0..n]);
+        self.picker_dir[n] = 0;
+        self.picker_count = 0;
+        self.picker_selected = null;
+        self.view.setValue("import_path", &self.picker_dir);
+        self.pickerStatus("");
+    }
+
+    /// One directory entry, COPIED: the caller's name lives in the iterator
+    /// and is invalid on the next step.
+    pub fn pickerAdd(self: *UiDriver, name: []const u8, is_dir: bool) void {
+        if (name.len == 0 or name.len >= self.picker_names[0].len) return;
+        if (self.picker_count == self.picker_names.len) return;
+        @memcpy(self.picker_names[self.picker_count][0..name.len], name);
+        self.picker_names[self.picker_count][name.len] = 0;
+        self.picker_is_dir[self.picker_count] = is_dir;
+        self.picker_count += 1;
+    }
+
+    /// Close the listing: directories first, then names, like every file
+    /// dialog. A bounded insertion sort, once per navigation.
+    pub fn pickerEnd(self: *UiDriver) void {
+        var i: usize = 1;
+        while (i < self.picker_count) : (i += 1) {
+            var j = i;
+            while (j > 0 and pickerLess(self, j, j - 1)) : (j -= 1) {
+                const tmp_name = self.picker_names[j];
+                self.picker_names[j] = self.picker_names[j - 1];
+                self.picker_names[j - 1] = tmp_name;
+                const tmp_dir = self.picker_is_dir[j];
+                self.picker_is_dir[j] = self.picker_is_dir[j - 1];
+                self.picker_is_dir[j - 1] = tmp_dir;
+            }
+        }
+    }
+
+    pub fn pickerStatus(self: *UiDriver, text: []const u8) void {
+        const n = @min(text.len, self.picker_status.len - 1);
+        @memcpy(self.picker_status[0..n], text[0..n]);
+        self.picker_status[n] = 0;
+    }
+
+    /// Keyboard move over the listing.
+    pub fn pickerMove(self: *UiDriver, delta: isize) void {
+        if (self.picker_count == 0) return;
+        const current: isize = if (self.picker_selected) |sel| @intCast(sel) else if (delta > 0) -1 else 0;
+        const next = std.math.clamp(current + delta, 0, @as(isize, @intCast(self.picker_count - 1)));
+        self.picker_selected = @intCast(next);
+    }
+
+    /// Enter on the typed path: list it (a directory) or import it (a file).
+    pub fn pickerGo(self: *UiDriver) void {
+        const typed = self.view.getValue("import_path") orelse return;
+        self.queuePickerList(std.mem.trim(u8, typed, " \t"));
+    }
+
+    fn pickerUp(self: *UiDriver) void {
+        const dir = std.mem.sliceTo(&self.picker_dir, 0);
+        self.queuePickerList(std.fs.path.dirname(dir) orelse "/");
+    }
+
+    /// Import the selected row, or the typed path when nothing is selected.
+    /// A directory navigates instead of importing.
+    pub fn pickerActivate(self: *UiDriver) void {
+        if (self.picker_selected) |sel| {
+            if (sel < self.picker_count) {
+                const dir = std.mem.sliceTo(&self.picker_dir, 0);
+                const name = std.mem.sliceTo(&self.picker_names[sel], 0);
+                var path_buf: [picker_max_path]u8 = undefined;
+                const path = joinPath(&path_buf, dir, name) orelse return;
+                if (self.picker_is_dir[sel]) {
+                    self.queuePickerList(path);
+                } else {
+                    self.queueImportFile(path);
+                }
+                return;
+            }
+        }
+        self.pickerGo();
+    }
+
+    /// Queue a copy of `source` into the open folder: the same `import` op the
+    /// typed path used, so the picker adds no second write path.
+    pub fn queueImportFile(self: *UiDriver, source: []const u8) void {
+        var op: FileOp = .{ .import = .{
+            .source = @as([256:0]u8, @splat(0)),
+            .dest = @as([asset_scan.max_name:0]u8, @splat(0)),
+        } };
+        const sn = @min(source.len, op.import.source.len - 1);
+        @memcpy(op.import.source[0..sn], source[0..sn]);
+        const base = std.fs.path.basename(source);
+        const folder = self.currentFolder();
+        const dest = if (folder.len == 0)
+            std.fmt.bufPrint(op.import.dest[0 .. op.import.dest.len - 1], "{s}", .{base}) catch return
+        else
+            std.fmt.bufPrint(op.import.dest[0 .. op.import.dest.len - 1], "{s}/{s}", .{ folder, base }) catch return;
+        op.import.dest[dest.len] = 0;
+        self.pending_file_op = op;
+        self.closeImportPicker();
+        self.setNotice("import queued");
+    }
+
+    /// Draw the picker while it is open, and keep it centred in the window.
+    fn syncPicker(self: *UiDriver) void {
+        if (!self.picker_open) return;
+        var id_buf: [20:0]u8 = undefined;
+        var text_buf: [110:0]u8 = undefined;
+        for (0..picker_rows) |i| {
+            const id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "import_row_{d}", .{i}) catch continue;
+            id_buf[id.len] = 0;
+            const visible = i < self.picker_count;
+            self.view.setVisible(&id_buf, visible);
+            if (!visible) {
+                self.view.setClass(&id_buf, "selected", false);
+                continue;
+            }
+            const name = std.mem.sliceTo(&self.picker_names[i], 0);
+            const text = std.fmt.bufPrint(text_buf[0 .. text_buf.len - 1], "{s}{s}", .{
+                if (self.picker_is_dir[i]) "[dir] " else "      ", name,
+            }) catch name;
+            text_buf[text.len] = 0;
+            self.view.setText(&id_buf, &text_buf);
+            self.view.setClass(&id_buf, "selected", self.picker_selected == i);
+        }
+        self.view.setText("import_status", std.mem.sliceTo(&self.picker_status, 0));
+        self.view.setText("import_dir", std.mem.sliceTo(&self.picker_dir, 0));
+        const w: f32 = 560;
+        const h: f32 = 400;
+        self.px("import_picker", "left", @max((self.view_width - w) / 2, 0));
+        self.px("import_picker", "top", @max((self.view_height - h) / 2, 0));
+    }
+
+    pub fn browserFocusSearch(self: *UiDriver) void {
+        self.view.focus("browser_search");
+    }
+
+    pub fn browserUp(self: *UiDriver) void {
+        self.navigateUp();
+    }
+
+    /// After a rescan: adopt the new folder count, leave a folder that no
+    /// longer exists, and drop a selection whose file is gone.
+    pub fn browserRefreshed(self: *UiDriver, folder_count: usize) void {
+        self.folder_count = folder_count;
+        self.order_dirty = true;
+        const folder = std.mem.sliceTo(&self.current_folder, 0);
+        var still_there = folder.len == 0;
+        for (self.folders[0..@min(folder_count, self.folders.len)]) |row| {
+            if (std.mem.eql(u8, std.mem.sliceTo(&row, 0), folder)) still_there = true;
+        }
+        if (!still_there) self.navigateTo("");
+        if (self.asset_row) |row| {
+            if (row >= max_tiles or self.codeFileName(row).len == 0) self.asset_row = null;
+        }
+        if (self.selected_tile >= max_tiles or self.codeFileName(self.selected_tile).len == 0) {
+            self.selected_tile = 0;
+        }
+        self.closeFileMenu();
+    }
+
+    pub fn focusFolder(self: *UiDriver, path: []const u8) void {
+        for (self.folders[0..@min(self.folder_count, asset_scan.max_folders)], 0..) |folder, i| {
+            if (std.mem.eql(u8, std.mem.sliceTo(&folder, 0), path)) {
+                self.openFolder(i);
+                return;
+            }
+        }
+    }
+
+    /// `main` calls this after a directory was renamed: the paths it owns are
+    /// rewritten in place, so the open folder stays open (now under its new
+    /// name) and the breadcrumb, tree highlight and save path follow.
+    pub fn folderRenamed(self: *UiDriver, from: []const u8, to: []const u8) void {
+        var buf: [128]u8 = undefined;
+        const here = std.mem.sliceTo(&self.current_folder, 0);
+        if (asset_actions.remapPrefix(here, from, to, &buf)) |next| {
+            const n = @min(next.len, self.current_folder.len - 1);
+            @memcpy(self.current_folder[0..n], next[0..n]);
+            self.current_folder[n] = 0;
+        }
+        const cached = std.mem.sliceTo(&self.code_path, 0);
+        if (asset_actions.remapPrefix(cached, from, to, &buf)) |next| {
+            const n = @min(next.len, self.code_path.len - 1);
+            @memcpy(self.code_path[0..n], next[0..n]);
+            self.code_path[n] = 0;
+        }
+    }
+
+    /// `main` calls this after a successful rename, delete or import so the
+    /// panel never keeps a tab or a highlight pointing at a missing file.
+    pub fn fileDeleted(self: *UiDriver, slot: usize) void {
+        self.order_dirty = true;
+        var write: usize = 0;
+        for (self.tab_slots[0..self.tab_count]) |s| {
+            if (s == slot) continue;
+            self.tab_slots[write] = s;
+            write += 1;
+        }
+        self.tab_count = write;
+        self.tab_state = @splat(-1);
+        var closed: usize = 0;
+        for (self.closed_tabs[0..self.closed_count]) |s| {
+            if (s == slot) continue;
+            self.closed_tabs[closed] = s;
+            closed += 1;
+        }
+        self.closed_count = closed;
+        if (self.asset_row == slot) self.asset_row = null;
+        if (self.selected_tile != slot) return;
+        if (self.tab_count != 0) {
+            self.selected_tile = self.tab_slots[self.tab_count - 1];
+            self.openTile(self.selected_tile);
+            return;
+        }
+        // Nothing left to show: an empty pane, not the deleted file's text.
+        self.code_text.* = @splat(0);
+        self.code_source.* = @splat(0);
+        self.code_path = @splat(0);
+        self.editing_script = false;
+        self.syntax_errors = 0;
+        self.code_lines = 0;
+    }
+
+    /// Console/status feedback from the I/O side of a file action.
+    pub fn reportFile(self: *UiDriver, text: []const u8) void {
+        self.setNotice(text);
     }
 
     fn syncFiles(self: *UiDriver) void {
+        if (self.order_dirty) self.rebuildOrder();
         var tile_buf: [32:0]u8 = undefined;
         var name_buf: [32:0]u8 = undefined;
         var icon_buf: [32:0]u8 = undefined;
-        for (0..max_tiles) |i| {
-            const tile = std.fmt.bufPrint(tile_buf[0 .. tile_buf.len - 1], "file_row_{d}", .{i}) catch continue;
+        var meta_id_buf: [32:0]u8 = undefined;
+        const folder = std.mem.sliceTo(&self.current_folder, 0);
+        for (0..max_tiles) |row| {
+            const tile = std.fmt.bufPrint(tile_buf[0 .. tile_buf.len - 1], "file_row_{d}", .{row}) catch continue;
             tile_buf[tile.len] = 0;
-            const name = std.fmt.bufPrint(name_buf[0 .. name_buf.len - 1], "file_name_{d}", .{i}) catch continue;
+            const name = std.fmt.bufPrint(name_buf[0 .. name_buf.len - 1], "file_name_{d}", .{row}) catch continue;
             name_buf[name.len] = 0;
-            const icon = std.fmt.bufPrint(icon_buf[0 .. icon_buf.len - 1], "file_icon_{d}", .{i}) catch continue;
+            const icon = std.fmt.bufPrint(icon_buf[0 .. icon_buf.len - 1], "file_icon_{d}", .{row}) catch continue;
             icon_buf[icon.len] = 0;
-            const entry = std.mem.span(@as([*:0]const u8, @ptrCast(&self.file_names[i])));
-            const matches = switch (self.folder_filter) {
-                .all => true,
-                .scripts => std.mem.endsWith(u8, entry, ".lua"),
-                .scenes => std.mem.endsWith(u8, entry, ".zson"),
-                .prefabs => std.mem.indexOf(u8, entry, "prefab") != null,
+            const meta_id = std.fmt.bufPrint(meta_id_buf[0 .. meta_id_buf.len - 1], "file_meta_{d}", .{row}) catch continue;
+            meta_id_buf[meta_id.len] = 0;
+
+            // The row shows `order[row]`, not `file_names[row]`: sorting and
+            // filtering move the display, never the slots.
+            const shown = row < self.order_len;
+            self.view.setVisible(&tile_buf, shown);
+            if (!shown) {
+                self.view.setClass(&tile_buf, "selected", false);
+                continue;
+            }
+            const item = self.order[row];
+            const entry = self.entryPath(item);
+            if (entry.len == 0) {
+                self.view.setVisible(&tile_buf, false);
+                continue;
+            }
+            const kind: AssetKind = switch (item) {
+                .file => |slot| assetKindOf(self.pathAt(slot)),
+                .folder => .folder,
             };
-            self.view.setVisible(&tile_buf, entry.len != 0 and matches);
-            self.view.setText(&name_buf, std.mem.span(@as([*:0]const u8, @ptrCast(&self.file_names[i]))));
-            self.view.setText(&icon_buf, if (std.mem.endsWith(u8, entry, ".lua"))
-                "<img src=\"assets/icons/file.png\" class=\"tile-ico\"/>"
+            const meta: asset_scan.Meta = switch (item) {
+                .file => |slot| self.file_metas[slot],
+                .folder => .{},
+            };
+            self.view.setClass(&tile_buf, "list", self.list_view);
+
+            // The tile is 104 px wide: it shows the file's own name, and the
+            // breadcrumb above the grid says which folder these came from.
+            self.view.setText(&name_buf, std.fs.path.basename(entry));
+
+            // One icon per kind; RCSS tints them by class (see `.file-tile`).
+            self.view.setClass(&tile_buf, "kind-code", kind == .script);
+            self.view.setClass(&tile_buf, "kind-image", kind == .image);
+            self.view.setClass(&tile_buf, "kind-audio", kind == .audio);
+            self.view.setClass(&tile_buf, "kind-folder", kind == .folder);
+            var thumb_buf: [asset_scan.max_name + 96:0]u8 = undefined;
+            var icon_markup_buf: [96:0]u8 = undefined;
+            const icon_markup: []const u8 = if (kind == .image)
+                thumbnailMarkup(entry, meta, &thumb_buf)
             else
-                "<img src=\"assets/icons/folder.png\" class=\"tile-ico\"/>");
-            self.view.setClass(&tile_buf, "selected", i == self.selected_tile);
+                std.fmt.bufPrint(&icon_markup_buf, "<img src=\"{s}\" class=\"tile-ico\"/>", .{kindIcon(kind)}) catch "";
+            self.view.setText(&icon_buf, icon_markup);
+
+            // The list view's metadata column: kind, size and date, all from
+            // the boot capture. A folder has no size or date to report.
+            if (self.list_view) {
+                if (kind == .folder) {
+                    self.view.setText(&meta_id_buf, "Folder");
+                } else {
+                    var line_buf: [192:0]u8 = undefined;
+                    const line = listMetaMarkup(kind, meta, line_buf[0 .. line_buf.len - 1]);
+                    line_buf[line.len] = 0;
+                    self.view.setText(&meta_id_buf, &line_buf);
+                }
+            } else {
+                self.view.setText(&meta_id_buf, "");
+            }
+
+            const selected = switch (item) {
+                .file => |slot| blk: {
+                    const primary = self.asset_row orelse self.selected_tile;
+                    break :blk slot == primary or self.multi[slot];
+                },
+                .folder => |fi| self.folder_tile_selected == fi,
+            };
+            self.view.setClass(&tile_buf, "selected", selected);
         }
+        // An empty grid used to be a black void; say why it is empty.
+        const filtering = self.browser_filter != .all or
+            std.mem.sliceTo(&self.browser_search, 0).len != 0;
+        self.view.setVisible("project_empty", self.order_len == 0);
+        self.view.setText("project_empty", if (filtering)
+            "No assets match the search or filter."
+        else if (folder.len == 0)
+            "This folder is empty."
+        else
+            "This folder is empty. Open a subfolder from the tree.");
+    }
+
+    /// Whether one file belongs on the grid right now: it sits directly in the
+    /// open folder, passes the type filter, and matches the search text.
+    fn tileMatches(self: *const UiDriver, entry: []const u8) bool {
+        return browserMatches(
+            entry,
+            std.mem.sliceTo(&self.current_folder, 0),
+            self.browser_filter,
+            std.mem.sliceTo(&self.browser_search, 0),
+        );
+    }
+
+    fn pathAt(self: *const UiDriver, slot: usize) []const u8 {
+        return std.mem.sliceTo(&self.file_names[slot], 0);
+    }
+
+    /// The path of one grid entry, file or folder.
+    fn entryPath(self: *const UiDriver, entry: GridEntry) []const u8 {
+        return gridPath(entry, self.file_names, self.folders);
+    }
+
+    /// Recompute the display order: the visible slots, sorted by the active
+    /// key. Runs when something changed (folder, filter, search, sort, files),
+    /// never per frame.
+    fn rebuildOrder(self: *UiDriver) void {
+        self.order_len = buildOrder(
+            &self.order,
+            self.folders,
+            std.mem.sliceTo(&self.current_folder, 0),
+            self.file_names,
+            self.file_metas,
+            self.browser_filter,
+            std.mem.sliceTo(&self.browser_search, 0),
+            self.sort_key,
+            self.sort_desc,
+        );
+        self.order_dirty = false;
+    }
+
+    /// The grid row showing file `slot`, if it is visible.
+    fn rowOfFile(self: *UiDriver, slot: usize) ?usize {
+        if (self.order_dirty) self.rebuildOrder();
+        for (self.order[0..self.order_len], 0..) |item, row| switch (item) {
+            .file => |file_slot| if (file_slot == slot) return row,
+            .folder => {},
+        };
+        return null;
+    }
+
+    /// The grid row showing folder `fi`, if it is visible.
+    fn rowOfFolder(self: *UiDriver, fi: usize) ?usize {
+        if (self.order_dirty) self.rebuildOrder();
+        for (self.order[0..self.order_len], 0..) |item, row| switch (item) {
+            .folder => |folder| if (folder == fi) return row,
+            .file => {},
+        };
+        return null;
+    }
+
+    /// The row under `row`, resolving the display order.
+    fn entryAtRow(self: *UiDriver, row: usize) ?GridEntry {
+        if (self.order_dirty) self.rebuildOrder();
+        if (row >= self.order_len) return null;
+        return self.order[row];
+    }
+
+    /// One wheel step, in pixels: three folder rows or most of a tile.
+    const wheel_step = 60.0;
+
+    /// Clamp both offsets against their content and viewport, then write them
+    /// to the document only when they changed.
+    fn applyBrowserScroll(self: *UiDriver) void {
+        // Folder list: the PROJECT head row plus one row per folder.
+        const folder_content = @as(f32, @floatFromInt(self.folder_count + 1)) * 22.0;
+        self.folder_scroll = self.clampScroll(self.folder_scroll, "folder_tree", folder_content);
+
+        // Tile grid: the display order is already filtered, so its length is
+        // what the grid shows; wrap it into columns and measure the rows.
+        if (self.order_dirty) self.rebuildOrder();
+        const columns = if (self.list_view) 1 else self.gridColumns();
+        const rows = (self.order_len + columns - 1) / columns;
+        const row_h: f32 = if (self.list_view) 24.0 else self.tileRowHeight();
+        self.tile_scroll = self.clampScroll(
+            self.tile_scroll,
+            "tile_grid",
+            @as(f32, @floatFromInt(rows)) * row_h,
+        );
+
+        if (self.folder_scroll != self.folder_scroll_applied) {
+            self.folder_scroll_applied = self.folder_scroll;
+            self.view.setScrollTop("folder_tree", self.folder_scroll);
+        }
+        if (self.tile_scroll != self.tile_scroll_applied) {
+            self.tile_scroll_applied = self.tile_scroll;
+            self.view.setScrollTop("tile_grid", self.tile_scroll);
+        }
+    }
+
+    fn clampScroll(self: *UiDriver, value: f32, id: [*:0]const u8, content: f32) f32 {
+        const viewport: f32 = if (self.view.box(id)) |b| b.h else 0;
+        return std.math.clamp(value, 0, @max(content - viewport, 0));
     }
 
     fn fieldId(fi: usize, buf: *[24:0]u8) ?[*:0]const u8 {
@@ -1685,7 +5403,7 @@ pub const UiDriver = struct {
             self.view.setVisible("inspector_empty", true);
             for ([_][*:0]const u8{ "cb_transform", "cb_sprite", "cb_rb", "cb_col", "cb_script" }) |id|
                 self.view.setClass(id, "on", false);
-            self.view.setText("inspector_type", "Node2D");
+            self.view.setText("inspector_type", "Actor");
             self.view.setVisible("transform_section", false);
             self.view.setVisible("sprite_section", false);
             self.view.setVisible("physics_section", false);
@@ -1787,7 +5505,8 @@ pub const UiDriver = struct {
         self.syncTint(if (sp) |s| s else null);
         self.syncLightInspector(ent);
         self.view.setText("inspector_type", if (ed.world().has(ent, ecs.components.Camera2D))
-            "Camera2D" else if (has_rb) "RigidBody2D" else "Node2D");
+            "Camera2D"
+        else if (has_rb) "RigidBody2D" else "Actor");
         const bool_inputs = [_][*:0]const u8{ "insp_f9", "insp_f10", "insp_f11", "insp_f12" };
         const bool_buttons = [_][*:0]const u8{ "toggle_f9", "toggle_f10", "toggle_f11", "toggle_f12" };
         for (bool_inputs, 0..) |input, i| {
@@ -2038,6 +5757,8 @@ pub const UiDriver = struct {
             .radius => self.view.getValue("light_reach"),
             .cone => self.view.getValue("light_cone"),
             .direction => self.view.getValue("light_dir_deg"),
+            .elevation => self.view.getValue("light_elevation"),
+            .height => self.view.getValue("light_height"),
         } orelse return;
         const v = std.fmt.parseFloat(f32, raw) catch return;
         switch (field) {
@@ -2098,6 +5819,31 @@ pub const UiDriver = struct {
                     var n = l.*;
                     n.angle = rad;
                     self.ed.queueSet(e, ecs.components.Light2D, n);
+                }
+            },
+            .elevation => {
+                // Degrees in the inspector, the 0..1 dial in the component: the
+                // dial is what `.zson` and Lua already carry, and the label here
+                // is what an author thinks in. 90 is overhead, 0 the horizon.
+                const dial = std.math.clamp(v, 0, 90) / 90.0;
+                if (world.get(e, ecs.components.DirectionalLight2D)) |l| {
+                    var n = l.*;
+                    n.height = dial;
+                    self.ed.queueSet(e, ecs.components.DirectionalLight2D, n);
+                }
+            },
+            .height => {
+                // A lamp's height above the floor, in world units. 0 keeps the
+                // legacy rule (shadows to the edge of reach).
+                const z = @max(v, 0);
+                if (world.get(e, ecs.components.PointLight2D)) |l| {
+                    var n = l.*;
+                    n.height = z;
+                    self.ed.queueSet(e, ecs.components.PointLight2D, n);
+                } else if (world.get(e, ecs.components.SpotLight2D)) |l| {
+                    var n = l.*;
+                    n.height = z;
+                    self.ed.queueSet(e, ecs.components.SpotLight2D, n);
                 }
             },
         }
@@ -2176,6 +5922,11 @@ pub const UiDriver = struct {
         self.view.setVisible("row_light_radius", l.shape == .point or l.shape == .spot);
         self.view.setVisible("row_light_cone", l.shape == .spot);
         self.view.setVisible("row_light_dir", l.shape == .directional);
+        // A sun has an ELEVATION and a lamp has a HEIGHT; they are different
+        // quantities and showing one across both shapes is how a slider ends up
+        // doing nothing on half the lights.
+        self.view.setVisible("row_light_elevation", l.shape == .directional);
+        self.view.setVisible("row_light_height", l.shape == .point or l.shape == .spot);
 
         var buf: [32:0]u8 = undefined;
         // Energy is not in LightInfo; read it from the component per shape.
@@ -2199,6 +5950,18 @@ pub const UiDriver = struct {
         buf[dtext.len] = 0;
         self.view.setValue("light_dir_deg", &buf);
 
+        // Elevation: the dial is 0..1 of 90 degrees, so the inspector can speak
+        // in the unit a scene author uses without changing the wire format.
+        const dial: f32 = if (self.ed.world().get(ent, ecs.components.DirectionalLight2D)) |x| x.height else 0.5;
+        const etext2 = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{d:.0}", .{std.math.clamp(dial, 0, 1) * 90.0}) catch "45";
+        buf[etext2.len] = 0;
+        self.view.setValue("light_elevation", &buf);
+
+        const lamp_z: f32 = if (self.ed.world().get(ent, ecs.components.PointLight2D)) |x| x.height else if (self.ed.world().get(ent, ecs.components.SpotLight2D)) |x| x.height else 0;
+        const htext = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{d:.0}", .{lamp_z}) catch "0";
+        buf[htext.len] = 0;
+        self.view.setValue("light_height", &buf);
+
         const lc = l.color;
         const cr: u8 = @intFromFloat(std.math.clamp(lc[0], 0, 1) * 255.0 + 0.5);
         const cg: u8 = @intFromFloat(std.math.clamp(lc[1], 0, 1) * 255.0 + 0.5);
@@ -2218,7 +5981,7 @@ pub const UiDriver = struct {
         var text_buf: [280:0]u8 = undefined;
         var shown: usize = 0;
         for ([_][*:0]const u8{ "console_all", "console_info", "console_warn", "console_err" }, 0..) |id, i| {
-            const active = self.console_filter == @as(@TypeOf(self.console_filter), @enumFromInt(i));
+            const active = self.console_filter == @as(@TypeOf(self.console_filter), @fromBackingInt(@intCast(i)));
             self.view.setClass(id, "active", active);
         }
         for (0..max_logs) |i| {
@@ -2255,8 +6018,7 @@ pub const UiDriver = struct {
                 .success => "assets/icons/success.png",
                 .info, .debug => "assets/icons/info-circle.png",
             };
-            const with_icon = std.fmt.bufPrint(line_buf[0 .. line_buf.len - 1],
-                "<img src=\"{s}\" class=\"lvl\"/>{s}", .{ level_icon, std.mem.sliceTo(&text_buf, 0) }) catch "";
+            const with_icon = std.fmt.bufPrint(line_buf[0 .. line_buf.len - 1], "<img src=\"{s}\" class=\"lvl\"/>{s}", .{ level_icon, std.mem.sliceTo(&text_buf, 0) }) catch "";
             line_buf[with_icon.len] = 0;
             self.view.setText(&id_buf, &line_buf);
             self.view.setClass(&id_buf, "warn", entry.level == .warn);
@@ -2267,8 +6029,17 @@ pub const UiDriver = struct {
         const count = std.fmt.bufPrint(count_buf[0 .. count_buf.len - 1], "{d}/{d} entries", .{ shown, c.count }) catch "0 entries";
         count_buf[count.len] = 0;
         self.view.setText("console_count", &count_buf);
+        // Empty is a state with a reason: nothing logged yet, or the current
+        // filter hid everything.
+        const empty = shown == 0;
+        self.view.setVisible("console_empty", empty);
+        if (empty) {
+            self.view.setText("console_empty", if (c.count == 0)
+                "No output yet. Lua prints and engine logs appear here."
+            else
+                "No entries match this filter.");
+        }
     }
-
 
     /// Applies the hover and drag emphasis to one handle. The classes live in
     /// the RCSS; the geometry does not know what "hot" looks like.
@@ -2288,18 +6059,18 @@ pub const UiDriver = struct {
 
     fn syncGizmo(self: *UiDriver, geom: layout_rmlui.Geometry) void {
         const ids = [_][*:0]const u8{
-            "gizmo_glow",                    "gizmo_light_ring_shadow", "gizmo_light_ring",
-            "gizmo_light_line_a",            "gizmo_light_line_b",      "gizmo_light_dir",
-            "gizmo_light_head",              "gizmo_light_cone_a",      "gizmo_light_cone_b",
-            "gizmo_light_handle",            "gizmo_light_icon",
-            "gizmo_box_shadow", "gizmo_box", "gizmo_ring_shadow", "gizmo_ring",
-            "gizmo_leader",         "gizmo_knob", "gizmo_angle",      "gizmo_c",
-            "gizmo_nw",             "gizmo_ne",   "gizmo_se",         "gizmo_sw",
-            "gizmo_scale_n",        "gizmo_scale_e", "gizmo_scale_s", "gizmo_scale_w",
-            "gizmo_line_x_shadow",  "gizmo_line_y_shadow",
-            "gizmo_line_x",         "gizmo_line_y",
-            "gizmo_head_x_shadow",  "gizmo_head_y_shadow",
-            "gizmo_head_x",         "gizmo_head_y", "gizmo_readout",
+            "gizmo_glow",          "gizmo_light_ring_shadow", "gizmo_light_ring",
+            "gizmo_light_line_a",  "gizmo_light_line_b",      "gizmo_light_dir",
+            "gizmo_light_head",    "gizmo_light_cone_a",      "gizmo_light_cone_b",
+            "gizmo_light_handle",  "gizmo_light_icon",        "gizmo_box_shadow",
+            "gizmo_box",           "gizmo_ring_shadow",       "gizmo_ring",
+            "gizmo_leader",        "gizmo_knob",              "gizmo_angle",
+            "gizmo_c",             "gizmo_nw",                "gizmo_ne",
+            "gizmo_se",            "gizmo_sw",                "gizmo_scale_n",
+            "gizmo_scale_e",       "gizmo_scale_s",           "gizmo_scale_w",
+            "gizmo_line_x_shadow", "gizmo_line_y_shadow",     "gizmo_line_x",
+            "gizmo_line_y",        "gizmo_head_x_shadow",     "gizmo_head_y_shadow",
+            "gizmo_head_x",        "gizmo_head_y",            "gizmo_readout",
         };
         for (ids) |id| {
             self.view.setVisible(id, false);
@@ -2464,12 +6235,25 @@ pub const UiDriver = struct {
                     self.markGizmo("gizmo_light_handle", overlay, .light_radius);
                 },
                 .directional => {
-                    const tip_x = cx + @cos(a) * viewport_mod.light_dir_len;
-                    const tip_y = cy + @sin(a) * viewport_mod.light_dir_len;
+                    // The arrow is as long as the SHADOW a unit-tall caster
+                    // would throw: `1 / tan(elevation)`, clamped to something a
+                    // viewport can show. At 45 degrees it is the default length,
+                    // at sunset it runs to the edge, overhead it collapses — so
+                    // the dial has a visible consequence in the editor, not only
+                    // in the rendered frame.
+                    const elev = std.math.clamp(overlay.light_height, 0, 1) * (std.math.pi * 0.5);
+                    const dir_len = std.math.clamp(
+                        // `1/tan(45°)` is 1, so mid-day keeps the old arrow.
+                        viewport_mod.light_dir_len * (1.0 / @tan(@max(elev, std.math.degreesToRadians(4)))),
+                        18.0,
+                        150.0,
+                    );
+                    const tip_x = cx + @cos(a) * dir_len;
+                    const tip_y = cy + @sin(a) * dir_len;
                     self.view.setVisible("gizmo_light_dir", true);
                     self.px("gizmo_light_dir", "left", cx);
                     self.px("gizmo_light_dir", "top", cy - 1);
-                    self.px("gizmo_light_dir", "width", viewport_mod.light_dir_len - 10);
+                    self.px("gizmo_light_dir", "width", dir_len - 10);
                     self.setRotate("gizmo_light_dir", a * 180.0 / std.math.pi);
                     self.markGizmo("gizmo_light_dir", overlay, .light_dir);
                     self.view.setVisible("gizmo_light_head", true);
@@ -2759,36 +6543,54 @@ pub const UiDriver = struct {
         return 0;
     }
 
-    /// Highlight the goto line and the error line in the already-escaped,
-    /// syntax-coloured markup. Only the class attribute of each line changes.
+    /// Highlight the current line and the error line inside the visible window.
+    /// The pane is a fixed-height grid with no scrollbar: `code_scroll` is the
+    /// top line, moved by the wheel or by a Go To / outline jump.
     fn renderHighlighted(self: *UiDriver) void {
         const src = std.mem.sliceTo(self.code_text[0..], 0);
         const needle_text = "<div class=\"code-line\">";
+        var starts: [512]usize = undefined;
+        var count: usize = 0;
+        var scan: usize = 0;
+        while (std.mem.indexOfPos(u8, src, scan, needle_text)) |at| {
+            if (count == starts.len) break;
+            starts[count] = at;
+            count += 1;
+            scan = at + needle_text.len;
+        }
+        if (count == 0) {
+            self.code_lines = 0;
+            self.code_scroll = 0;
+            self.view.setText("code_pane", src);
+            return;
+        }
+        // Only the rows that fit between the first line and the footer are
+        // emitted; the rest of the file lives in `code_text`, off-screen.
+        const window = self.codeWindowRows();
+        const max_first = if (count > window) count - window else 0;
+        const first = @min(self.code_scroll, max_first);
+        self.code_scroll = first;
+        self.code_lines = count;
+        const last = @min(first + window, count);
         var out: usize = 0;
-        var pos: usize = 0;
-        var line: usize = 1;
-        while (std.mem.indexOfPos(u8, src, pos, needle_text)) |at| {
-            const chunk = src[pos..at];
-            if (out + chunk.len + 40 >= self.code_view_buf.len) return;
-            @memcpy(self.code_view_buf[out .. out + chunk.len], chunk);
-            out += chunk.len;
-            const cls: []const u8 = if (line == self.goto_line and line == self.error_line)
+        for (first..last) |idx| {
+            const chunk = src[starts[idx]..(if (idx + 1 < count) starts[idx + 1] else src.len)];
+            const line_no = idx + 1;
+            const cls: []const u8 = if (line_no == self.goto_line and line_no == self.error_line)
                 "<div class=\"code-line hl err\">"
-            else if (line == self.goto_line)
+            else if (line_no == self.goto_line)
                 "<div class=\"code-line hl\">"
-            else if (line == self.error_line)
+            else if (line_no == self.error_line)
                 "<div class=\"code-line err\">"
             else
                 needle_text;
-            @memcpy(self.code_view_buf[out .. out + cls.len], cls);
+            if (out + cls.len + chunk.len >= self.code_view_buf.len) break;
+            @memcpy(self.code_view_buf[out..][0..cls.len], cls);
             out += cls.len;
-            pos = at + needle_text.len;
-            line += 1;
+            const body = chunk[needle_text.len..];
+            @memcpy(self.code_view_buf[out..][0..body.len], body);
+            out += body.len;
         }
-        const tail = src[pos..];
-        if (out + tail.len + 1 >= self.code_view_buf.len) return;
-        @memcpy(self.code_view_buf[out .. out + tail.len], tail);
-        out += tail.len;
         self.code_view_buf[out] = 0;
         self.view.setText("code_pane", &self.code_view_buf);
     }
@@ -2805,10 +6607,12 @@ pub const UiDriver = struct {
             .rotate => "Rotate",
             .scale => "Scale",
         };
+        self.view.setText("viewport_crumb", self.ed.scenePath());
         const space: []const u8 = if (self.local_space) "Local" else "Global";
         var buf: [64:0]u8 = undefined;
         const text = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s} · {s}{s}", .{
-            mode, space, if (vp.snap) " · Snap" else "",
+            mode, space,
+            if (vp.snap) " · Snap" else "",
         }) catch "Viewport";
         buf[text.len] = 0;
         self.view.setText("vp_mode_hud", &buf);
@@ -2825,25 +6629,38 @@ pub const UiDriver = struct {
         const ed = self.ed;
         const gpu_ms: f64 = @as(f64, @floatFromInt(ed.frame_gpu_ns)) / 1_000_000.0;
         var buf: [192:0]u8 = undefined;
-        const text = std.fmt.bufPrint(buf[0 .. buf.len - 1],
-            "actors {d} / sel {d} / {d:.1} ms / grid {s} / snap {s}",
-            .{ ed.world().entityCount(), ed.selectedCount(), gpu_ms,
-               if (ed.viewport.show_grid) "on" else "off",
-               if (ed.viewport.snap) "on" else "off" }) catch "viewport";
+        const par = script.parallel_behaviors.last_report;
+        const text = if (script.parallel_behaviors.host_active)
+            std.fmt.bufPrint(buf[0 .. buf.len - 1], "actors {d}  ·  sel {d}  ·  {d:.1} ms  ·  grid {s}  ·  snap {s}  ·  MT w{d} {d:.2}ms", .{
+                ed.world().entityCount(), ed.selectedCount(), gpu_ms,
+                if (ed.viewport.show_grid) "on" else "off", if (ed.viewport.snap) "on" else "off",
+                par.workers, @as(f64, @floatFromInt(par.ns)) / 1_000_000.0,
+            }) catch "viewport"
+        else
+            std.fmt.bufPrint(buf[0 .. buf.len - 1], "actors {d}  ·  sel {d}  ·  {d:.1} ms  ·  grid {s}  ·  snap {s}", .{ ed.world().entityCount(), ed.selectedCount(), gpu_ms, if (ed.viewport.show_grid) "on" else "off", if (ed.viewport.snap) "on" else "off" }) catch "viewport";
         buf[text.len] = 0;
         self.view.setText("viewport_stats", &buf);
     }
 
     fn syncGame(self: *UiDriver) void {
         const res = self.ed.viewport.game_resolution;
-        var buf: [128:0]u8 = undefined;
-        const head = std.fmt.bufPrint(buf[0 .. buf.len - 1], "GAME  |  {d} x {d}", .{ res.x, res.y }) catch "GAME";
+        var buf: [160:0]u8 = undefined;
+        const head = std.fmt.bufPrint(buf[0 .. buf.len - 1], "GAME · {d} x {d}", .{ res.x, res.y }) catch "GAME";
         buf[head.len] = 0;
         self.view.setText("game_head", &buf);
+        self.view.setClass("game_head", "playing", self.ed.play == .playing);
+        self.view.setClass("game_head", "halted", self.ed.play == .paused);
         const gpu_ms: f64 = @as(f64, @floatFromInt(self.ed.frame_gpu_ns)) / 1_000_000.0;
-        const info = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}  |  {d} actors  |  GPU {d:.2} ms", .{
-            @tagName(self.ed.play), self.ed.world().entityCount(), gpu_ms,
-        }) catch "stopped";
+        const par = script.parallel_behaviors.last_report;
+        const info = if (script.parallel_behaviors.host_active)
+            std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s} · {d} actors · GPU {d:.2} ms · MT w{d} {d:.2}ms", .{
+                @tagName(self.ed.play), self.ed.world().entityCount(), gpu_ms,
+                par.workers, @as(f64, @floatFromInt(par.ns)) / 1_000_000.0,
+            }) catch "stopped"
+        else
+            std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s} · {d} actors · GPU {d:.2} ms", .{
+                @tagName(self.ed.play), self.ed.world().entityCount(), gpu_ms,
+            }) catch "stopped";
         buf[info.len] = 0;
         self.view.setText("game_info", &buf);
     }
@@ -2860,6 +6677,10 @@ pub const UiDriver = struct {
             break :blk "Entity";
         } else "none";
         const path = ed.scenePath();
+        const lua_parallel = script.parallel_behaviors.last_report;
+        const lua_parallel_active = script.parallel_behaviors.host_active;
+        const cfg_parallel = if (ed.project_config) |c| c.scripts.parallel else false;
+        const cfg_workers: i32 = if (ed.project_config) |c| c.scripts.parallel_workers else 4;
         const entries = [_]struct { key: []const u8, value: []const u8 }{
             .{ .key = "workspace", .value = @tagName(ed.workspace) },
             .{ .key = "play state", .value = @tagName(ed.play) },
@@ -2872,7 +6693,15 @@ pub const UiDriver = struct {
             .{ .key = "gpu frame", .value = std.fmt.bufPrint(vals[8][0..63], "{d:.3} ms", .{@as(f64, @floatFromInt(ed.frame_gpu_ns)) / 1_000_000.0}) catch "-" },
             .{ .key = "console entries", .value = std.fmt.bufPrint(vals[9][0..63], "{d}", .{ed.console.count}) catch "0" },
             .{ .key = "cursor", .value = std.fmt.bufPrint(vals[10][0..63], "{d:.1}, {d:.1}", .{ ed.viewport.cursor_world.x, ed.viewport.cursor_world.y }) catch "-" },
-            .{ .key = "input owner", .value = if (self.pointer_over_ui) "UI" else "Scene" },
+            .{ .key = "input / lua threads", .value = std.fmt.bufPrint(vals[11][0..63], "{s}/{s} cfg:{s}/{d} w{d} j{d} {d:.2}ms", .{
+                if (self.pointer_over_ui) "UI" else "Scene",
+                if (lua_parallel_active) "run" else "off",
+                if (cfg_parallel) "on" else "off",
+                cfg_workers,
+                lua_parallel.workers,
+                lua_parallel.jobs,
+                @as(f64, @floatFromInt(lua_parallel.ns)) / 1_000_000.0,
+            }) catch if (self.pointer_over_ui) "UI" else "Scene" },
             .{ .key = "breakpoint", .value = if (self.breakpoint != null) "armed" else "none" },
         };
         // A source-line breakpoint hit supersedes the generic rows with the
@@ -2927,42 +6756,217 @@ pub const UiDriver = struct {
         for (entries, 0..) |entry, i| {
             const text = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "debug_row_{d}", .{i}) catch continue;
             id_buf[text.len] = 0;
-            var line: [200:0]u8 = undefined;
-            const composed = std.fmt.bufPrint(line[0 .. line.len - 1], "{s}:  {s}", .{ entry.key, entry.value }) catch continue;
+            var line: [280:0]u8 = undefined;
+            // Two-tone row: the key stays muted so the values line up and scan
+            // as a column instead of one long string.
+            const composed = std.fmt.bufPrint(line[0 .. line.len - 1], "<span class=\"k\">{s}</span><span class=\"v\">{s}</span>", .{ entry.key, entry.value }) catch continue;
             line[composed.len] = 0;
             self.view.setText(&id_buf, &line);
         }
+
+        self.view.setClass("dbg_parallel", "active", cfg_parallel);
+    }
+
+    /// Move the code view to a source line: highlight it, scroll the window
+    /// there and mirror the line in the toolbar field. Shared by Go To and by
+    /// clicking a row in the outline.
+    fn jumpCodeLine(self: *UiDriver, line: usize) void {
+        if (line == 0) return;
+        self.goto_line = line;
+        // Keep two lines of context above the target, like a symbol jump.
+        self.code_scroll = if (line > 3) line - 3 else 0;
+        var buf: [24:0]u8 = undefined;
+        const text = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{d}", .{line}) catch return;
+        buf[text.len] = 0;
+        self.view.setValue("goto_line", &buf);
+        self.renderHighlighted();
+    }
+
+    /// The buffer the find/replace tools read: the edited text while Edit mode
+    /// holds the pane, the saved source otherwise. Reading the wrong one made
+    /// find miss edits that were not saved yet.
+    fn activeSource(self: *UiDriver) []const u8 {
+        return if (self.editing_script)
+            std.mem.sliceTo(&self.script_edit, 0)
+        else
+            std.mem.sliceTo(self.code_source, 0);
+    }
+
+    fn lineStartOffset(_: *UiDriver, source: []const u8, line: usize) usize {
+        if (line <= 1) return 0;
+        var at: usize = 0;
+        var n: usize = 1;
+        while (n < line) : (n += 1) {
+            const nl = std.mem.indexOfScalarPos(u8, source, at, '\n') orelse return at;
+            at = nl + 1;
+        }
+        return at;
+    }
+
+    /// Offset of the next occurrence, resuming after the previous hit and
+    /// wrapping at the end of the file. A different query restarts from the
+    /// caret line, so typing a new needle searches from where you are.
+    fn nextMatch(self: *UiDriver, query: []const u8, source: []const u8) ?usize {
+        if (query.len == 0 or source.len == 0) return null;
+        if (!std.mem.eql(u8, query, std.mem.sliceTo(&self.find_query, 0))) {
+            const n = @min(query.len, self.find_query.len - 1);
+            @memcpy(self.find_query[0..n], query[0..n]);
+            self.find_query[n] = 0;
+            self.find_at = self.lineStartOffset(source, self.goto_line);
+        }
+        const from = @min(self.find_at, source.len);
+        var hit = std.mem.indexOfPos(u8, source, from, query);
+        if (hit == null and from != 0) hit = std.mem.indexOfPos(u8, source, 0, query);
+        const at = hit orelse {
+            self.find_at = 0;
+            return null;
+        };
+        self.find_at = at + query.len;
+        return at;
+    }
+
+    /// Find next, with wrap and a match counter. The pane scrolls to the hit
+    /// through `jumpCodeLine`, so a match near the end of a long script is
+    /// actually visible instead of merely highlighted off-screen.
+    fn findNext(self: *UiDriver) void {
+        // No trimming: a leading space is a real part of a code search.
+        const query = self.view.getValue("code_find") orelse "";
+        if (query.len == 0) {
+            self.setNotice("code: enter a search string");
+            return;
+        }
+        const source = self.activeSource();
+        const at = self.nextMatch(query, source) orelse {
+            self.setNotice("code: no match");
+            return;
+        };
+        const line = lineOf(source, at);
+        self.jumpCodeLine(line);
+        var total: usize = 0;
+        var index: usize = 0;
+        var scan: usize = 0;
+        while (std.mem.indexOfPos(u8, source, scan, query)) |m| {
+            total += 1;
+            if (m == at) index = total;
+            scan = m + 1;
+            if (total >= 999) break;
+        }
+        var buf: [96:0]u8 = undefined;
+        const text = std.fmt.bufPrint(buf[0 .. buf.len - 1], "code: match {d}/{d} · Ln {d}", .{ index, total, line }) catch "code: match found";
+        buf[text.len] = 0;
+        self.setNotice(&buf);
+    }
+
+    /// Replace the next match inside the editor buffer. Text is only rewritten
+    /// in Edit mode: the read-only pane shows the file, and silently changing
+    /// it from a search box would be a save the user never asked for.
+    fn replaceNext(self: *UiDriver) void {
+        const query = self.view.getValue("code_find") orelse "";
+        const replacement = self.view.getValue("code_replace") orelse "";
+        if (!self.editing_script) {
+            self.setNotice("code: Edit mode replaces text");
+            return;
+        }
+        if (query.len == 0) {
+            self.setNotice("code: enter a search string");
+            return;
+        }
+        const edited = std.mem.sliceTo(&self.script_edit, 0);
+        const at = self.nextMatch(query, edited) orelse {
+            self.setNotice("code: no match to replace");
+            return;
+        };
+        const tail_pos = at + query.len;
+        const tail_len = edited.len - tail_pos;
+        const new_len = edited.len - query.len + replacement.len;
+        if (new_len >= self.script_edit.len) {
+            self.setNotice("code: replacement too large");
+            return;
+        }
+        // The tail is copied out first: source and destination overlap.
+        var tail_buf: [16384:0]u8 = @splat(0);
+        @memcpy(tail_buf[0..tail_len], edited[tail_pos..]);
+        @memcpy(self.script_edit[at..][0..replacement.len], replacement);
+        @memcpy(self.script_edit[at + replacement.len ..][0..tail_len], tail_buf[0..tail_len]);
+        self.script_edit[new_len] = 0;
+        self.view.setValue("code_editor", &self.script_edit);
+        self.jumpCodeLine(lineOf(self.script_edit[0..new_len], at));
+        self.setNotice("code: replaced 1 occurrence");
+    }
+
+    /// The scroll rail beside the pane: a track and a thumb proportional to the
+    /// file, so "there is more code" is visible instead of only discoverable by
+    /// rolling the wheel. Styles are written only when a value changes.
+    fn syncCodeScrollbar(self: *UiDriver) void {
+        const lines = self.code_lines;
+        const rows = self.codeWindowRows();
+        const shown = self.ed.workspace == .script and !self.editing_script and
+            lines > rows and self.code_rect.h > 0;
+        var left: f32 = 0;
+        var top: f32 = 0;
+        var height: f32 = 0;
+        var thumb_top: f32 = 0;
+        var thumb_h: f32 = 0;
+        if (shown) {
+            left = self.code_rect.x + self.code_rect.w - 10;
+            top = self.code_rect.y + code_rows_inset;
+            height = @max(self.code_rect.h - code_rows_inset - code_footer_h - code_rows_gap, 24);
+            const ratio: f32 = @as(f32, @floatFromInt(rows)) / @as(f32, @floatFromInt(lines));
+            thumb_h = @max(height * ratio, 28);
+            const max_first: f32 = @floatFromInt(lines - rows);
+            if (max_first > 0) {
+                const travel = height - thumb_h;
+                thumb_top = top + travel * (@as(f32, @floatFromInt(self.code_scroll)) / max_first);
+            }
+        }
+        const state = [7]f32{ @floatFromInt(@intFromBool(shown)), left, top, height, thumb_top, thumb_h, 0 };
+        if (std.mem.eql(f32, &self.rail_state, &state)) return;
+        self.rail_state = state;
+        self.view.setVisible("code_scroll_track", shown);
+        self.view.setVisible("code_scroll_thumb", shown);
+        if (!shown) return;
+        self.px("code_scroll_track", "left", left);
+        self.px("code_scroll_track", "top", top);
+        self.px("code_scroll_track", "height", height);
+        self.px("code_scroll_thumb", "left", left);
+        self.px("code_scroll_thumb", "top", thumb_top);
+        self.px("code_scroll_thumb", "height", thumb_h);
     }
 
     fn syncOutline(self: *UiDriver) void {
-        var buf: [96:0]u8 = undefined;
+        var buf: [160:0]u8 = undefined;
         var id_buf: [28:0]u8 = undefined;
         var slot: usize = 0;
-        var i: usize = 0;
+        var at: usize = 0;
         const source = std.mem.sliceTo(self.code_source, 0);
-        while (i + 8 < source.len and slot < 8) {
-            const at = std.mem.indexOfPos(u8, source, i, "function") orelse break;
-            var p = at + "function".len;
-            while (p < source.len and (source[p] == ' ' or source[p] == '\t')) p += 1;
-            const start = p;
-            while (p < source.len and (std.ascii.isAlphanumeric(source[p]) or source[p] == '_' or source[p] == ':' or source[p] == '.')) p += 1;
-            if (p > start) {
-                const text = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "outline_row_{d}", .{slot}) catch break;
-                id_buf[text.len] = 0;
-                const name = source[start..p];
-                const n = @min(name.len, buf.len - 1);
-                @memcpy(buf[0..n], name[0..n]);
-                buf[n] = 0;
-                self.view.setText(&id_buf, &buf);
-                self.view.setVisible(&id_buf, true);
-                slot += 1;
-            }
-            i = @max(p, at + 8);
+        while (slot < 8) {
+            const hit = findLuaFunction(source, at) orelse break;
+            at = hit.next;
+            const text = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "outline_row_{d}", .{slot}) catch break;
+            id_buf[text.len] = 0;
+            // The dot is the component colour in the Details language; the
+            // name stays one tone so the list scans as a column.
+            const composed = std.fmt.bufPrint(buf[0 .. buf.len - 1], "<span class=\"ol-dot\"></span>{s}", .{hit.name}) catch break;
+            buf[composed.len] = 0;
+            self.view.setText(&id_buf, &buf);
+            self.view.setVisible(&id_buf, true);
+            // The row for the line the editor is on stays lit, like the active
+            // item in a real symbol list.
+            self.view.setClass(&id_buf, "active", hit.line == self.goto_line);
+            self.outline_lines[slot] = hit.line;
+            slot += 1;
         }
+        var count_buf: [24:0]u8 = undefined;
+        const count_text = std.fmt.bufPrint(count_buf[0 .. count_buf.len - 1], "{d}", .{slot}) catch "0";
+        count_buf[count_text.len] = 0;
+        self.view.setText("outline_count", &count_buf);
+        self.view.setVisible("outline_empty", slot == 0);
         while (slot < 8) : (slot += 1) {
             const text = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "outline_row_{d}", .{slot}) catch continue;
             id_buf[text.len] = 0;
             self.view.setVisible(&id_buf, false);
+            self.view.setClass(&id_buf, "active", false);
+            self.outline_lines[slot] = 0;
         }
     }
 
@@ -3012,57 +7016,75 @@ pub const UiDriver = struct {
         if (!std.mem.eql(u8, current_search, std.mem.span(@as([*:0]const u8, @ptrCast(&self.last_search))))) {
             self.last_search = self.search;
         }
-        self.syncHierarchy();
-        self.syncFiles();
-        self.syncInspector();
-        self.syncConsole();
-        self.syncGizmo(geom);
+        // Only the panel the user can actually see is re-derived. Previously a
+        // frame wrote all 64 outliner rows, 24 file tiles, the console and the
+        // whole inspector even with the dock on "Project" — hundreds of DOM
+        // calls per frame for pixels nobody was looking at. A panel that comes
+        // back into view is synced on that frame (the condition turns true).
+        const hierarchy_visible = self.floating_hierarchy or self.left_tab == .hierarchy;
+        const inspector_visible = self.floating_inspector or self.left_tab == .inspector;
+        if (hierarchy_visible) self.syncHierarchy();
+        if (inspector_visible) self.syncInspector();
+        if (self.dock == .project) self.syncFiles();
+        if (self.dock == .console) self.syncConsole();
+        if (self.ed.workspace == .scene) self.syncGizmo(geom);
 
         self.view.setVisible("dock_path", self.dock == .project);
+        // Crash recovery is a menu entry only while there is something to
+        // recover (or discard): a permanent pair of dead buttons is noise.
+        self.view.setVisible("act_recover_autosave", self.ed.autosave_recoverable);
+        self.view.setVisible("act_discard_autosave", self.ed.autosave_recoverable);
         self.view.setVisible("project_view", self.dock == .project);
         self.view.setVisible("console_view", self.dock == .console);
         self.view.setVisible("debug_view", self.dock == .debug);
         self.view.setClass("dock_project", "active", self.dock == .project);
         self.view.setClass("dock_console", "active", self.dock == .console);
         self.view.setClass("dock_debug", "active", self.dock == .debug);
-        self.view.setClass("folder_scripts", "selected", self.folder_filter == .scripts);
-        self.view.setClass("folder_scenes", "selected", self.folder_filter == .scenes);
-        self.view.setClass("folder_prefabs", "selected", self.folder_filter == .prefabs);
-        self.view.setText("dock_folder", switch (self.folder_filter) {
-            .all => "assets",
-            .scripts => "scripts",
-            .scenes => "scenes",
-            .prefabs => "prefabs",
-        });
+        // The tile menu and its prompt belong to the Project dock; leaving the
+        // dock must not leave a floating panel over Console or Debug.
+        if (self.dock != .project) {
+            self.closeFileMenu();
+            self.closeFilePrompt();
+            self.closePreview();
+        }
+        if (self.dock == .project) {
+            self.syncFolderTree();
+            self.syncBreadcrumb();
+            self.syncDetails();
+        }
+        self.syncPicker();
+        self.syncPreview();
         self.view.setVisible("code_pane", self.ed.workspace == .script and !self.editing_script);
         const script_ws = self.ed.workspace == .script;
+        self.view.setVisible("code_tabs", script_ws);
         self.view.setVisible("code_edit", script_ws);
         self.view.setVisible("code_save", script_ws);
         self.view.setVisible("code_reload", script_ws);
         self.view.setVisible("code_editor", self.ed.workspace == .script and self.editing_script);
         self.view.setVisible("code_footer", self.ed.workspace == .script and !self.editing_script);
-        self.view.setVisible("code_diag", script_ws and !self.editing_script);
+        // The diagnostic banner is an error surface, not a second status bar:
+        // the footer already carries the error count, and a permanent 22 px
+        // band stole the last row of source for a green "all good" line.
+        self.view.setVisible("code_diag", false);
         self.view.setVisible("code_goto", script_ws);
         self.view.setVisible("goto_line", script_ws);
         self.view.setVisible("code_find", script_ws);
         self.view.setVisible("code_find_next", script_ws);
         self.view.setVisible("code_replace", script_ws);
         self.view.setVisible("code_replace_one", script_ws);
-        const dirty = self.pending_script_write or
-            (self.editing_script and !std.mem.eql(u8,
-                std.mem.sliceTo(&self.script_edit, 0), std.mem.sliceTo(self.code_source, 0)));
+        const dirty = self.scriptDirty();
         self.view.setText("code_dirty", if (dirty) "*" else "");
         if (script_ws and !self.editing_script) {
             if (script.debug.checkSyntax(std.mem.sliceTo(self.code_source, 0))) |err| {
                 self.syntax_errors = 1;
                 self.error_line = parseErrorLine(err);
-                self.view.setText("code_diag", err);
+                self.view.setText("code_diag_text", err);
                 self.view.setClass("code_diag", "error", true);
+                self.view.setVisible("code_diag", true);
             } else {
                 self.syntax_errors = 0;
                 self.error_line = 0;
-                self.view.setText("code_diag", "Lua: no syntax issues");
-                self.view.setClass("code_diag", "error", false);
+                self.view.setVisible("code_diag", false);
             }
             self.renderHighlighted();
         }
@@ -3077,9 +7099,17 @@ pub const UiDriver = struct {
                 (if (p.path.len != 0) p.path else std.mem.sliceTo(self.code_path[0..], 0))
             else
                 std.mem.sliceTo(self.code_path[0..], 0);
+            // The pane has no scrollbar, so the footer says where the window
+            // sits: `12-22/140` while scrolled, `140 lines` when all fit.
             var footer_buf: [160:0]u8 = undefined;
-            const footer = std.fmt.bufPrint(footer_buf[0 .. footer_buf.len - 1],
-                "Lua  |  {d} lines  |  Ln {d}  |  {d} errors  |  {s}", .{ lines, self.goto_line, self.syntax_errors, shown_path }) catch "Lua";
+            const rows = self.codeWindowRows();
+            const shown = @min(rows, lines -| self.code_scroll);
+            const footer = if (lines > rows)
+                std.fmt.bufPrint(footer_buf[0 .. footer_buf.len - 1], "Lua · {d}-{d}/{d} · Ln {d} · {d} errors · {s}", .{
+                    self.code_scroll + 1, self.code_scroll + shown, lines, self.goto_line, self.syntax_errors, shown_path,
+                }) catch "Lua"
+            else
+                std.fmt.bufPrint(footer_buf[0 .. footer_buf.len - 1], "Lua · {d} lines · Ln {d} · {d} errors · {s}", .{ lines, self.goto_line, self.syntax_errors, shown_path }) catch "Lua";
             footer_buf[footer.len] = 0;
             self.view.setText("code_footer", &footer_buf);
         }
@@ -3105,9 +7135,13 @@ pub const UiDriver = struct {
             self.view.setVisible("physics_section", false);
             self.view.setVisible("light_section", false);
         }
-        self.syncGame();
-        self.syncDebug();
-        self.syncOutline();
+        if (self.ed.workspace == .game) self.syncGame();
+        if (self.dock == .debug) self.syncDebug();
+        if (script_mode) self.syncOutline();
+        if (script_mode and self.tab_count == 0) self.seedTabs();
+        self.syncTabs();
+        self.syncPalette();
+        self.syncCodeScrollbar();
 
         self.view.setClass("tab_scene", "active", self.ed.workspace == .scene);
         self.view.setClass("tab_game", "active", self.ed.workspace == .game);
@@ -3133,7 +7167,7 @@ pub const UiDriver = struct {
         self.view.setText("tool_layout", &self.style_buf);
 
         for (menu_ids, 0..) |id, i| {
-            const open = self.menu_open != null and self.menu_open.? == @as(Menu, @enumFromInt(i));
+            const open = self.menu_open != null and self.menu_open.? == @as(Menu, @fromBackingInt(@intCast(i)));
             self.view.setVisible(id, open);
             // display:none alone leaves absolutely positioned menu items
             // hit-testable in RmlUI, so a closed menu silently stole clicks
@@ -3149,12 +7183,20 @@ pub const UiDriver = struct {
         self.view.setText("script_path", &path_buf);
 
         const cursor = vp.cursor_world;
-        const status = std.fmt.bufPrint(self.status_buf[0 .. self.status_buf.len - 1],
-            "{s}  |  {d} actors  |  {d} selected  |  {s}  |  {s}  |  X {d:.1} Y {d:.1}  |  {s}",
-            .{
+        const par = script.parallel_behaviors.last_report;
+        const par_on = script.parallel_behaviors.host_active;
+        const status = if (par_on)
+            std.fmt.bufPrint(self.status_buf[0 .. self.status_buf.len - 1], "{s} | {d} actors | {d} sel | {s} | MT w{d} j{d} {d:.2}ms | X {d:.1} Y {d:.1}", .{
                 @tagName(self.ed.workspace), self.ed.world().entityCount(), self.ed.selectedCount(),
-                @tagName(self.ed.play), @tagName(self.preset), cursor.x, cursor.y,
-                if (self.pointer_over_ui) "UI" else "Scene",
+                @tagName(self.ed.play),      par.workers,                       par.jobs,
+                @as(f64, @floatFromInt(par.ns)) / 1_000_000.0,
+                cursor.x,                    cursor.y,
+            }) catch "ready"
+        else
+            std.fmt.bufPrint(self.status_buf[0 .. self.status_buf.len - 1], "{s}  |  {d} actors  |  {d} selected  |  {s}  |  {s}  |  X {d:.1} Y {d:.1}  |  {s}", .{
+                @tagName(self.ed.workspace), self.ed.world().entityCount(),               self.ed.selectedCount(),
+                @tagName(self.ed.play),      @tagName(self.preset),                       cursor.x,
+                cursor.y,                    if (self.pointer_over_ui) "UI" else "Scene",
             }) catch "ready";
         self.status_buf[status.len] = 0;
         if (self.notice_frames != 0) {
@@ -3164,3 +7206,346 @@ pub const UiDriver = struct {
         }
     }
 };
+
+// ── Tests ────────────────────────────────────────────────────────────────────
+
+const testing = std.testing;
+
+test "the browser shows one folder, one type and one query at a time" {
+    // Direct children of the open folder only.
+    try testing.expect(browserMatches("scripts/player.lua", "scripts", .all, ""));
+    try testing.expect(!browserMatches("scripts/globals/flow.lua", "scripts", .all, ""));
+    // The type filter reads the same classification the tile icon does.
+    try testing.expect(browserMatches("assets/hero.png", "assets", .image, ""));
+    try testing.expect(!browserMatches("assets/hero.png", "assets", .code, ""));
+    try testing.expect(browserMatches("scripts/player.lua", "scripts", .code, ""));
+    try testing.expect(browserMatches("game.zson", "", .scene, ""));
+    try testing.expect(browserMatches("audio/jump.wav", "audio", .audio, ""));
+    // The query is a case-insensitive substring of the whole path.
+    try testing.expect(browserMatches("scripts/PlayerHero.lua", "scripts", .all, "hero"));
+    try testing.expect(!browserMatches("scripts/player.lua", "scripts", .all, "enemy"));
+    // Empty query matches everything that passed the other two rules.
+    try testing.expect(browserMatches("scripts/player.lua", "scripts", .all, ""));
+}
+
+test "a kind is classified by extension and location" {
+    try testing.expectEqual(AssetKind.script, assetKindOf("a/b.lua"));
+    try testing.expectEqual(AssetKind.scene, assetKindOf("levels/one.zson"));
+    try testing.expectEqual(AssetKind.prefab, assetKindOf("prefabs/enemy.zson"));
+    try testing.expectEqual(AssetKind.prefab, assetKindOf("game/prefabs/enemy.zson"));
+    try testing.expectEqual(AssetKind.image, assetKindOf("art/hero.png"));
+    try testing.expectEqual(AssetKind.audio, assetKindOf("sound/jump.wav"));
+    try testing.expectEqual(AssetKind.tilemap, assetKindOf("levels/one.tilemap"));
+    try testing.expectEqual(AssetKind.font, assetKindOf("ui/Inter.ttf"));
+    try testing.expectEqual(AssetKind.other, assetKindOf("README"));
+}
+
+test "the sort cycle walks every key both ways" {
+    var key: SortKey = .name;
+    var desc = false;
+    // First click reverses the current key, second moves to the next key
+    // ascending, and the eighth click is back where it started.
+    const seen = [_]struct { SortKey, bool }{
+        .{ .name, true },  .{ .kind, false }, .{ .kind, true }, .{ .size, false },
+        .{ .size, true },  .{ .date, false }, .{ .date, true }, .{ .name, false },
+    };
+    for (seen) |want| {
+        key = nextSort(key, desc);
+        desc = !desc;
+        try testing.expectEqual(want[0], key);
+        try testing.expectEqual(want[1], desc);
+    }
+}
+
+test "the grid order compares the chosen key, ties by name" {
+    // a sorts before b by name ("assets" < "scripts"), and is smaller/older.
+    const a = "assets/alpha.png";
+    const b = "scripts/beta.lua";
+    const ma = asset_scan.Meta{ .size = 10, .mtime_ns = 100 };
+    const mb = asset_scan.Meta{ .size = 20, .mtime_ns = 200 };
+
+    // Name asc/desc.
+    try testing.expect(lessForSort(.name, false, a, ma, b, mb));
+    try testing.expect(!lessForSort(.name, false, b, mb, a, ma));
+    try testing.expect(lessForSort(.name, true, b, mb, a, ma));
+
+    // Size and date read the metadata.
+    try testing.expect(lessForSort(.size, false, a, ma, b, mb));
+    try testing.expect(lessForSort(.size, true, b, mb, a, ma));
+    try testing.expect(lessForSort(.date, false, a, ma, b, mb));
+    try testing.expect(lessForSort(.date, true, b, mb, a, ma));
+
+    // Type groups by kind: script (b) sorts before image (a) by declaration
+    // order, whatever the names say.
+    try testing.expect(lessForSort(.kind, false, b, mb, a, ma));
+    try testing.expect(!lessForSort(.kind, false, a, ma, b, mb));
+    // Equal keys fall back to the name, ascending even when the key descends.
+    try testing.expect(lessForSort(.size, false, a, .{ .size = 5 }, b, .{ .size = 5 }));
+    try testing.expect(lessForSort(.size, true, a, .{ .size = 5 }, b, .{ .size = 5 }));
+}
+
+test "a picker path joins the directory and the name" {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("/home/me/hero.png", joinPath(&buf, "/home/me", "hero.png").?);
+    try testing.expectEqualStrings("hero.png", joinPath(&buf, "", "hero.png").?);
+    // A full buffer is refused, never truncated into a wrong path.
+    var tiny: [4]u8 = undefined;
+    try testing.expect(joinPath(&tiny, "/home/me", "hero.png") == null);
+}
+
+test "a folder rename is one segment and a real change" {
+    try testing.expectEqual(RenameResult.ok, folderRenameOutcome("scripts/ai", "enemies"));
+    try testing.expectEqual(RenameResult.unchanged, folderRenameOutcome("scripts/ai", "ai"));
+    try testing.expectEqual(RenameResult.bad_name, folderRenameOutcome("scripts/ai", "a/b"));
+    try testing.expectEqual(RenameResult.bad_name, folderRenameOutcome("scripts/ai", ".."));
+    try testing.expectEqual(RenameResult.bad_name, folderRenameOutcome("scripts/ai", ""));
+    try testing.expectEqual(RenameResult.unchanged, folderRenameOutcome("", "x"));
+}
+
+test "a marquee rectangle intersects a tile only when they overlap" {
+    const tile = Rect{ .x = 10, .y = 10, .w = 104, .h = 86 };
+    try testing.expect(rectsIntersect(tile, .{ .x = 0, .y = 0, .w = 20, .h = 20 }));
+    try testing.expect(rectsIntersect(tile, .{ .x = 100, .y = 90, .w = 30, .h = 30 }));
+    // Just past an edge, in either axis, is not an overlap.
+    try testing.expect(!rectsIntersect(tile, .{ .x = 114, .y = 10, .w = 10, .h = 10 }));
+    try testing.expect(!rectsIntersect(tile, .{ .x = 10, .y = 96, .w = 10, .h = 10 }));
+    // A zero-area band (a simple click) touches nothing.
+    try testing.expect(!rectsIntersect(tile, .{ .x = 50, .y = 50, .w = 0, .h = 0 }));
+}
+
+test "the search box understands type:, ext: and folder:" {
+    // Free text alone keeps the old behaviour: every term must appear.
+    const plain = parseSearch("hero lua");
+    try testing.expectEqual(@as(usize, 2), plain.term_count);
+    try testing.expect(plain.matches("scripts/hero.lua", .script));
+    try testing.expect(!plain.matches("scripts/hero.png", .image));
+
+    // type:
+    const images = parseSearch("type:image");
+    try testing.expectEqual(AssetKind.image, images.kind.?);
+    try testing.expect(images.matches("art/hero.png", .image));
+    try testing.expect(!images.matches("scripts/hero.lua", .script));
+    // An unknown type is ignored, not matched as text.
+    try testing.expect(parseSearch("type:nope").kind == null);
+    try testing.expect(parseSearch("type:nope").matches("anything.lua", .script));
+
+    // ext: with or without the dot.
+    const lua = parseSearch("ext:.lua");
+    try testing.expectEqualStrings("lua", lua.ext.?);
+    try testing.expect(lua.matches("scripts/player.lua", .script));
+    try testing.expect(!lua.matches("scripts/player.png", .image));
+    // A folder has no extension.
+    try testing.expect(!lua.matches("scripts/ai", .folder));
+
+    // folder: is a path prefix on a segment boundary.
+    const under = parseSearch("folder:scripts/");
+    try testing.expectEqualStrings("scripts", under.folder.?);
+    try testing.expect(under.matches("scripts/ai/player.lua", .script));
+    try testing.expect(under.matches("scripts/ai", .folder));
+    try testing.expect(!under.matches("scripts2/x.lua", .script));
+
+    // Combined: structured filters AND the free text.
+    const combo = parseSearch("type:script ext:lua folder:scripts hero");
+    try testing.expect(combo.matches("scripts/hero.lua", .script));
+    try testing.expect(!combo.matches("scripts/hero.png", .image));
+    try testing.expect(!combo.matches("prefabs/hero.lua", .script));
+}
+
+test "a GUID is stable per path and differs across paths" {
+    var a_buf: [32]u8 = undefined;
+    var b_buf: [32]u8 = undefined;
+    const a = guidText("scripts/player.lua", &a_buf);
+    try testing.expectEqualStrings(a, guidText("scripts/player.lua", &b_buf));
+    try testing.expectEqual(@as(usize, 22), a.len);
+    try testing.expect(std.mem.startsWith(u8, a, "asset_"));
+    try testing.expect(!std.mem.eql(u8, a, guidText("scripts/other.lua", &b_buf)));
+}
+
+test "a rename keeps the extension and stays one bare name" {
+    try testing.expectEqual(RenameResult.ok, renameOutcome("scripts/a.lua", "b.lua"));
+    try testing.expectEqual(RenameResult.unchanged, renameOutcome("scripts/a.lua", "a.lua"));
+    try testing.expectEqual(RenameResult.bad_extension, renameOutcome("scripts/a.lua", "b.png"));
+    try testing.expectEqual(RenameResult.bad_name, renameOutcome("scripts/a.lua", "sub/b.lua"));
+    try testing.expectEqual(RenameResult.bad_name, renameOutcome("scripts/a.lua", ""));
+    try testing.expectEqual(RenameResult.bad_name, renameOutcome("scripts/a.lua", ".hidden"));
+    // Nothing to rename.
+    try testing.expectEqual(RenameResult.unchanged, renameOutcome("", "b.lua"));
+}
+
+test "a folder range follows the grid order, not the folder index" {
+    var set: [4]bool = @splat(false);
+    // Grid order: folder 3, a file, folder 1, folder 2.
+    const order = [_]GridEntry{
+        .{ .folder = 3 }, .{ .file = 0 }, .{ .folder = 1 }, .{ .folder = 2 },
+    };
+    try testing.expectEqual(@as(usize, 2), markFolderRange(&set, &order, 3, 1));
+    try testing.expect(set[3] and set[1] and !set[2] and !set[0]);
+    // The endpoints may come in either direction.
+    try testing.expectEqual(@as(usize, 2), markFolderRange(&set, &order, 1, 3));
+    // A single tile is a range of one, and the previous range is cleared.
+    try testing.expectEqual(@as(usize, 1), markFolderRange(&set, &order, 2, 2));
+    try testing.expect(set[2] and !set[1]);
+}
+
+test "the zoom control cycles small, medium, large" {
+    try testing.expectEqual(TileZoom.medium, nextZoom(.small));
+    try testing.expectEqual(TileZoom.large, nextZoom(.medium));
+    try testing.expectEqual(TileZoom.small, nextZoom(.large));
+    // Every state names itself in the toolbar.
+    try testing.expectEqualStrings("Size: S", zoomLabel(.small));
+    try testing.expectEqualStrings("Size: M", zoomLabel(.medium));
+    try testing.expectEqualStrings("Size: L", zoomLabel(.large));
+}
+
+test "the external actions carry the target path, or nothing" {
+    const open = externalOp(.open_external, "scripts/player.lua").?;
+    try testing.expectEqual(.open_external, std.meta.activeTag(open));
+    try testing.expectEqualStrings("scripts/player.lua", std.mem.sliceTo(&open.open_external, 0));
+
+    const copy = externalOp(.copy_path, "prefabs").?;
+    try testing.expectEqual(.copy_path, std.meta.activeTag(copy));
+    try testing.expectEqualStrings("prefabs", std.mem.sliceTo(&copy.copy_path, 0));
+
+    // An empty (or unstorable) path queues nothing.
+    try testing.expect(externalOp(.copy_path, "") == null);
+}
+
+test "the tree cursor clamps and starts at an end" {
+    // An empty tree has no cursor to move.
+    try testing.expectEqual(@as(?usize, null), moveRow(null, 1, 0));
+    // The first move picks the first row (down) or the last (up).
+    try testing.expectEqual(@as(?usize, 0), moveRow(null, 1, 5));
+    try testing.expectEqual(@as(?usize, 0), moveRow(null, -1, 5));
+    try testing.expectEqual(@as(?usize, 1), moveRow(0, 1, 5));
+    try testing.expectEqual(@as(?usize, 0), moveRow(0, -1, 5));
+    try testing.expectEqual(@as(?usize, 4), moveRow(4, 1, 5));
+    try testing.expectEqual(@as(?usize, 3), moveRow(4, -1, 5));
+}
+
+test "a range marks both ends and clears the rest" {
+    var set: [8]bool = @splat(true);
+    try testing.expectEqual(@as(usize, 3), markRange(&set, 1, 3));
+    try testing.expect(std.mem.eql(bool, &set, &.{ false, true, true, true, false, false, false, false }));
+    // The ends may come in either order.
+    try testing.expectEqual(@as(usize, 3), markRange(&set, 3, 1));
+    try testing.expect(std.mem.eql(bool, &set, &.{ false, true, true, true, false, false, false, false }));
+    // One row is a range of one.
+    try testing.expectEqual(@as(usize, 1), markRange(&set, 5, 5));
+    try testing.expect(set[5] and !set[4]);
+    // Out of bounds changes nothing.
+    try testing.expectEqual(@as(usize, 0), markRange(&set, 2, 99));
+}
+
+test "a column header sorts by itself, or flips when already active" {
+    // A new column starts ascending.
+    var next = headerSort(.name, true, .size);
+    try testing.expectEqual(SortKey.size, next.key);
+    try testing.expect(!next.desc);
+    // The active column toggles.
+    next = headerSort(.size, false, .size);
+    try testing.expectEqual(SortKey.size, next.key);
+    try testing.expect(next.desc);
+    next = headerSort(.size, true, .size);
+    try testing.expect(!next.desc);
+}
+
+test "the grid order puts folders first, then filtered files" {
+    var folders: [4][asset_scan.max_folder_name:0]u8 = @splat(@splat(0));
+    for ([_][]const u8{ "scripts", "scripts/ai", "assets" }, 1..) |name, i| {
+        @memcpy(folders[i][0..name.len], name);
+    }
+    var file_names: [2][asset_scan.max_name:0]u8 = @splat(@splat(0));
+    @memcpy(file_names[0][0.."scripts/b.lua".len], "scripts/b.lua");
+    @memcpy(file_names[1][0.."scripts/a.png".len], "scripts/a.png");
+    const metas = [_]asset_scan.Meta{ .{ .size = 20 }, .{ .size = 10 } };
+
+    var order: [max_tiles]GridEntry = undefined;
+    var n = buildOrder(&order, &folders, "scripts", &file_names, &metas, .all, "", .name, false);
+    // One direct child folder (`scripts/ai`, index 2), then the files by name.
+    try testing.expectEqual(@as(usize, 3), n);
+    try testing.expect(std.meta.eql(GridEntry{ .folder = 2 }, order[0]));
+    try testing.expect(std.meta.eql(GridEntry{ .file = 1 }, order[1])); // a.png
+    try testing.expect(std.meta.eql(GridEntry{ .file = 0 }, order[2])); // b.lua
+
+    // The type filter hides the image but a folder is navigation: it stays.
+    n = buildOrder(&order, &folders, "scripts", &file_names, &metas, .image, "", .name, false);
+    try testing.expectEqual(@as(usize, 2), n);
+    try testing.expect(std.meta.eql(GridEntry{ .folder = 2 }, order[0]));
+    try testing.expect(std.meta.eql(GridEntry{ .file = 1 }, order[1]));
+
+    // The query filters both halves.
+    n = buildOrder(&order, &folders, "scripts", &file_names, &metas, .all, "b.lua", .name, false);
+    try testing.expectEqual(@as(usize, 1), n);
+    try testing.expect(std.meta.eql(GridEntry{ .file = 0 }, order[0]));
+
+    // Sorting reorders the file tail only: the folder stays first.
+    n = buildOrder(&order, &folders, "scripts", &file_names, &metas, .all, "", .size, false);
+    try testing.expect(std.meta.eql(GridEntry{ .folder = 2 }, order[0]));
+    try testing.expect(std.meta.eql(GridEntry{ .file = 1 }, order[1])); // 10 bytes
+    try testing.expect(std.meta.eql(GridEntry{ .file = 0 }, order[2])); // 20 bytes
+}
+
+test "the preview shows the file only when it is a safe small image" {
+    var buf: [asset_scan.max_name]u8 = undefined;
+    try testing.expectEqualStrings(
+        "assets/hero.png",
+        previewSource("assets/hero.png", .{ .size = 1024 }, .image, &buf),
+    );
+    // Too big: the full texture would be decoded for a 48 px box.
+    try testing.expectEqualStrings(
+        "assets/icons/camera.png",
+        previewSource("assets/hero.png", .{ .size = 4 << 20 }, .image, &buf),
+    );
+    // Not an image: the kind's icon, whatever the path.
+    try testing.expectEqualStrings(
+        "assets/icons/file-code.png",
+        previewSource("scripts/a.lua", .{ .size = 10 }, .script, &buf),
+    );
+}
+
+test "the preview text is kind, size and date" {
+    var buf: [96]u8 = undefined;
+    try testing.expectEqualStrings(
+        "Image · 1.5 KB · 2021-06-05 20:28",
+        previewText(.image, .{ .size = 1536, .mtime_ns = 1622924906 * std.time.ns_per_s }, &buf),
+    );
+}
+
+test "a drag-and-drop move targets the folder, once" {
+    var buf: [asset_scan.max_name]u8 = undefined;
+    try testing.expectEqualStrings("prefabs/hero.zson", moveDestination("prefabs", "scripts/hero.zson", &buf).?);
+    try testing.expectEqualStrings("hero.zson", moveDestination("", "scripts/hero.zson", &buf).?);
+    // Dropping on the folder it already lives in is not a move.
+    try testing.expect(moveDestination("scripts", "scripts/hero.zson", &buf) == null);
+    try testing.expect(moveDestination("", "hero.zson", &buf) == null);
+    // A destination longer than the buffer is refused, never truncated.
+    var tiny: [4]u8 = undefined;
+    try testing.expect(moveDestination("prefabs", "scripts/hero.zson", &tiny) == null);
+}
+
+test "an image tile is a thumbnail only when it is small and markup-safe" {
+    var buf: [256]u8 = undefined;
+    const small = asset_scan.Meta{ .size = 1024 };
+    try testing.expectEqualStrings(
+        "<img src=\"assets/sprites/hero.png\" class=\"tile-thumb\"/>",
+        thumbnailMarkup("assets/sprites/hero.png", small, &buf),
+    );
+    // Too big: the full texture would cost more than a tile.
+    try testing.expect(std.mem.indexOf(u8, thumbnailMarkup("huge.png", .{ .size = 4 << 20 }, &buf), "camera") != null);
+    // Unknown size, or a name that would break the attribute: the icon.
+    try testing.expect(std.mem.indexOf(u8, thumbnailMarkup("x.png", .{}, &buf), "camera") != null);
+    try testing.expect(std.mem.indexOf(u8, thumbnailMarkup("a\"b.png", small, &buf), "camera") != null);
+    try testing.expect(std.mem.indexOf(u8, thumbnailMarkup("a&b.png", small, &buf), "camera") != null);
+}
+
+test "the details footer formats sizes and dates without floats" {
+    var buf: [24]u8 = undefined;
+    try testing.expectEqualStrings("0 B", formatSize(&buf, 0));
+    try testing.expectEqualStrings("100 B", formatSize(&buf, 100));
+    try testing.expectEqualStrings("1.0 KB", formatSize(&buf, 1024));
+    try testing.expectEqualStrings("1.5 KB", formatSize(&buf, 1536));
+    try testing.expectEqualStrings("2.0 MB", formatSize(&buf, 2 * 1024 * 1024));
+    // 0 is "unknown" (a pak entry), never 1970.
+    try testing.expectEqualStrings("-", formatDate(&buf, 0));
+    try testing.expectEqualStrings("2021-06-05 20:28", formatDate(&buf, 1622924906 * std.time.ns_per_s));
+}

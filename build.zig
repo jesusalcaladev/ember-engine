@@ -401,7 +401,6 @@ render_mod.addImport("assets", assets_mod);
     engine_mod.addImport("platform", platform_mod);
     engine_mod.addImport("audio", audio_mod);
     engine_mod.addImport("assets", assets_mod);
-    engine_mod.addImport("session", session_mod);
 
     // The render module declares extern Dawn procs, so anything that links the
     // engine whole (the runtime, the render tests) needs the libraries. They are
@@ -585,8 +584,6 @@ render_mod.addImport("assets", assets_mod);
     bench_mod.addImport("ecs", ecs_mod);
     bench_mod.addImport("script", script_mod);
     bench_mod.addImport("session", session_mod);
-    bench_mod.addImport("physics", physics_mod);
-    bench_mod.addImport("render", render_mod);
     bench_mod.linkSystemLibrary("luajit-5.1", .{});
     const bench = b.addExecutable(.{ .name = "ember-bench", .root_module = bench_mod });
     const bench_cmd = b.addRunArtifact(bench);
@@ -802,6 +799,44 @@ render_mod.addImport("assets", assets_mod);
     const profile_step = b.step("profile", "Print and gate a report.json from a run");
     profile_step.dependOn(&profile_cmd.step);
 
+    // ── ember-pak + export (M10: one binary, one .pak) ─────────────────────
+    // The packer is the ONE writer of the format the runtime's VFS reads, so
+    // it links the same `assets` module instead of re-implementing it.
+    const pak_mod = b.createModule(.{
+        .root_source_file = b.path("src/tools/pak/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    pak_mod.addImport("assets", assets_mod);
+    const pak_exe = b.addExecutable(.{ .name = "ember-pak", .root_module = pak_mod });
+    // Off the default install for the same reason as `ember-profile`: the
+    // export step builds and runs it, a clean `zig build` does not need it.
+    // `zig build pak` puts it in zig-out/bin for manual use.
+    const pak_step = b.step("pak", "Build the .pak tool (ember-pak)");
+    pak_step.dependOn(&b.addInstallArtifact(pak_exe, .{}).step);
+
+    // `zig build export` = the runtime binary + game.pak + project.config in
+    // zig-out/dist. The pak holds the project content by its project-relative
+    // names, which is exactly what the runtime asks the VFS for.
+    const bake = b.addRunArtifact(pak_exe);
+    bake.addArg("build");
+    const pak_file = bake.addOutputFileArg("game.pak");
+    // Fonts are assets the runtime opens by path: an export must carry them
+    // or the UI silently falls back to no text.
+    bake.addArgs(&.{ "assets", "scripts", "prefabs", "libs/fonts", "samples/scene.zson", "project.config" });
+    bake.setCwd(b.path("."));
+    const pak_install = b.addInstallFile(pak_file, "dist/game.pak");
+    const runtime_install = b.addInstallArtifact(ember, .{
+        .dest_dir = .{ .override = .{ .custom = "dist" } },
+    });
+    const config_install = b.addInstallFileWithDir(b.path("project.config"), .prefix, "dist/project.config");
+    const export_step = b.step("export", "Package the project: runtime + game.pak + project.config");
+    export_step.dependOn(&bake.step);
+    export_step.dependOn(&pak_install.step);
+    export_step.dependOn(&runtime_install.step);
+    export_step.dependOn(&config_install.step);
+
     // ── Tests ───────────────────────────────────────────────────────────────
     // ── WGSL validation: every shader, every build ─────────────────────────────
     //
@@ -857,6 +892,23 @@ render_mod.addImport("assets", assets_mod);
     // it on every change.
     const editor_tests = b.addTest(.{ .root_module = editor_mod });
     test_step.dependOn(&b.addRunArtifact(editor_tests).step);
+
+    // The content browser's project scan: std only, so it runs with the core
+    // suite and can be pointed at a temporary tree.
+    const asset_scan_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/tools/editor/asset_scan.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(asset_scan_tests).step);
+
+    // The content browser's rename/delete/import, against a temporary tree.
+    const asset_actions_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/tools/editor/asset_actions.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(asset_actions_tests).step);
 
     const session_tests = b.addTest(.{ .root_module = session_mod });
     test_step.dependOn(&b.addRunArtifact(session_tests).step);

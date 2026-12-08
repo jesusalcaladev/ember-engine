@@ -50,6 +50,20 @@ pub fn main() !void {
     std.debug.print("editor panel after:  {s}\n", .{after});
     if (!std.mem.eql(u8, after, "Player")) return error.BindingFailed;
 
+    // 1b. An idle frame must not rebuild the DOM. The editor re-derives every
+    //     row each frame; an identical write has to be a no-op, and the shim
+    //     counters prove it (a different value still writes).
+    view.setText("hierarchy_name_3", "Idle row");
+    const writes_before = view.textWrites();
+    const skips_before = view.textSkips();
+    view.setText("hierarchy_name_3", "Idle row");
+    view.setText("hierarchy_name_3", "Idle row");
+    if (view.textWrites() != writes_before or view.textSkips() != skips_before + 2)
+        return error.RedundantWriteNotSkipped;
+    view.setText("hierarchy_name_3", "Changed row");
+    if (view.textWrites() != writes_before + 1) return error.ChangedWriteNotApplied;
+    std.debug.print("idle-frame DOM rebuilds skipped: 2/2\n", .{});
+
     // 2. RCSS properties are readable/writable through the typed facade. The
     // dock geometry controller depends on this being a real style write.
     view.setStyle("panel_hierarchy", "width", "300px");
@@ -111,18 +125,46 @@ pub fn main() !void {
     _ = view.remove(dyn);
     std.debug.print("dynamic DOM row: created, attached, written, removed\n", .{});
 
+    // 6b. The content browser's tile menu and prompt are real elements and
+    //     start closed: a right-click opens the menu, so it must never eat a
+    //     click at boot. The tree rows are preallocated too.
+    if (view.element("file_context") == null or view.element("file_prompt") == null)
+        return error.MissingFileActions;
+    for ([_][*:0]const u8{ "file_context", "file_prompt" }) |id| {
+        const disp = view.getStyle(id, "display") orelse "block";
+        if (!std.mem.eql(u8, disp, "none")) return error.FileActionsVisibleAtBoot;
+    }
+    if (view.element("folder_row_11") == null or view.element("folder_row_63") == null)
+        return error.MissingFolderRows;
+    if (view.element("file_row_127") == null) return error.MissingFileRows;
+    // The browser chrome the driver syncs every frame must exist too.
+    for ([_][*:0]const u8{
+        "browser_search", "filter_all",    "filter_image", "crumb_0",       "crumb_5",
+        "path_up",        "details_name",  "browser_sort", "browser_list",  "file_meta_0",
+        "file_meta_127",  "asset_preview",  "preview_img",   "preview_meta",  "preview_close",
+        "preview_guid",
+        "import_picker",  "import_backdrop", "import_path",  "import_row_0",  "import_row_13",
+        "import_go",      "import_up",      "import_apply",  "import_cancel", "import_browse",
+        "import_status",  "import_dir",     "list_header",   "col_name",      "col_type",
+        "browser_zoom",   "file_edit_0", "folder_edit_0", "folder_label_0",
+        "col_size",       "col_date",
+    }) |id| {
+        if (view.element(id) == null) return error.MissingBrowserChrome;
+    }
+    std.debug.print("content browser actions: menu + prompt loaded hidden\n", .{});
+
     // 7. Every primary control must accept a REAL pointer click. Hidden
     //    controls are skipped by checking their computed box first.
     const click_ids = [_][*:0]const u8{
-        "tool_cursor", "tool_move", "tool_rotate", "tool_scale", "tool_grid", "tool_snap",
-        "tool_play", "tool_stop", "tool_frame", "dock_project", "dock_console", "dock_debug",
-        "tab_scene", "hierarchy_add", "folder_scripts", "tab_game", "tab_script",
-        "inspector_float", "inspector_lock", "code_edit", "code_save", "dbg_play",
+        "tool_cursor",    "tool_move",     "tool_rotate",    "tool_scale",   "tool_grid",    "tool_snap",
+        "tool_play",      "tool_stop",     "tool_frame",     "dock_project", "dock_console", "dock_debug",
+        "tab_scene",      "hierarchy_add", "folder_row_0",   "folder_row_1", "tab_game",     "tab_script",   "inspector_float",
+        "inspector_lock", "code_edit",     "code_save",      "dbg_play",
     };
     // Mimic the driver's closed-menu state: hidden dropdowns must not eat clicks.
     const menus = [_][*:0]const u8{
-        "dropdown_file", "dropdown_edit", "dropdown_asset", "dropdown_object",
-        "dropdown_component", "dropdown_view", "dropdown_help", "layout_dropdown",
+        "dropdown_file",      "dropdown_edit", "dropdown_asset", "dropdown_object",
+        "dropdown_component", "dropdown_view", "dropdown_help",  "layout_dropdown",
     };
     for (menus) |id| {
         view.setVisible(id, false);
@@ -130,6 +172,10 @@ pub fn main() !void {
     }
     for (click_ids) |id| view.on(id, "click", countClick, null);
     var checked: usize = 0;
+    // The code toolbar only exists in the Script workspace; without a driver
+    // here, reveal it so its buttons are part of the click coverage too.
+    view.setVisible("code_actions", true);
+    ember_rmlui_update(ctx, 0);
     for (click_ids) |id| {
         const b = view.box(id) orelse continue;
         if (b.w <= 0 or b.h <= 0) continue;
@@ -148,6 +194,86 @@ pub fn main() !void {
     }
     std.debug.print("live controls accepting clicks: {d}/{d}\n", .{ checked, click_ids.len });
     if (checked < 12) return error.TooFewClickTargets;
+
+    // 7b. Native scrolling: scrollable overflow breaks child hit-testing in
+    //     this RmlUI setup, so the browser keeps `overflow: hidden` and moves
+    //     the content with SetScrollTop. Prove the offset applies, the rows
+    //     move with it, and a row below the fold is clickable where it lands.
+    if (view.box("folder_row_1")) |row_before| {
+        view.setScrollTop("folder_tree", 20);
+        ember_rmlui_update(ctx, 0);
+        if (view.scrollTop("folder_tree") <= 0) return error.ScrollFailed;
+        const row_after = view.box("folder_row_1") orelse return error.ScrollLostRow;
+        if (row_after.y >= row_before.y) return error.ScrollDidNotMoveContent;
+        const before_clicks = clicks;
+        const cx: c_int = @intFromFloat(row_after.x + row_after.w / 2);
+        const cy: c_int = @intFromFloat(row_after.y + row_after.h / 2);
+        router.mouseMove(cx, cy, 0);
+        router.mouseButton(0, true, 0);
+        router.mouseButton(0, false, 0);
+        ember_rmlui_update(ctx, 0);
+        if (clicks <= before_clicks) return error.ScrolledClickFailed;
+        view.setScrollTop("folder_tree", 0);
+        std.debug.print("content browser scroll: offset applied, row moved and stayed clickable\n", .{});
+    } else return error.ScrollLostRow;
+
+    // 7c. A tile icon is markup, not plain text: the thumbnail path depends on
+    //     RmlUI turning the string into a real <img> inside the icon cell.
+    view.setText("file_icon_0", "<img id=\"thumb_probe\" src=\"assets/icons/camera.png\" class=\"tile-thumb\"/>");
+    ember_rmlui_update(ctx, 0);
+    if (view.element("thumb_probe") == null) return error.TileMarkupFailed;
+    std.debug.print("content browser tile: icon markup became a DOM element\n", .{});
+
+    // 8. The open-script strip: the slots are preallocated placeholders, so the
+    //    check is that showing three of them lays them out in ONE row (the
+    //    source pane stays where it is) instead of stacking them.
+    view.setVisible("code_tabs", true);
+    var tab_id: [24:0]u8 = undefined;
+    var name_id: [24:0]u8 = undefined;
+    for (0..3) |i| {
+        const tab_text = std.fmt.bufPrint(tab_id[0 .. tab_id.len - 1], "code_tab_{d}", .{i}) catch continue;
+        tab_id[tab_text.len] = 0;
+        const name_text = std.fmt.bufPrint(name_id[0 .. name_id.len - 1], "code_tab_name_{d}", .{i}) catch continue;
+        name_id[name_text.len] = 0;
+        view.setText(&name_id, "player.lua");
+        view.setStyle(&tab_id, "display", "inline-block");
+    }
+    ember_rmlui_update(ctx, 0);
+    const first_tab = view.box("code_tab_0") orelse return error.MissingTab;
+    const third_tab = view.box("code_tab_2") orelse return error.MissingTab;
+    if (first_tab.w <= 0 or first_tab.h <= 0) return error.EmptyTab;
+    if (@abs(first_tab.y - third_tab.y) > 0.5) return error.TabsNotInline;
+    if (third_tab.x <= first_tab.x) return error.TabsNotRow;
+    std.debug.print("script tabs in one row: 3 slots across {d} px\n", .{@as(u32, @intFromFloat(third_tab.x + third_tab.w - first_tab.x))});
+
+    // 9. Quick Open: the overlay is a real panel with a filter box and eight
+    //    preallocated rows. The driver shows/hides them, so the check here is
+    //    that a shown row sits inside the panel and rows stack downwards.
+    if (view.element("pal_input") == null) return error.MissingPaletteInput;
+    view.setVisible("pal_backdrop", true);
+    view.setVisible("pal_panel", true);
+    view.setStyle("pal_panel", "left", "380px");
+    view.setStyle("pal_panel", "top", "72px");
+    var pal_id: [24:0]u8 = undefined;
+    for (0..2) |i| {
+        const pal_text = std.fmt.bufPrint(pal_id[0 .. pal_id.len - 1], "pal_row_{d}", .{i}) catch continue;
+        pal_id[pal_text.len] = 0;
+        view.setStyle(&pal_id, "display", "block");
+    }
+    ember_rmlui_update(ctx, 0);
+    const panel = view.box("pal_panel") orelse return error.MissingPalette;
+    if (panel.w < 400 or panel.h < 200) return error.EmptyPalette;
+    const row0 = view.box("pal_row_0") orelse return error.MissingPaletteRow;
+    const row1 = view.box("pal_row_1") orelse return error.MissingPaletteRow;
+    if (row1.y <= row0.y) return error.PaletteRowsNotStacked;
+    if (row0.x < panel.x or row0.x + row0.w > panel.x + panel.w + 1) return error.PaletteRowOutsidePanel;
+    if (view.box("pal_row_7")) |spare| {
+        if (spare.w > 0 and spare.h > 0) return error.PaletteRowNotHidden;
+    }
+    if (view.box("pal_backdrop")) |scrim| {
+        if (scrim.w < 800 or scrim.h < 400) return error.PaletteBackdropTooSmall;
+    } else return error.MissingPaletteBackdrop;
+    std.debug.print("quick open overlay: panel {d}x{d}, rows stacked\n", .{ @as(u32, @intFromFloat(panel.w)), @as(u32, @intFromFloat(panel.h)) });
 
     std.debug.print("RmlUI facade + input router: all checks passed\n", .{});
 }

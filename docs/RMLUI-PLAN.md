@@ -892,3 +892,843 @@ second UI toolkit; **any remaining ImGui**.
   1000x700. Result **6/6 controls**, with logged logical→input coordinate
   mapping. Added as a blocking gate in `ui-audit.sh`.
 
+### Tema grafito y densidad Unreal (`2026-12-01`)
+
+- `editor.rml` y `theme.zig` comparten ahora **una sola paleta**: grafito frío
+  (`#101216`…`#333944`) con un único acento azul `#3f8cff`, tres pesos de texto
+  y dos de borde. Se eliminaron los grises heredados de la paleta azulada
+  anterior y las variantes sueltas (`#232830`, `#8a929d`, `#c9cfd8`, …).
+- Densidad: base 12 px, filas de propiedad 24 px, cabecera de sección 28 px.
+- Cabeceras de sección neutras; el color del componente pasa al icono
+  (`image-color`). Se quitó el rayado del Outliner (`.tree-row.alt`).
+- Títulos de panel con barra neutra: el acento queda para el tab activo, el
+  foco y la selección.
+- Vocabulario alineado con el motor: Actor / Outliner / Details / "Select an
+  actor in the scene"; `inspector_type` informa `Actor` por defecto.
+- La status bar deja de empezar por `RmlUI` y muestra workspace, actores,
+  selección, draws y ruta.
+- `theme.zig` gana `sunken`, `line-hover` y el alias `border` que usa
+  `UiDriver.styleToken`; test de tokens actualizado.
+- `detached.rml` usa los mismos tokens. Nuevo `docs/UI-DESIGN.md` con la
+  referencia de paleta, tipografía, geometría y estados.
+- Verificado: `zig build`, `zig build test`, `zig build test-rmlui-ui`.
+  Sin captura: no hay display/GPU en este entorno.
+### Consola, explorador, viewport y coste por frame (`2026-12-02`)
+
+- **Escrituras DOM redundantes eliminadas.** `setText` pasa por
+  `ember_rmlui_text_by_id`, que cachea el último markup por id en el documento
+  y descarta el idéntico. El editor re-derivaba 24 filas de consola, 24 tiles,
+  64 filas de Outliner y el inspector en cada frame; ahora un frame quieto no
+  re-parsea nada. Medido en `test-rmlui-ui`: dos escrituras idénticas producen
+  **0 rebuilds** (contadores `ember_rmlui_text_writes/skips`), y un valor
+  distinto sí escribe.
+- **Solo se sincroniza el panel visible.** Fuera el trabajo de los tres docks y
+  del Outliner/Details ocultos; al volver a mostrarse se sincronizan en ese
+  frame. El gizmo solo se recalcula en el workspace Scene.
+- **Outliner**: el chequeo de “tiene hijos” era O(n²) por frame (4096 lookups);
+  ahora se recogen los padres una vez. El `padding-left` solo se escribe cuando
+  cambia la profundidad de la fila.
+- **Consola**: cabecera de 30 px con búsqueda, filtros por severidad tintados
+  (All/Info/Warn/Error), Clear con icono y contador; filas de 20 px con raíl de
+  severidad, icono tintado y hover; estado vacío (“No output yet…” / “No entries
+  match this filter.”).
+- **Content Browser**: tiles de 104×86 centrados con icono real por tipo
+  (`file-code`/`map`/`sphere`/`folder`) y nombre a dos tonos; cabeceras de
+  sección en el árbol; estado vacío por filtro.
+- **Viewport**: stats con separadores y borde, breadcrumb vivo con la ruta de la
+  escena, y las herramientas flotantes agrupadas en una sola tira.
+- Verificado: `zig build`, `zig build test`, `zig build test-rmlui-ui`.
+### Cierre de paneles: Debug, Game view y Outliner (`2026-12-02`)
+
+- **Debug** pasa al mismo cromo que Consola/Details: header de 32 px con icono
+  (`bug.png`) y pastilla de estado (`running`/`halted`/`stopped`), toolbar de
+  30 px con Play/Step/Breakpoint agrupados y `Line`/`Watch` etiquetados, y filas
+  de 18 px a dos tonos (`<span class="k">` / `<span class="v">`) en lugar del
+  volcado `clave:  valor` de 11 px. 18 y no 22 para que el dock por defecto
+  siga enseñando las 13 entradas: el alto total queda como antes (~334 px).
+- **Outliner**: estado vacío `outliner_empty`, que distingue escena sin actores
+  (“Scene is empty. Use Create Actor.”) de búsqueda/filtro sin coincidencias,
+  contando las filas realmente visibles.
+- **Game view**: overlay con la misma tarjeta flotante que el HUD del viewport
+  (radio 4, borde `line`, fondo translúcido) y raíl de estado izquierdo:
+  grafito parado, verde playing, ámbar paused; separadores `·` como la status
+  bar.
+- Verificado: `zig build`, `zig build test-rmlui-ui`. Sin captura: no hay
+  display/GPU en este entorno.
+### Workspace Script completo (`2026-12-02`)
+
+- **Layout arreglado.** `code_actions` era una tira flotante en `450,100` sobre
+  las primeras líneas y `code_footer`/`code_diag` se solapaban 6 px entre sí.
+  Ahora: barra de 36 px pegada al pane (`264..-364`, `top:96`), `code_pane` en
+  `top:132 / bottom:372`, pie en `bottom:350` y diagnóstico en `bottom:328`,
+  apilados sin solape. `code_editor` (modo edición) ocupa el mismo rect que el
+  pane en vez de 430×600 en una esquina.
+- **Tipografía y gutter.** Filas de 19 px, gutter de 40 px alineado a la derecha
+  con separador, línea actual con raíl azul + lavado, línea de error en rojo
+  (gana sobre la actual). `overflow: hidden` en el pane para que una línea de
+  más de 54 caracteres se recorte en vez de invadir el Details.
+- **Barra de acciones** con tres grupos separados (documento · ir a línea ·
+  buscar/reemplazar), botones de 24×24 con hover y campos con placeholder; se
+  muestra solo en el workspace Script y se oculta en modo edición.
+- **Outline** con punto del color del componente Script, hover con raíl de
+  acento, contador en la cabecera y estado vacío (`outline_empty`). El nombre se
+  escribe como markup escapado solo en los caracteres que puede contener un
+  identificador Lua.
+- **Diagnóstico** con punto teñido (verde/rojo) y texto en `code_diag_text`,
+  separado del contenedor para no reinyectar markup con el mensaje de error.
+- Test: `rmlui_ui_test` revela `code_actions` (el driver real la muestra solo en
+  Script) para que sus botones sigan dentro de la cobertura de clics: 21/22.
+- Verificado: `zig build`, `zig build test`, `zig build test-rmlui-ui`.
+  Sin captura: no hay display/GPU en este entorno.
+### Outline navegable y resaltado completo (`2026-12-03`)
+
+- **Outline navegable.** Cada `outline_row_N` tiene un listener real: al pulsar
+  una función el editor salta a su línea, la resalta y marca la fila como
+  `.active`. Antes las filas eran texto inerte.
+- **Detección de funciones completa.** `findLuaFunction` reconoce
+  `function foo()`, `function M:foo()`, `local function foo()` y
+  `M.foo = function()` (antes solo la primera forma), ignora las apariciones
+  tras `--` y calcula la línea real de cada declaración.
+- **Ventana de código.** El visor no tiene scrollbar, así que `renderHighlighted`
+  recorta el documento a 11 filas; un salto desde el outline mueve la ventana
+  con el cursor en vez de resaltar una fila fuera de pantalla. El pie muestra
+  `Ln N` como antes.
+- **Highlighter completo.** Nuevas clases `.fn` (llamadas), `.bui` (bibliotecas
+  estándar y `ember`) y `.field` (campos tras `.`/`:`), además de keywords,
+  números, cadenas y comentarios. Se soportan comentarios y cadenas de corchete
+  largo (`--[[ ]]`, `[[ ]]`, con niveles `=`), que pueden cruzar líneas, y las
+  secuencias de escape dentro de cadenas. El corte por línea sube de 54 a 100
+  caracteres y los buffers de markup de 8 KB a 16 KB (fuente hasta 8 KB).
+- **Cambio de archivo coherente.** `openTile` ahora copia también la fuente del
+  tile (`code_sources`), así el outline, el chequeo de sintaxis y el pie
+  describen el script abierto y no el script de arranque; `flushScriptEdit`
+  actualiza esa caché al guardar.
+- Verificado: `zig build`, `zig build test`, `zig build test-rmlui-ui`
+  (21/22 clics). Sin captura: no hay display/GPU en este entorno.
+### Tipo monoespaciada, guías y scroll en el código (`2026-12-03`)
+
+- **JetBrains Mono real.** El shim carga `JetBrainsMono-Regular` y `-Bold` desde
+  `libs/fonts/` (ya estaban pinneadas en `libs/fonts.commit` pero nadie las
+  registraba) con `Rml::LoadFontFace(path, fallback, weight)`, e Inter pasa a
+  ser la cara de reserva. El visor, el gutter y el `textarea` de edición usan
+  `font-family: JetBrains Mono`; a 12 px todas las celdas avanzan 7 px, así que
+  el gutter, las columnas y las guías quedan alineados.
+- **Guías de indentación.** `buildCodeMarkup` convierte el sangrado inicial en
+  un único `<span class="ind">` con un tallo `│ ` (U+2502) por cada nivel de dos
+  columnas: la celda monospace mide lo mismo que un espacio, de modo que el
+  código arranca en la columna exacta. `.code` pasa a `white-space: pre` para
+  que RmlUI no colapse esos espacios. Un espacio suelto (sangrado impar) se
+  deja literal.
+- **Scroll con rueda.** El pane es una rejilla fija sin scrollbar, así que el
+  scroll lo posee el driver: `code_scroll` es la primera línea visible,
+  `scrollCode` acumula deltas (3 filas por click de rueda, fracciones de
+  touchpad incluidas) y `renderHighlighted` recorta `code_window_rows = 11`.
+  `jumpCodeLine` deja dos líneas de contexto sobre el destino y `openTile`
+  vuelve arriba. El pie muestra `Lua · 12-22/140 · Ln 12 · …`; si todo cabe,
+  sigue diciendo `N lines`.
+- Verificado: `zig build`, `zig build test-rmlui-ui` (21/22 clics; el log
+  confirma `Loaded font face 'JetBrains Mono' [regular]`). Sin captura: no hay
+  display/GPU en este entorno, así que el render de las guías y del tipo no se
+  ha visto en pantalla.
+### Búsqueda real, clic en línea y raíl de scroll (`2026-12-03`)
+
+- **Buscar de verdad.** `code_find_next` ya no se queda en «la primera
+  coincidencia desde la línea actual»: `nextMatch` reanuda después del último
+  acierto, envuelve al principio y reinicia desde el caret cuando cambia la
+  consulta. El aviso dice `match 3/8 · Ln 42` y el salto usa `jumpCodeLine`, así
+  que la ventana se mueve al resultado (antes el resaltado podía quedar fuera
+  de pantalla). La búsqueda lee `script_edit` en modo edición y `code_source`
+  en la vista, en vez de mirar siempre el archivo guardado.
+- **Reemplazar con cuidado.** `replaceNext` sustituye la siguiente coincidencia
+  dentro del buffer de edición, valida el tamaño resultante y recoloca el caret;
+  fuera de modo edición avisa en vez de tocar el archivo.
+- **Enter en el campo correcto.** El shim expone `ember_rmlui_focus_id`, así que
+  el editor sabe qué elemento tiene el teclado: Enter en `code_find` busca y
+  Enter en `goto_line` salta. Añadido Ctrl+G para enfocar «ir a línea» (Ctrl+S y
+  Ctrl+F ya existían; Ctrl+F ahora también deja el foco dentro del campo).
+- **Clic en una fila del código.** `clickCodeRow` traduce el clic a línea
+  visible (`code_scroll + fila`), mueve `goto_line` y re-renderiza, sin tocar el
+  scroll: el gutter, el outline y el pie siguen al instante.
+- **Raíl de scroll.** Dos elementos planos (`code_scroll_track` y
+  `code_scroll_thumb`, 6 px) al lado del pane, posicionados por el driver con
+  thumb proporcional y ocultos cuando el script cabe entero. Se escriben solo
+  cuando cambian (comparación de 7 floats), no en cada frame.
+- **Sin pérdida de edición.** Pulsar otra tile con cambios sin guardar avisa
+  («save or reload before opening another file») en lugar de descartarlos; si el
+  buffer ya coincide con el archivo, abre y sale de modo edición (el textarea
+  era del archivo anterior).
+- Verificado: `zig build`, `zig build test-rmlui-ui` (21/22 clics),
+  `zig build stubs` + `scripts/check-stubs-sync.sh` (el C ABI creció una
+  función). Sin captura: Dawn aborta en este entorno (`General protection
+  exception` al crear la vista de textura), así que el raíl y el clic no se han
+  visto renderizados.
+
+### Pestañas de scripts, Quick Open y chrome alineado (`2026-12-03`)
+
+Tres huecos de integración del workspace Script, todos de la misma raíz: la
+cabecera del editor se había dibujado con píxeles de 1280x720 en vez de con la
+geometría del dock.
+
+- **Pestañas de archivos abiertos.** `code_tab_0..7` son ranuras preasignadas
+  (como el outline): el driver enciende las usadas, escribe el nombre y marca
+  `.active` la del `selected_tile`. Abrir desde el Content Browser o desde
+  Quick Open añade la pestaña; se conservan las 8 últimas. El clic cambia de
+  archivo pasando por el mismo guardián que las tiles (`scriptDirty`), y la «×»
+  del extremo derecho (16 px) cierra la pestaña, no el archivo: si era la
+  activa, abre la vecina. La tira se reserva siempre en Script para que abrir
+  el primer archivo no desplace el código.
+- **Quick Open real.** `act_quick_open` y Ctrl+P llamaban a
+  `Editor.requestQuickOpen()`, que encendía un `palette_open` que ninguna UI
+  leía: un control muerto. Ahora hay un overlay (`pal_backdrop` + `pal_panel`)
+  con filtro real, ocho filas, contador, flechas, Enter, Escape y clic en el
+  fondo. Solo lista scripts con fuente cacheada y abre con `openTile` +
+  `pushTab`, así que no puede ofrecer una fila que el pane no sepa mostrar. El
+  foco del input lo cede `ember_rmlui_clear_focus` (nuevo `Blur()` en el shim)
+  al cerrar; sin él, un input invisible se quedaba con todas las teclas.
+- **Chrome pegado a la geometría.** `code_actions`, `code_footer`, `code_diag`
+  y el nuevo `code_tabs` estaban en `left: 264px; right: 364px`; con el panel
+  derecho en 320 px eso dejaba 44 px de desalineación con el pane (y peor al
+  redimensionar). Ahora `dockGeometry` les da `left`/`right` del dock y
+  `code_pane`/`code_editor` usan las cuatro aristas (el tamaño explícito era
+  content-box y desbordaba por el padding).
+- **Filas derivadas del pane.** `code_window_rows = 11` era una constante: con
+  el dock inferior alto la fila 11 quedaba tapada y con la ventana grande se
+  desaprovechaba espacio. `codeWindowRows()` mide el pane y resta la banda del
+  pie, así que el número de líneas sigue al layout.
+- **El diagnóstico deja de ser una banda permanente.** Verde «no syntax
+  issues» ocupaba 22 px siempre y se comía una fila; ahora solo se muestra con
+  un error del parser y el contador del pie ya informa del estado normal.
+- Verificado: `zig build`, `zig build test-rmlui-ui` (21/22 clics + dos
+  aserciones nuevas: las pestañas se maquetan en una fila y el overlay de Quick
+  Open mide 520x236 con filas apiladas dentro), `zig build stubs` y
+  `scripts/check-stubs-sync.sh`. Sin captura: Dawn sigue abortando en este
+  entorno, así que el aspecto final no se ha visto renderizado.
+
+### Cierre del ciclo de pestañas (`2026-12-03`)
+
+- **Etiquetas compactas y sin desbordar.** La pestaña quita el sufijo `.lua`,
+  corta a 14 caracteres con `…` y la tira tiene `overflow: hidden`: cinco
+  scripts de nombres largos no pueden pintar encima de Details. El máximo baja
+  a 6 pestañas abiertas (más que eso no cabe en 1280 px).
+- **Cambios sin guardar visibles por archivo.** La pestaña activa antepone `*`
+  cuando `scriptDirty()` es cierto, con la misma condición que el punto de la
+  barra de acciones y el guardián de cambio de archivo: un solo criterio.
+- **Atajos.** `Ctrl+W` cierra la pestaña del archivo en pantalla, `Ctrl+Tab` y
+  `Ctrl+Shift+Tab` recorren la tira con vuelta al principio y `Ctrl+Shift+T`
+  reabre la última cerrada (pila de 6). Todos pasan por el aviso de «guarda
+  antes» en vez de descartar el buffer.
+- Verificado: `zig build`, `zig build test-rmlui-ui` y `zig build test`
+  (998/1004 → la pasada limpia terminó en verde; una ejecución intermedia
+  reportó 6 fallos en suites de motor ajenas a la UI y no se reprodujo).
+
+### Explorador de proyecto real (`2026-12-05`)
+
+- **Ya no vuelca `scripts/`.** Ese directorio, en este repositorio, contiene el
+  tooling en shell; el explorador lo enseñaba como assets y no podía ver ni una
+  escena. Ahora recorre el proyecto: `scripts/` (con una carpeta anidada,
+  `scripts/globals/`), `prefabs/` y los `.zson` de la raíz, en una lista fija de
+  24 entradas para que el frame no reserve memoria. La lógica vive en
+  `src/tools/editor/asset_scan.zig`, con tests propios en `zig build test`.
+- **Cada tile abre lo suyo.** `.lua` abre la pestaña del code pane; una escena
+  pasa por `Editor.requestOpenSceneFile`, que reutiliza la confirmación de
+  cambios sin guardar del menú File (y deja la carga fuera del guardián del
+  frame); un `.zson` de `prefabs/` instancia el prefab. El
+  filtro All/scripts/scenes/prefabs se decide por ruta, y el resaltado usa la
+  fila pulsada, no el tile del code pane.
+- **«Assets» es un control.** La fila de la cabecera era una etiqueta con clase
+  `selected` que no hacía nada: tras filtrar por scripts no había forma de volver
+  a All. Ahora es `folder_all`, con acción y estado reales. Se quitó la cabecera
+  `PACKAGES`, que anunciaba una sección vacía.
+- **Rutas reales al guardar.** `scriptPath` y «attach script» construían
+  `scripts/{nombre}`; ahora usan la ruta escaneada. Las pestañas muestran el
+  basename aunque la entrada sea una ruta completa.
+- **De paso, el refactor de VFS que dejaba el árbol roto:** `AssetManager.init`
+  ya pedía un `*VFS` y tres llamadas seguían con la firma vieja (editor, runtime
+  y el test de assets). Se completaron, y `getOrLoad` libera el buffer que pide
+  al VFS (el import lo toma prestado) — eso era una fuga que el test del
+  presupuesto destapó.
+- Verificado: `zig build`, `zig build test` (verde, incluidos los 3 tests nuevos
+  del escaneo), `zig build test-rmlui-ui`, `zig build stubs` y
+  `scripts/check-stubs-sync.sh`.
+
+### Árbol de carpetas navegable (`2026-12-05`)
+
+- **El árbol ya no es una lista de atajos.** Las cuatro filas fijas
+  (All/scripts/scenes/prefabs) filtraban por tipo de asset y no correspondían a
+  carpetas reales: `scenes/` podía no existir. Ahora el escaneo de arranque
+  apunta también los directorios que abre (`max_folders = 12`, ordenados padre
+  antes que hijo) y el árbol se dibuja desde esa lista (`folder_row_0..11`).
+- **Navegar en vez de filtrar.** Cada fila es un `FolderCtx` con su listener
+  real; pulsarla fija `current_folder` y el grid enseña los hijos directos
+  (`std.fs.path.dirname(entrada) == current_folder`). El breadcrumb
+  (`dock_folder`) sigue la carpeta, y la fila activa lleva la clase `selected`.
+  Las pestañas abiertas y el script en pantalla no se tocan.
+- **Arranque útil.** Si el proyecto tiene `scripts/`, es la carpeta inicial
+  (allí vive el script que abre el code pane); si no, la raíz. El grid explica
+  la carpeta vacía en vez de quedarse en negro.
+- **Tests.** El test del escaneo comprueba ahora también el conjunto de
+  carpetas (`""`, `prefabs`, `scripts`, `scripts/globals`) y que no se cuela
+  `scenes/deep`; el listado de clics de `test-rmlui-ui` usa `folder_row_0`.
+- Verificado: `zig build`, `zig build test` (3/3 del escaneo), `zig build
+  test-rmlui-ui` (21/22 clics, igual que antes). Sin captura: Dawn no arranca
+  en este entorno, así que el aspecto del árbol no se ha visto renderizado.
+
+### Acciones por tile en el Content Browser (`2026-12-05`)
+
+- **Menú contextual real.** RmlUI de esta versión no emite evento de clic
+  derecho, así que el gesto lo posee el driver: `pumpInput` hace hit-test
+  contra las cajas de los tiles visibles y abre `file_context` en las
+  coordenadas del puntero, acotado al panel. Un clic izquierdo fuera lo cierra;
+  cambiar de dock cierra menú y prompt.
+- **Renombrar** abre un prompt con el nombre actual, valida `.lua`/`.zson` sin
+  separadores de ruta, conserva la carpeta y la ranura (pestañas, code pane y
+  ruta de guardado siguen apuntando al mismo archivo). **Borrar** pide un
+  segundo clic («Delete (confirm)») y, si el archivo era una pestaña, la
+  elimina y deja activa otra o el pane vacío. **Importar** copia desde una ruta
+  tecleada a la carpeta abierta, rechaza colisiones de nombre y cachea el
+  fuente si es Lua.
+- **Sin I/O en el frame.** El clic solo llena `UiDriver.pending_file_op`; `main`
+  lo drena junto a `flushScriptEdit`, antes del guardián de memoria. La lógica
+  de disco vive en `src/tools/editor/asset_actions.zig` (rename/remove/import,
+  sin sobrescritura) con 5 tests en `zig build test`.
+- Renombrar o borrar el archivo en pantalla se bloquea con cambios sin
+  guardar, igual que cambiar de pestaña.
+- Verificado: `zig build`, `zig build test` (5/5 de asset_actions), `zig build
+  test-rmlui-ui` (el menú y el prompt existen y arrancan ocultos; 21/22 clics).
+  Sin captura: Dawn no arranca en este entorno.
+
+### Duplicar y crear carpeta (`2026-12-05`)
+
+- **Duplicate** copia el asset a la misma carpeta con el primer nombre libre
+  («player copy.lua», «player copy 2.lua»…). El nombre se elige fuera del frame,
+  donde además se instala el nuevo tile y se cachea el fuente Lua. Bloqueado si
+  el archivo abierto tiene cambios sin guardar (la copia sería la versión de
+  disco, no el buffer).
+- **New Folder…** pide un único segmento (sin `/`, `\`, `.` ni `..`), crea el
+  directorio, lo inserta ordenado en el árbol (`asset_scan.addFolderSorted`,
+  respetando las 12 filas) y navega a él. Un nombre existente se reporta sin
+  tocar nada.
+- **Menú contextual con o sin tile.** Clic derecho sobre un tile muestra las
+  acciones del archivo; sobre espacio vacío del panel, las de carpeta. El menú
+  ya no depende de que haya una fila seleccionada (`file_menu_open` es el flag
+  de visibilidad y el slot es opcional).
+- **Tests:** `asset_actions` sube a 7 (crear carpeta y nombres de copia) y
+  `asset_scan` a 4 (inserción ordenada tras el arranque).
+- Límite conocido: una carpeta nueva bajo `scripts/` reaparece tras reiniciar;
+  una carpeta nueva en la raíz solo existe en la sesión, porque el escaneo de
+  raíz no recorre directorios.
+- Verificado: `zig build`, `zig build test`, `zig build test-rmlui-ui`. Sin
+  captura: Dawn no arranca en este entorno.
+
+### Carpetas creadas persistentes (`2026-12-05`)
+
+- El límite anterior queda cerrado sin ensanchar el escaneo: crear una carpeta
+  escribe su ruta en `.ember/folders` (`asset_actions.rememberFolder`, sin
+  duplicados y fuera del frame) y el arranque la recorre un nivel
+  (`asset_scan.loadRemembered`), de modo que vuelven la fila y los assets
+  importados en ella. Vale también para carpetas dentro de `scripts/globals`,
+  que el recorrido de `scripts/` no alcanza.
+- El manifiesto se valida al cargar: líneas vacías, rutas absolutas, `..`,
+  `\\` o demasiado largas se ignoran; una carpeta borrada por fuera no abre y
+  desaparece del árbol. Un fallo de escritura deja la carpeta usable en la
+  sesión y solo se registra en consola.
+- **Tests:** `asset_scan` 6 (carpeta recordada con su asset, path del
+  manifiesto) y `asset_actions` 8 (manifiesto idempotente).
+- Verificado: `zig build`, `zig build test`, `zig build test-rmlui-ui`. Sin
+  captura: Dawn no arranca en este entorno.
+
+### Renombrar carpeta desde el árbol (`2026-12-05`)
+
+- Clic derecho sobre una fila del árbol abre el mismo menú contextual con una
+  sola acción de carpeta: **Rename folder** (se ocultan duplicar, borrar e
+  importar, que apuntan a un archivo o a la carpeta abierta). La raíz no es
+  objetivo: renombrarla no tiene sentido y su clic derecho sigue abriendo las
+  acciones de carpeta.
+- El prompt pide un único segmento (sin `/`, `\\`, `.` ni `..`), el nombre se
+  compara con el actual y `asset_actions.renameFolder` rechaza un destino
+  existente. Tras el `rename` de directorio, `main` reescribe con
+  `asset_actions.remapPrefix` las filas del árbol y los paths de los tiles,
+  reordena (un nombre nuevo puede cambiar el padre/hijo), y `UiDriver.folderRenamed`
+  corrige la carpeta abierta y la ruta recordada del code pane. Las pestañas
+  leen del mismo array de paths, así que su título cambia solo.
+- El manifiesto se reescribe entero desde las filas vivas
+  (`asset_actions.rememberFolders`), lo que además cierra el caso de renombrar
+  una carpeta creada por el editor: la entrada vieja desaparece sin lógica de
+  reescritura por líneas. Al cargar se saltan las carpetas que el recorrido ya
+  encontró, para no duplicar tiles.
+- **Tests:** `asset_scan` 6 y `asset_actions` 9 (rename de directorio con su
+  contenido y `remapPrefix` por segmento).
+- Verificado: `zig build`, `zig build test`, `zig build test-rmlui-ui`,
+  `zig build stubs` y `scripts/check-stubs-sync.sh`. Sin captura: Dawn no
+  arranca en este entorno.
+
+### Content Browser completo: proyecto entero, búsqueda, filtros y detalles (`2026-12-07`)
+
+- **El escaneo ya no es una muestra.** `asset_scan` recorre el proyecto entero
+  (hasta `max_depth = 5`) y lista **cada archivo regular**, no solo `.lua` y
+  `.zson`: imágenes, audio, fuentes, tile maps, datos… con orden alfabético
+  insensible a mayúsculas. Se saltan las entradas ocultas (`.git`, `.zig-cache`,
+  `.tools`, `.ember`), los artefactos de build (`zig-out`, `zig-pkg`), las
+  dependencias (`libs`) y el código/documentación del motor (`src`, `docs`,
+  `meta`), que en este repositorio llenarían todas las ranuras antes de llegar a
+  `assets/`.
+- **Capacidad real:** 128 assets (antes 24), 64 carpetas (antes 12) y rutas de
+  160 bytes (antes 64). Los buffers de código por tile pasan al heap
+  (`boot_alloc`): 128 × 16 KiB × 2 ya no caben con holgura en la pila del
+  editor. El manifiesto `.ember/folders` y los buffers de rename/import crecen
+  con los mismos límites.
+- **Metadatos en el mismo walk.** Cada entrada guarda tamaño y mtime
+  (`asset_scan.Meta`), en paralelo a los nombres y ordenados juntos, para que el
+  footer de detalles no haga un `stat` al hacer clic (nada de I/O en el frame).
+- **Toolbar del dock Project:** búsqueda por texto (input/change), chips de
+  tipo (All / Code / Scenes / Images / Audio / Data), y botones **+ Folder**,
+  **Import** y **Refresh**. El filtro y la búsqueda se aplican sobre la carpeta
+  abierta; el estado vacío dice si es una carpeta vacía o un filtro sin
+  coincidencias.
+- **Breadcrumb navegable:** `Assets / scripts / ai` con cada segmento clicable,
+  botón de subir un nivel (icono `chevron-left`) y resaltado del nivel actual.
+  Sustituye al `dock_folder` de texto plano.
+- **Footer de detalles:** nombre, tipo, tamaño legible y fecha del tile
+  seleccionado; sin selección, «N assets · M folders».
+- **Icono por tipo y tinte por clase:** script, escena, prefab, imagen, audio,
+  fuente, tilemap, tileset, texto y datos; el grid tiñe azul/ámbar/verde para
+  código/imagen/audio. Un archivo sin vista de editor (imagen, sonido) se
+  selecciona y se describe, pero **no** ocupa `selected_tile`: el code pane
+  sigue editando el script anterior y un guardado no puede escribir sobre la
+  imagen.
+- **Atajos** en el dock Project: `Ctrl+F` enfoca la búsqueda, `Enter` abre el
+  tile seleccionado, `F2` lo renombra, `Supr` lo borra (dos pasos, como el
+  menú) y `Retroceso` sube una carpeta. No se disparan mientras un campo de
+  texto tiene el foco.
+- **Refresh** re-ejecuta el escaneo fuera del frame, re-siembra los caches de
+  código y valida la carpeta abierta y la selección (`UiDriver.browserRefreshed`).
+- **Limitación conocida:** el `overflow-y: scroll` de RmlUI rompe el
+  hit-testing de los hijos (el test de clics deja de ver `folder_row_0`), así
+  que árbol y grid usan `overflow: hidden`: el dock es redimensionable por su
+  splitter, pero no se desplaza con la rueda.
+- **Tests:** `asset_scan` 8 (tipos, orden, profundidad, manifiesto), `ui_driver`
+  3 nuevos (regla de visibilidad, clasificación, formato de tamaño/fecha),
+  `rmlui_ui_test` comprueba `folder_row_63`, `file_row_127` y el cromo nuevo.
+- Verificado: `zig build`, `zig build test` (71/71 steps), `zig build
+  test-rmlui-ui` y `zig build test-assets`. Sin captura: Dawn no arranca en este
+  entorno.
+
+### Content Browser: scroll, flechas, multi-selección y thumbnails (`2026-12-07`)
+
+- **Scroll nativo sin romper clics.** `overflow-y: scroll` en RmlUI hace que los
+  hijos dejen de recibir clics (el propio test `test-rmlui-ui` lo demostró:
+  `folder_row_0` dejó de responder), así que árbol y grid quedan con
+  `overflow: hidden` y el contenido se mueve con `SetScrollTop`/`GetScrollTop`
+  expuestos por el shim (`ember_rmlui_set_scroll_top_by_id`,
+  `ember_rmlui_scroll_top_by_id`). La rueda sobre cualquiera de los dos
+  consume el evento (no se reenvía a RmlUI) y el offset se acota contra la
+  altura del contenido y del viewport. `test-rmlui-ui` comprueba que el offset
+  se aplica, que la fila se mueve y que sigue siendo clicable en su nueva
+  posición.
+- **Navegación por flechas:** izquierda/derecha mueven un tile, arriba/abajo una
+  fila completa según las columnas reales del grid; la fila destino se
+  desplaza a la vista. Se desactiva mientras un campo de texto (búsqueda o
+  prompt) tiene el foco.
+- **Multi-selección:** Ctrl+Clic alterna un tile (marcado en `multi`,
+  independiente de `asset_row`), un clic normal la limpia, y el footer muestra
+  «N assets selected». `Supr`/Delete del menú borra toda la selección en una
+  sola operación drenada (`FileOp.delete` ahora lleva una lista de paths) y
+  actualiza tiles, pestañas y metadatos.
+- **Thumbnails:** un tile de imagen muestra la imagen real
+  (`tile-thumb`, sin tinte) cuando pesa ≤ 256 KB y su nombre es seguro para el
+  markup; si no, el icono de cámara. El límite es de memoria: RmlUI decodifica
+  la textura a tamaño completo.
+- **Drag and drop:** arrastrar un tile (botón izquierdo) y soltarlo sobre una
+  fila del árbol encola un `rename` a `carpeta/nombre`. La suelta se entrega a
+  RmlUI fuera del tile (`mouseMove(-1,-1)` antes del release), de modo que se
+  limpia el estado pulsado SIN abrir el archivo; soltar en la carpeta donde ya
+  vive no hace nada y deja el clic normal. La composición del destino es una
+  función pura (`moveDestination`) con test propio.
+- **Borrar carpeta:** el menú contextual de una fila del árbol muestra ahora
+  también **Delete folder** (mismo botón `tile_delete`, dos pasos de
+  confirmación). `asset_actions.removeFolder` hace `deleteTree`; `main` elimina
+  las filas hijas, los tiles de debajo, refresca el manifiesto y
+  `UiDriver.folderTreeDeleted` navega fuera si la carpeta abierta estaba
+  dentro. La raíz nunca es objetivo.
+- **Tests:** `ui_driver` suma el caso del thumbnail (pequeño, grande,
+  desconocido y nombre no seguro); `asset_actions` suma el borrado de carpeta
+  con su contenido; `test-rmlui-ui` añade `folder_row_1` al circuito de clics
+  y valida el scroll programático.
+
+### Content Browser: file watch y tests de integración (`2026-12-07`)
+
+- **File watch del navegador.** Con el dock Project visible se crea un
+  `DirectoryWatcher` (inotify) sobre la carpeta abierta, re-armado al navegar
+  porque una watch de directorio no es recursiva. Un cambio externo (otro
+  editor, un checkout) encola `FileOp.refresh`; el re-escaneo ocurre fuera del
+  frame, igual que el resto de operaciones de disco. Sin eventos no hay
+  syscalls, y al ocultar el dock se libera el descriptor.
+- **Los tests de `ui_driver` sí se ejecutan.** El root de tests del editor solo
+  recolecta los `test` de los archivos referenciados desde su bloque de test;
+  `ui_driver.zig` no estaba, así que sus casos (visibilidad del browser,
+  clasificación por tipo, formato de tamaño/fecha, thumbnails, destino de
+  drag&drop) no corrían. Añadido al bloque y verificados.
+- **Test de integración de drag&drop** sobre el documento real (contexto RmlUI
+  headless): press en `file_row_0`, release sobre `folder_row_2`, y se
+  comprueba que `pending_file_op` es un `rename` de `scripts/player.lua` a
+  `prefabs/player.lua` y que no se abrió ninguna pestaña (la suelta se suprime).
+- **Thumbnail a nivel DOM:** `test-rmlui-ui` comprueba que el markup del icono
+  se convierte en un `<img>` real dentro de la celda del tile.
+- **`selectRange`** guarda el caso `n == 0` (lista visible vacía) antes de
+  indexar.
+
+### Content Browser: vista de lista y orden por columna (`2026-12-07`)
+
+- **Orden configurable.** El toolbar añade `browser_sort`, que cicla
+  `Name asc → Name desc → Type asc → … → Date desc → Name asc`. El comparador
+  (`lessForSort`) usa la clave elegida sobre los metadatos capturados en el
+  arranque (nombre, tipo, tamaño, fecha) y desempata SIEMPRE por nombre, así
+  que el orden es total y estable; `nextSort` es pura y se prueba sola.
+- **Orden de display, slots estables.** `file_names`/`file_metas` no se
+  reordenan: se mantiene `order: [max_tiles]usize` con los slots visibles ya
+  filtrados y ordenados, y cada fila del grid resuelve `order[row]`. Las
+  pestañas, el code pane y los caches por slot siguen apuntando al mismo
+  archivo. `order` se recalcula solo cuando algo cambia (carpeta, filtro,
+  búsqueda, orden, alta/baja de archivos), nunca por frame.
+- **Vista de lista.** `browser_list` alterna tiles y lista. Es la MISMA fila
+  fija (`file_row_N`) con la clase `list`: una línea de 22 px, icono + nombre +
+  columna de metadatos (`file_meta_N`: tipo, tamaño y fecha). El grid cambia a
+  `flex-direction: column`; no hay markup nuevo por archivo, solo la columna de
+  metadatos añadida a las 128 filas preasignadas.
+- **Todo el hit-testing resuelve filas → slots:** clic, menú contextual,
+  flechas, Shift+Clic y drag&drop usan `order`, de modo que la posición visual
+  y la identidad del archivo no pueden divergir.
+- **Tests:** `ui_driver` suma el ciclo completo de `nextSort` y el comparador
+  (nombre asc/desc, tamaño, fecha, tipo y desempate); `test-rmlui-ui` comprueba
+  que `browser_sort`, `browser_list` y `file_meta_0/127` existen en el
+  documento.
+
+### Content Browser: panel de preview del asset (`2026-12-07`)
+
+- **`asset_preview`, markup fijo como `file_prompt`:** título con el nombre,
+  imagen (la textura real si es una imagen ≤ 256 KB y su path es seguro para el
+  atributo; si no, el icono del tipo), línea de metadatos (tipo · tamaño ·
+  fecha) y el path completo. Todo sale de los metadatos capturados en el
+  arranque: abrir el panel no lee el disco.
+- **Se abre con doble clic** en un tile sin vista de editor (imagen, audio,
+  datos…) o con **Espacio** sobre el asset seleccionado. Se cierra con su
+  botón, con `Escape` (vía `closeMenus`) o al navegar.
+- **`previewSource` y `previewText` son puras y tienen test propio**; la
+  columna de metadatos de la vista de lista reutiliza `previewText` para que
+  panel y fila no puedan decir cosas distintas.
+- **Tests:** `ui_driver` suma el caso de la fuente de preview (imagen segura,
+  demasiado grande, no imagen) y el texto; el test de integración del
+  drag&drop comprueba que `browserPreview` abre el panel con título y
+  metadatos y que `closePreview` lo cierra; `test-rmlui-ui` valida que
+  `asset_preview`, `preview_img`, `preview_meta` y `preview_close` existen.
+
+### Content Browser: carpetas como tiles del grid (`2026-12-07`)
+
+- **`GridEntry` etiquetado.** El orden de display deja de ser una lista de
+  slots y pasa a ser `union(enum) { file: usize, folder: usize }`: una fila del
+  grid puede ser un archivo (slot estable) o una carpeta (índice del árbol).
+  `buildOrder` es una función pura que llena el orden con las carpetas hijas
+  directas primero (en el orden padre-hijo que ya mantiene el árbol) y después
+  los archivos filtrados y ordenados; solo se ordena la cola de archivos.
+- **Las carpetas se navegan, no se seleccionan.** Un clic o doble clic en un
+  tile de carpeta entra en ella, como la fila del árbol. Las flechas saltan por
+  encima de las carpetas para no romper `asset_row` (que es un slot de
+  archivo), y Shift+Clic marca solo los archivos del rango.
+- **Drag&drop sobre el grid.** Un tile de carpeta es destino válido: soltar un
+  archivo encima encola el `rename` a `carpeta/nombre` y suelta el evento fuera
+  del tile (no navega). El feedback `drop-target` ahora también se aplica al
+  tile de carpeta bajo el puntero, no solo a las filas del árbol.
+- **Menú contextual.** Clic derecho en un tile de carpeta abre el mismo menú de
+  carpeta que la fila del árbol (rename/delete folder).
+- **Tests:** `ui_driver` prueba `buildOrder` (carpetas primero, filtro por tipo
+  que conserva carpetas, búsqueda que filtra ambas mitades y orden por tamaño
+  sin mover la carpeta); el test de integración añade `scripts/ai`, comprueba
+  que `order[0]` es la carpeta, y que soltar sobre su tile encola
+  `scripts/ai/player.lua` sin navegar.
+
+### Content Browser: import con diálogo del escritorio (`2026-12-07`)
+
+- **Import deja de pedir una ruta tecleada como primera opción.** El botón del
+  toolbar y la entrada del menú contextual encolan `FileOp.import_pick`; `main`
+  lo drena fuera del frame e intenta `zenity --file-selection` y luego
+  `kdialog --getopenfilename`. Si el diálogo existe, el archivo elegido se
+  copia a la carpeta abierta (sin sobrescribir) y se instala como tile; cancelar
+  solo informa.
+- **Fallback sin diálogo:** si ninguno de los dos binarios está instalado se
+  abre el prompt de ruta de siempre (`UiDriver.openImportPrompt`), así que
+  importar nunca deja de ser posible.
+- **En este entorno no hay diálogo nativo**: ni `zenity` ni `kdialog` están
+  instalados, así que aquí se ejercita el fallback. Para ver el diálogo real
+  hace falta instalar uno de los dos en la máquina (paso del usuario).
+- **Test:** el test de integración despacha el clic del botón Import y
+  comprueba que la operación encolada es `import_pick`.
+
+### Content Browser: import picker dentro del editor (`2026-12-07`)
+
+- **Import abre un picker modal propio** (en la raíz de `#app`, no dentro del
+  dock, para que no lo recorte): 14 filas fijas, input de ruta, Go, Up, y
+  botones Import / Cancel / Desktop...
+- **Sin I/O en el frame:** el listado de un directorio se pide con
+  `FileOp.picker_list` y lo llena `main` fuera del frame
+  (`pickerBegin`/`pickerAdd`/`pickerEnd`). Si la ruta tecleada es un archivo,
+  se encola el import directamente; si no se puede abrir, el error va a la
+  línea de estado del picker.
+- **Navegación completa:** carpetas primero y luego nombres (orden de diálogo
+  de archivos), entradas ocultas fuera, doble clic en carpeta navega y en
+  archivo importa, Up sube, Go lista o importa la ruta tecleada. Teclado:
+  arriba/abajo mueven la selección, Enter activa; con el foco en el input,
+  Enter es Go.
+- **Import aplica la fila seleccionada** (o la ruta tecleada si no hay fila):
+  reutiliza el mismo `FileOp.import` del path tecleado, así que no hay una
+  segunda vía de escritura. El picker se cierra al encolar.
+- **Desktop...** conserva el intento nativo `zenity`/`kdialog` cuando el
+  escritorio tiene uno; si no existe, lo dice en la línea de estado en vez de
+  cerrar el picker. En este entorno no hay ninguno instalado.
+- **Tests:** `joinPath` unitario; el test de integración abre el picker desde
+  el botón, le inyecta un listado (orden carpeta-primero comprobado), pulsa una
+  fila y Apply, y verifica el `import` encolado con source/dest exactos y el
+  modal cerrado; `test-rmlui-ui` valida los elementos nuevos.
+
+### Content Browser: cabeceras de columna ordenables (`2026-12-07`)
+
+- **Vista de lista con cabecera**: una fila `list_header` con Name / Type /
+  Size / Date, alineada con las columnas de cada fila (mismo padding izquierdo
+  y anchos 263/90/80/130 px).
+- **Clic en cabecera = ordenar**: fija esa clave; si ya era la activa, invierte
+  la dirección (`headerSort`). Es el MISMO estado que el botón cíclico del
+  toolbar (`sort_key`/`sort_desc` → `order_dirty`), no un segundo mecanismo.
+  La cabecera activa se marca con `active` y el marcador `^`/`v`.
+- **La columna de metadatos de cada fila** pasa a ser tres spans con los
+  mismos anchos que las cabeceras (`listMetaMarkup`), en vez de una línea de
+  texto corrida, para que Type/Size/Date queden alineados.
+- El header solo existe en vista de lista: al alternar, `applyListView`
+  muestra/oculta la cabecera y baja el grid 22 px.
+- **Tests:** `headerSort` unitario (clave nueva asciende, activa invierte); el
+  test de integración pulsa `browser_list` y luego `col_size` dos veces y
+  `col_name`, comprobando el estado; `test-rmlui-ui` valida que
+  `list_header` y `col_*` existen.
+
+### Content Browser: multi-selección de carpetas (`2026-12-07`)
+
+- **Ctrl+Clic alterna** una fila del árbol de carpetas; **Shift+Clic extiende
+  el rango** desde el ancla; un clic normal navega y limpia el conjunto. Las
+  filas elegidas se marcan con la misma clase `selected` que la carpeta abierta.
+  La regla de rango es `markRange` (una sola para ambos browsers) y tiene test.
+- **Borrado en lote por el drain existente:** `FileOp.delete_folder` pasa a
+  llevar una lista de paths. `UiDriver.deleteSelectedFolders` (el handler del
+  menú, con la confirmación en dos pasos de siempre) usa la selección completa
+  si hay más de una carpeta, o la fila del menú si no. `main` borra cada árbol,
+  poda filas y tiles por prefijo, y revalida la carpeta abierta y la selección
+  con `browserRefreshed`.
+- **Rename sigue siendo de una carpeta**: un nombre nuevo no se puede repartir
+  entre N; el menú renombra la fila objetivo y el conjunto queda para borrar.
+- **Tests:** `markRange` unitario (extremos en cualquier orden, rango de uno,
+  fuera de límites); el test de integración hace Ctrl+Clic en dos filas,
+  comprueba el conjunto, ejecuta el borrado en dos pasos y verifica la
+  `FileOp.delete_folder` con los dos paths exactos.
+
+### Content Browser: navegación por teclado del árbol (`2026-12-07`)
+
+- **Cursor de fila propio** (`folder_cursor`), independiente de la carpeta
+  abierta y de la multi-selección: `↑`/`↓` lo mueven, `Home`/`End` saltan a los
+  extremos y `Enter` abre la fila del cursor (o la fila bajo el puntero si aún
+  no hay cursor). Al navegar se limpia: la carpeta abierta es el highlight.
+- **El puntero decide qué pane manejan las flechas**, como haría el foco en un
+  content browser real: sobre el árbol mueven el árbol; fuera, el grid.
+  Izquierda/derecha siguen siendo del grid.
+- **La fila del cursor se mantiene visible** ajustando el scroll del árbol
+  (22 px por fila) y se resalta con la clase `cursor`.
+- La regla de movimiento es `moveRow`, pura: clamp a la lista y primer
+  movimiento desde el extremo correcto.
+- **Tests:** `moveRow` unitario (árbol vacío, primer movimiento en ambos
+  sentidos, clamp); en el test de integración, con el puntero sobre el árbol,
+  `↓` siembra el cursor en 0, `End` lo lleva al final, `Enter` navega a
+  `scripts/ai`, y `Home` lo vuelve a sembrar tras la navegación.
+
+### Content Browser: acciones de escritorio del menú (`2026-12-07`)
+
+- El menú contextual de un tile o de una fila del árbol añade **Open
+  Externally** (`xdg-open`) y **Copy Path** (portapapeles), ambos sobre el
+  archivo o la carpeta objetivo del menú.
+- **Se enrutan como `FileOp`** (`open_external` / `copy_path`) y `main` los
+  drena fuera del frame: `xdg-open <path>` para abrir; para el portapapeles se
+  prueba `wl-copy`, luego `xclip` y `xsel`, con el path pasado como `$1` de
+  `sh -c` (nunca interpolado en el script, así que un nombre no puede inyectar).
+- `externalOp` es pura: construye la op con el payload exacto (o null para un
+  path vacío) y tiene test unitario.
+- **Tests:** el de integración fija el slot del menú y despacha ambos botones,
+  comprobando el `FileOp` encolado con el path exacto. El drain no se ejecuta
+  en tests: abrir una app o pisar el portapapeles del usuario son efectos que
+  una suite no debe provocar.
+- En este entorno existen `xdg-open` y `wl-copy`; si faltara la herramienta, el
+  drain lo reporta en la consola del editor.
+
+### Content Browser: zoom de tiles (`2026-12-07`)
+
+- **`browser_zoom` en el toolbar** cicla `Size: S → M → L`. El grid recibe
+  `zoom-small` o `zoom-large` (M es la base) y el RCSS cambia el tamaño del
+  tile, del icono y del nombre.
+- Las filas son las MISMAS fijas; el zoom solo cambia tamaños y la aritmética
+  que depende de ellos: `tileStride` (columnas que caben) y `tileRowHeight`
+  (clamp del scroll y salto de flechas) se usan ahora en la rueda, el clamp y
+  la navegación.
+- En vista de lista las clases de zoom no se aplican: la fila de lista tiene
+  su propia altura fija y no debe heredar el tamaño de tile.
+- `nextZoom` y `zoomLabel` son puras, con test unitario; `test-rmlui-ui`
+  comprueba que el control existe.
+
+### Content Browser: selección vs navegación en tiles de carpeta (`2026-12-07`)
+
+- **Un clic en un tile de carpeta solo selecciona**, como Unreal: resalta el
+  tile y su fila del árbol (comparten `folder_multi`), el footer de detalles
+  describe la carpeta («Folder · double-click or Enter to open») y pasa a ser
+  el objetivo por defecto de `F2`, `Supr` y del menú contextual.
+- **Doble clic o Enter navega.** El Enter del árbol y el del grid comparten
+  `folderOpenCursor`, que prioriza el tile seleccionado, luego el cursor de
+  teclado y por último la fila bajo el puntero.
+- **Un solo primario a la vez:** seleccionar un archivo, mover el cursor del
+  árbol o navegar limpia la selección de carpeta del grid.
+- **Test de integración:** clic en el tile de `scripts/ai` → seleccionado y
+  sin navegar; `Enter` → navega; vuelta a `scripts` con un clic en el árbol.
+
+### Content Browser: multi-selección de tiles de carpeta (`2026-12-07`)
+
+- **Ctrl+Clic en un tile de carpeta alterna** en el MISMO conjunto que usa el
+  árbol (`folder_multi`): una sola selección, dos vistas, y ambas filas se
+  resaltan. **Shift+Clic extiende** el rango en orden del GRID, no del índice
+  de carpeta (que es el orden del árbol): `markFolderRange` es pura y tiene
+  test.
+- Un clic normal sigue seleccionando una sola carpeta; doble clic o `Enter`
+  navega. El footer muestra «N folders selected» cuando hay más de una.
+- **Borrado en lote desde el grid:** `browserDelete` sobre la selección de
+  carpetas usa el conjunto completo y lo enruta por el drain existente
+  (`deleteSelectedFolders` → `FileOp.delete_folder`), con la confirmación en
+  dos pasos de siempre.
+- **Test de integración:** Ctrl+Clic en el tile de `scripts/ai` y en la fila
+  `prefabs` del árbol deja el conjunto `{2,3}`; dos `browserDelete` encolan la
+  op con `count = 2`.
+
+### Content Browser: rename inline de tiles (`2026-12-07`)
+
+- **F2 / Rename sobre un tile de archivo ya no abre el prompt flotante**:
+  muestra el input preasignado `file_edit_N` en la propia fila, con el nombre
+  actual, y lo enfoca. Es la misma arquitectura fija: 128 inputs ocultos, cero
+  markup creado en un frame.
+- **Commit con Enter o pérdida de foco** → la validación compartida
+  (`renameOutcome` + `queueFileRename`) y el mismo `FileOp.rename` que usa el
+  prompt, así que ambos editores no pueden divergir. Un fallo de validación
+  deja el editor abierto con el motivo en la barra de estado.
+- **Escape o navegar cancela.** Al cancelar, el input se reescribe con el
+  nombre actual antes de ocultarse, para que el `change` del blur sea un no-op.
+- Las carpetas siguen usando el prompt flotante (es el editor que además crea
+  y mueve).
+- **Tests:** `renameOutcome` unitario (extensión distinta, nombre con carpeta,
+  vacío, oculto, sin cambio); en el test de integración, `browserRename` deja
+  `inline_slot`, se escribe el nuevo nombre y se despacha `change`, y se
+  verifica el `rename` encolado exacto con el editor cerrado.
+
+### Content Browser: rename inline en el árbol (`2026-12-07`)
+
+- **Las filas del árbol pasan a `<span id="folder_label_N">` + `<input
+  id="folder_edit_N">`**: el driver escribe el texto en el span y no en la
+  fila, porque un `setText` a nivel de fila destruiría el input preasignado.
+- **F2 / Rename folder (menú o tile) abre el input en la propia fila** con el
+  nombre actual. Enter o pérdida de foco validan con `folderRenameOutcome` (un
+  solo segmento, sin `.`/`..`, sin cambio real) y encolan el mismo
+  `FileOp.rename_folder` de siempre; Escape o navegar cancela, reescribiendo el
+  input con el nombre actual antes de ocultarlo para que el `change` del blur
+  sea no-op. La raíz no es renombrable.
+- Corregido de paso: el buffer de texto de la fila era de 96 bytes y truncaba
+  basenames de hasta 160.
+- **Tests:** `folderRenameOutcome` unitario (válido, mismo nombre, con `/`,
+  `..`, vacío, raíz); en el test de integración, `browserRename` con
+  `folder_tile_selected = 3` deja `folder_inline_row = 3`, se escribe el nombre
+  y se despacha `change`, verificando el `rename_folder` exacto.
+
+### Content Browser: rename inline del tile de carpeta (`2026-12-07`)
+
+- El editor inline del grid opera ahora sobre la FILA de display, no sobre el
+  slot: `file_edit_N` es el input del propio tile, tanto si muestra un archivo
+  como una carpeta. `F2` sobre un tile de carpeta edita ESE tile (antes lanzaba
+  el input de la fila del árbol, que podía estar fuera de la vista) y el commit
+  enruta a `queueFolderRename`.
+- El menú contextual de un tile de carpeta también usa el input del tile
+  (`file_menu_from_grid`); abierto desde una fila del árbol mantiene
+  `folder_edit_N`.
+- Corregido de paso un bug real: el rename inline de archivos escribía en
+  `file_edit_{slot}` en vez de `file_edit_{row}`; con orden o filtros activos
+  podía editar el tile equivocado. Las filas y slots se resuelven con
+  `rowOfFile`/`rowOfFolder`.
+- **Tests:** el test de integración cubre ambos caminos: tile de carpeta
+  (`file_edit_0` → `rename_folder`) y fila del árbol (`folder_edit_3` →
+  `rename_folder`).
+
+### Content Browser: panel de detalles del asset (`2026-12-07`)
+
+- `asset_preview` deja de ser un preview mínimo: thumbnail más grande
+  (64×64), tipo · tamaño · fecha, **path completo del proyecto** y **GUID
+  estable** (`asset_<16 hex>` de `registry.AssetGUID.fromPath`). Todo sale de
+  los metadatos capturados en el arranque; abrirlo no lee el disco.
+- `syncPreview` sigue al asset mientras el panel está abierto: guarda un
+  fingerprint (path + tamaño + mtime) y solo rellena cuando cambia; si el
+  archivo desaparece, cierra el panel. Un rename o un rescan se reflejan sin
+  reabrir.
+- `guidText` es pura: mismo path → mismo id, paths distintos → ids distintos,
+  impreso con el mismo formato que el registro.
+- **Tests:** `guidText` unitario; en el test de integración se abre el panel de
+  `hero.png` y se verifican path y GUID exactos; `test-rmlui-ui` comprueba que
+  `preview_guid` existe.
+
+### Content Browser: sintaxis de búsqueda (`2026-12-07`)
+
+- El buscador entiende `type:<kind>`, `ext:<ext>` y `folder:<prefix>`,
+  combinables con texto libre (todos los términos deben aparecer):
+  `type:image ext:png folder:assets hero`.
+- **Parser puro y sin asignaciones** (`parseSearch` → `SearchQuery`): los
+  tokens se guardan prestados de la cadena de la query y `matches` decide
+  contra el path y el tipo de cada entrada.
+- `type:` acepta alias (`script`/`code`/`lua`, `image`/`texture`,
+  `audio`/`sound`, `folder`, …). Un valor desconocido se IGNORA en vez de
+  buscar el literal: escribir `type:i` no deja el browser en blanco. `ext:`
+  acepta `.lua` o `lua`. `folder:` es prefijo por segmento (`scripts` no
+  matchea `scripts2/x`). Se combina con los chips de tipo (AND).
+- **Tests:** parser unitario (texto libre, `type:`, `ext:` con y sin punto,
+  `folder:` con frontera de segmento, combinación y valor inválido) e
+  integración sobre el documento real: `type:folder` deja 1 tile, `ext:lua`
+  2 y `hero` 1 en la carpeta `scripts`.
+
+### Content Browser: selección por lazo (marquee) (`2026-12-07`)
+
+- **Arrastrar desde espacio vacío del grid** con el botón izquierdo dibuja un
+  rectángulo (`marquee_box`, `pointer-events: none`) y añade los tiles que
+  intersecta a la selección que existía al pulsar.
+- **Additivo y reversible:** en cada actualización se restauran las bases
+  (`multi` y `folder_multi` capturadas al pulsar) y luego se re-añaden los
+  hits; encoger el lazo deselecciona lo que ya no cubre. Cover tiles de archivo
+  y de carpeta por igual.
+- `rectsIntersect` es puro: solape real, justo fuera por cualquiera de los dos
+  ejes y banda de área cero (un clic simple) no tocan nada.
+- El lazo no consume eventos del router: press y release caen en elementos
+  distintos (grid vs tile), así que RmlUI no sintetiza un clic sobre el tile.
+- **Tests:** `rectsIntersect` unitario; en el test de integración se pasa a
+  vista de grid, se prepara una base con una carpeta y se arrastra desde el
+  espacio vacío a la derecha de la fila de tiles hacia el tile 1: 3 archivos
+  seleccionados, la carpeta base intacta y la banda oculta tras soltar.
+
+### Overlay del editor: índice id→elemento y coste medido (`2026-12-07`)
+
+- **El cuello era `GetElementById`.** RmlUI lo resuelve con un BFS del documento
+  entero (y una cola asignada por llamada), y el `sync` del editor lo usaba
+  ~1000 veces por frame. `EmberUiDocument` mantiene ahora un índice
+  `by_id`, invalidado en create/append/remove, en texto que cambia (el markup
+  puede crear hijos con id) y en `set_attr` (el id puede cambiar).
+- **Medido en el test de integración** (Debug, 10 muestras, dock Project con
+  4 tiles y 5 carpetas):
+  - sync: p50 **968 ms → 9 ms** (108×), max 1.29 s → 0.63 s;
+  - layout (`ember_rmlui_update`): p50 ~8 → ~10 ms.
+- **El presupuesto de ≤ 2 ms no se puede validar aquí**: ReleaseFast y
+  ReleaseSafe no enlazan en este entorno (símbolos UBSan indefinidos de las
+  librerías C precompiladas), así que solo existen números de Debug. Hay que
+  re-medirlo en una build release.
+- La caché queda cubierta por el test de DOM dinámico de `test-rmlui-ui`
+  (crear, añadir, escribir markup y eliminar un elemento).

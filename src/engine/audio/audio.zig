@@ -164,11 +164,24 @@ pub const VTable = struct {
         out_pcm: *Pcm,
     ) DecodeError!void,
 
+    /// File BYTES in, PCM out: the twin of `decode` for bytes the caller
+    /// already has (an export's `.pak`, an embedded sound). Optional; a
+    /// backend without it falls back to decoding the path.
+    decodeMemory: ?*const fn (
+        allocator: std.mem.Allocator,
+        bytes: []const u8,
+        out_pcm: *Pcm,
+    ) DecodeError!void = null,
+
     /// Opens a STREAMING decoder: a file read in chunks instead of decoded
     /// into one buffer. Opening touches the filesystem, so it is LOAD TIME
     /// only; the reads go through `streamRead`, which the MAIN thread calls
     /// ahead of the mixer (never the device thread — spec §3.4, §10).
     streamOpen: ?*const fn (path: []const u8, out: *StreamInfo) StreamError!?*anyopaque = null,
+    /// The memory twin of `streamOpen`: the bytes are already read (by the
+    /// caller's VFS). The backend copies what it must keep: the caller frees
+    /// its buffer as soon as this returns.
+    streamOpenMemory: ?*const fn (bytes: []const u8, out: *StreamInfo) StreamError!?*anyopaque = null,
     /// Reads up to `frames` frames into `out` (interleaved f32, `channels`
     /// wide) and returns how many it produced. 0 = end of the source. Called
     /// only from the main thread, into a ring the device thread never touches
@@ -248,12 +261,29 @@ pub const Device = struct {
         return self.vtable.decode(allocator, path, out_pcm);
     }
 
+    /// Decode bytes the caller already read (through its VFS, say). Falls
+    /// back to `UnsupportedFormat` when the backend has no memory decoder.
+    pub fn decodeMemory(
+        self: Device,
+        allocator: std.mem.Allocator,
+        bytes: []const u8,
+        out_pcm: *Pcm,
+    ) DecodeError!void {
+        const f = self.vtable.decodeMemory orelse return error.UnsupportedFormat;
+        return f(allocator, bytes, out_pcm);
+    }
+
     /// Opens a streaming decoder. `UnsupportedFormat` when the backend has no
     /// streaming support at all (the fake test backend), so the caller can fall
     /// back to a full decode instead of failing.
     pub fn streamOpen(self: Device, path: []const u8, out: *StreamInfo) StreamError!?*anyopaque {
         const f = self.vtable.streamOpen orelse return error.UnsupportedFormat;
         return f(path, out);
+    }
+
+    pub fn streamOpenMemory(self: Device, bytes: []const u8, out: *StreamInfo) StreamError!?*anyopaque {
+        const f = self.vtable.streamOpenMemory orelse return error.UnsupportedFormat;
+        return f(bytes, out);
     }
 
     pub fn streamRead(self: Device, handle: ?*anyopaque, out: [*]f32, frames: u32) u32 {

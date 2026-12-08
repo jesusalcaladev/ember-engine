@@ -87,6 +87,10 @@ pub const TextureFormat_RGBA8UnormSrgb: c_uint = 0x00000017;
 /// upstream numbering — the two differ from BGRA8 onward.
 pub const TextureFormat_RGBA16Float: c_uint = 0x00000028;
 pub const TextureFormat_R8Unorm: c_uint = 0x00000001;
+/// The shadow interval map: two half floats per texel. NOT `rg16unorm` —
+/// WebGPU core has no normalized 16-bit two-channel format, so the interval is
+/// stored as halves. 0x15 is this checkout's `webgpu.h` value.
+pub const TextureFormat_RG16Float: c_uint = 0x00000015;
 pub const TextureFormat_Depth24PlusStencil8: c_uint = 0x0000002F;
 pub const TextureFormat_Depth32Float: c_uint = 0x00000030;
 pub const TextureFormat_Depth24Plus: c_uint = 0x0000002E;

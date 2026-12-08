@@ -71,3 +71,4 @@ other workflow — record the same batch and run `Model.validate()` on the
 resulting document — is p50 **0.852 ms / p99 2.145 ms** against a 3 ms budget.
 The benchmark uses a real freeing allocator for the model because the frame
 arena cannot reclaim the per-edit payloads between samples.
+

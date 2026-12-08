@@ -192,6 +192,20 @@ pub const Lighting = struct {
     /// Contact darkening where geometry meets a surface. Keeps props from
     /// looking like they float above the ground.
     ao_strength: f32 = 0.6,
+    /// Strength of specular highlights on sprites with authored normal maps.
+    /// 0 (the default) turns specular off and leaves the diffuse look exactly
+    /// as it was. The highlight's width is the atlas material's roughness.
+    specular: f32 = 0.0,
+    /// Height given to a MANUAL occluder whose component left `height` at -1,
+    /// in world units. Automatic occluders take their sprite's visual height
+    /// instead. 64 is knee-high: tall enough that a wall casts a shadow, short
+    /// enough that no existing scene had to be re-authored for heights.
+    default_occluder_height: f32 = 64,
+    /// Longest shadow a sun can project, in world units. A sun near the horizon
+    /// projects `height / tan(elevation)` and that is unbounded at 0 degrees;
+    /// this is where it stops, so a sunset costs a mask and not a whole screen
+    /// fill.
+    max_shadow_length: f32 = 4096,
 };
 
 pub const Physics = struct {
@@ -301,6 +315,11 @@ pub const Scripts = struct {
     /// the start order) and it keeps the scene file free of paths: the project
     /// decides what "script 1" means, the scene decides that an actor runs it.
     behavior: []const []const u8 = &.{},
+    /// Opt-in: run scripts marked `-- @ember-parallel` on real OS threads.
+    /// Off by default; the single-VM path remains the compatibility baseline.
+    parallel: bool = false,
+    /// Worker threads for the parallel Lua host (clamped at runtime).
+    parallel_workers: i32 = 4,
 };
 
 /// One named action and the device names that trigger it. Bindings are names,
@@ -328,6 +347,16 @@ pub const default_path = "project.config";
 /// display a broken config in order to fix it).
 pub fn load(allocator: Allocator, path: []const u8) !*Config {
     return loadDiag(allocator, path, null);
+}
+
+/// Loads a config from BYTES the caller already has (a mounted `.pak`, an
+/// in-memory document). Same parser and diagnostics, no filesystem.
+pub fn loadText(allocator: Allocator, text: []const u8, diag: ?*parser.Diagnostics) !*Config {
+    var parsed = try parser.parseDiag(allocator, text, diag);
+    errdefer parsed.deinit();
+    const self = try allocator.create(Config);
+    self.* = parsed;
+    return self;
 }
 
 /// `load` with a diagnostics sink: on failure `diag` names the line and what

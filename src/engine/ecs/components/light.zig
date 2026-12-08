@@ -245,6 +245,15 @@ pub const PointLight2D = struct {
     /// Falloff exponent. 1 is the default above; higher concentrates the light
     /// into the middle of its radius.
     attenuation: f32 = 1,
+    /// How high above the floor the light sits, in WORLD units. 0 is the
+    /// legacy behaviour: the lamp is treated as lying on the floor, so a
+    /// blocker's shadow runs to the edge of the light's reach.
+    ///
+    /// Raising it shortens the shadow of a blocker of height `z` to
+    /// `t * zL / (zL - z)` (see `Lighting.buildShadowMaps`), and tilts the
+    /// diffuse normal towards the lamp. A lamp at 200 over a 50-tall crate
+    /// therefore casts a shadow only a third longer than the crate is far.
+    height: f32 = 0,
 };
 
 /// A spotlight: a cone, with a soft edge. Godot's `SpotLight2D`.
@@ -267,6 +276,9 @@ pub const SpotLight2D = struct {
     /// makes a spotlight look like a spotlight rather than a triangle.
     penumbra: f32 = 0.2,
     attenuation: f32 = 1,
+    /// Height above the floor, in world units. Same meaning and same finite
+    /// shadow rule as `PointLight2D.height`.
+    height: f32 = 0,
 
     /// The cone's half-angle, clamped so a zero-width cone does not become a
     /// full circle and a negative one does not invert.
@@ -285,12 +297,19 @@ pub const DirectionalLight2D = struct {
     base: LightBase = .{},
     /// Direction the light travels, radians. 0 is to the right.
     angle: f32 = 0,
-    /// 0..1, how high above the scene the light sits. 0 is a light grazing the
-    /// floor with infinitely long shadows; 1 is overhead with none. It scales
-    /// shadow LENGTH, which is the only reason a 2D scene needs a z coordinate.
+    /// Elevation, as a 0..1 dial that maps to a real sun angle:
+    /// `elevation = height * 90°`.
     ///
-    /// Stated in Godot's units rather than in world units on purpose: it is a
-    /// scene author's dial, and "a third of the way up" is what they mean.
+    /// It is the one number that decides how long every shadow is, because a
+    /// caster of height `h` casts `h / tan(elevation)` of shadow. 0 is the sun
+    /// on the horizon (shadows run off screen), 0.5 is 45° (a shadow exactly as
+    /// long as its caster is tall), 1 is overhead (no shadow at all).
+    ///
+    /// The name is Godot's and is kept so `.zson` files and Lua scripts that set
+    /// `height` keep working; the INSPECTOR labels it "Elevation". Only the
+    /// interpretation changed — from "how far the shadow sweep reaches" to
+    /// "how high the sun is", which is the same direction and the same zero,
+    /// so an existing scene's shadows still shorten as the dial goes up.
     height: f32 = 0.5,
     /// How far the light reaches in world units. 0 is unbounded.
     max_distance: f32 = 0,
@@ -476,6 +495,20 @@ pub const LightOccluder2D = struct {
     /// glass that blocks the sun but not the lamps) sets it.
     cull_mask: u32 = 0xffff_ffff,
     enabled: bool = true,
+    /// How tall the occluder is, in WORLD units, measured from `base`.
+    ///
+    /// -1 means AUTOMATIC: an `auto_sdf` occluder takes its sprite's visual
+    /// height (`size.y * scale.y`), and a manual polygon takes the project's
+    /// `lighting.default_occluder_height`. That is what keeps an existing scene
+    /// casting plausible shadows without anybody editing it.
+    ///
+    /// 0 is FLAT: the occluder blocks light but projects no height shadow, which
+    /// is what a floor decal or a ground-plane shape wants.
+    height: f32 = -1,
+    /// Z of the occluder's base, in world units. 0 sits on the floor; a value
+    /// above 0 is a floating object (a sign, a balcony), whose shadow therefore
+    /// starts away from the object rather than at its footprint.
+    base: f32 = 0,
 };
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -511,6 +544,13 @@ test "the four light kinds carry the defaults an unauthored scene needs" {
     const occ = LightOccluder2D{};
     try testing.expectEqual(OccluderMode.auto_sdf, occ.mode);
     try testing.expect(occ.enabled);
+    // Automatic height and floor-level base: an occluder added to an existing
+    // scene must keep casting a shadow of a plausible size with no authoring.
+    try testing.expectEqual(@as(f32, -1), occ.height);
+    try testing.expectEqual(@as(f32, 0), occ.base);
+    // A lamp defaults to lying on the floor, which is the legacy shadow rule.
+    try testing.expectEqual(@as(f32, 0), (PointLight2D{}).height);
+    try testing.expectEqual(@as(f32, 0), (SpotLight2D{}).height);
 }
 
 test "OccluderPolygon: area, bounds and even-odd containment" {

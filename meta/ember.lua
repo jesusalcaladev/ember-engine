@@ -22,6 +22,18 @@ function Actor:set_position(x, y) end
 ---@param dy number
 function Actor:translate(dx, dy) end
 
+---Linear velocity from the Velocity component (vx, vy). Not the physics body velocity.
+---@param self Actor
+---@return number vx in world units per second
+---@return number vy in world units per second
+function Actor:get_velocity() end
+
+---Sets the Velocity component linear velocity (vx, vy). Safe in parallel Lua workers (command-buffered).
+---@param self Actor
+---@param vx number
+---@param vy number
+function Actor:set_velocity(vx, vy) end
+
 ---Read-modify-write move: adds a delta to the actor's position in ONE call.
 ---@param self Actor
 ---@param dx number
@@ -161,28 +173,6 @@ function actor.from_entity(bits) end
 ---@return Actor the new actor
 function actor.spawn(x, y, opts) end
 
----Creates an actor with a registered Transform3D at (x, y, z). `opts.camera` also attaches a Camera3D; `opts.name` and `opts.script` work as in `actor.spawn`. The component sets are reserved at boot so the frame never allocates.
----@param x number world x
----@param y number world y
----@param z number world z
----@param opts table optional: name, camera, script
----@return Actor the new actor
-function actor.spawn3d(x, y, z, opts) end
-
----Sets the linear velocity of an actor with a registered Motion3D. The 3D physics system integrates it each fixed tick and resolves collisions.
----@param self Actor
----@param x number
----@param y number
----@param z number
-function Actor:set_velocity3d(x, y, z) end
-
----Reads the live linear velocity of a Motion3D actor (after gravity and collision response).
----@param self Actor
----@return number x
----@return number y
----@return number z
-function Actor:get_velocity3d() end
-
 ---The actor with that name, or nil. A world query, so it takes no `self`. The names in a scene are unique — the loader uniquifies a duplicate — so there is exactly one answer.
 ---@param name string the actor's name
 ---@return Actor the actor, or nil when there is none
@@ -297,36 +287,6 @@ function Actor:get_mass() end
 ---@param self Actor
 ---@return boolean true while the body is still moving
 function Actor:is_awake() end
-
----World-space x, y, z of this actor's registered Transform3D; zero triple when it has none.
----@param self Actor
----@return number x
----@return number y
----@return number z
-function Actor:get_position3d() end
-
----Writes x, y, z into this actor's Transform3D. No-op when the component is absent.
----@param self Actor
----@param x number
----@param y number
----@param z number
-function Actor:set_position3d(x, y, z) end
-
----Reads fov, aspect, near and far from this actor's registered Camera3D.
----@param self Actor
----@return number fov_y
----@return number aspect
----@return number near
----@return number far
-function Actor:get_camera3d() end
-
----Configures this actor's Camera3D as a perspective lens. No-op when the component is absent.
----@param self Actor
----@param fov_y number
----@param aspect number
----@param near number
----@param far number
-function Actor:set_camera3d(fov_y, aspect, near, far) end
 
 
 -- ── physics ──
@@ -739,10 +699,11 @@ function sprite.get_size(self) end
 ---@return number alpha
 function sprite.get_tint(self) end
 
----Loads an image, packs it into the shared atlas, and sets the sprite's texture slot and UV. The path is relative to the project root. It is a LOAD-TIME call: it reads a file and packs pixels, so it does not belong in a frame loop.
+---Loads an image, packs it into the shared atlas, and sets the sprite's texture slot and UV. If an image named `<path>.normal` exists beside it (hero.png -> hero.normal.png) it is packed as the atlas page's normal map, giving every sprite drawn from that page relief and, with lighting.specular on, a highlight. The path is relative to the project root. It is a LOAD-TIME call: it reads a file and packs pixels, so it does not belong in a frame loop.
 ---@param self Actor
 ---@param path string the image path, relative to the project root
-function sprite.set_image(self, path) end
+---@param roughness number? #0.4# the atlas page's material roughness, 0 (mirror) to 1 (matte). Width of the specular highlight, not its strength.
+function sprite.set_image(self, path, roughness) end
 
 
 -- ── point ──
@@ -1610,6 +1571,15 @@ function flow.is_in(self, name) end
 function flow.stack(self) end
 
 
+-- ── ember ──
+---Native fast path: writes N actor positions in ONE engine call. `bits` comes from `actor.entity_bits`; xs/ys are parallel number arrays. Non-finite values and dead handles are skipped. Capped at 4096 entries per call. Returns how many were written.
+---@param bits table array of entity handles (actor.entity_bits)
+---@param xs table array of world x positions
+---@param ys table array of world y positions
+---@return integer actors written
+function ember.batch_move(bits, xs, ys) end
+
+
 -- ── sm ──
 ---Declares a state as a CHILD of `parent`, which makes the parent COMPOUND: entering it enters the child's initial state, and the live state becomes a PATH — "running/walk". This is what turns sixteen flat states into three: "idle", "moving" (with "walk" and "run" under it) and "dead" are three states with a hierarchy, where flat they would be sixteen.
 ---@param self Actor
@@ -2018,88 +1988,6 @@ function vec2.snap(v, step) end
 ---@param b Vec2 segment end
 ---@return Vec2 the closest point on the segment
 function vec2.closest_point_on_segment(p, a, b) end
-
-
--- ── vec3 ──
----Builds a vector table with x, y and z. Allocates: keep it in state, not in a hot loop.
----@param x number? #0#
----@param y number? #0#
----@param z number? #0#
----@return Vec3 a table with `x`, `y` and `z` fields
-function vec3.new(x, y, z) end
-
----Euclidean length of a 3D vector; the zero vector has length 0.
----@param x number
----@param y number
----@param z number
----@return number length in world units
-function vec3.length(x, y, z) end
-
----Unit vector. A zero vector maps to zero, never to NaN.
----@param x number
----@param y number
----@param z number
----@return number x
----@return number y
----@return number z
-function vec3.normalized(x, y, z) end
-
----Dot product of two 3D vectors.
----@param ax number
----@param ay number
----@param az number
----@param bx number
----@param by number
----@param bz number
----@return number the scalar dot product
-function vec3.dot(ax, ay, az, bx, by, bz) end
-
----Right-handed 3D cross product (perpendicular to both inputs).
----@param ax number
----@param ay number
----@param az number
----@param bx number
----@param by number
----@param bz number
----@return number x
----@return number y
----@return number z
-function vec3.cross(ax, ay, az, bx, by, bz) end
-
----Distance between two 3D points.
----@param ax number
----@param ay number
----@param az number
----@param bx number
----@param by number
----@param bz number
----@return number distance
-function vec3.distance(ax, ay, az, bx, by, bz) end
-
----Unit vector from point a to point b; coincident points give zero.
----@param ax number
----@param ay number
----@param az number
----@param bx number
----@param by number
----@param bz number
----@return number x
----@return number y
----@return number z
-function vec3.direction(ax, ay, az, bx, by, bz) end
-
----Linear interpolation between two 3D points.
----@param ax number
----@param ay number
----@param az number
----@param bx number
----@param by number
----@param bz number
----@param t number 0 = a, 1 = b
----@return number x
----@return number y
----@return number z
-function vec3.lerp(ax, ay, az, bx, by, bz, t) end
 
 
 -- ── rand ──

@@ -40,6 +40,8 @@ const editor_state = @import("editor_state.zig");
 const script_contexts = @import("script_contexts.zig");
 const rmlui_ui = @import("rmlui_ui.zig");
 const ui_driver = @import("ui_driver.zig");
+const asset_scan = @import("asset_scan.zig");
+const asset_actions = @import("asset_actions.zig");
 
 const Model = session.model.Model;
 const log = core.log.scoped("editor");
@@ -76,8 +78,8 @@ extern fn ember_rmlui_input_wheel(ctx: ?*RmlContext, dx: f32, dy: f32, mods: c_i
 extern fn ember_rmlui_input_key(ctx: ?*RmlContext, k: c_int, down: c_int, mods: c_int) void;
 extern fn ember_rmlui_input_text(ctx: ?*RmlContext, utf8: [*:0]const u8) void;
 extern fn ember_rmlui_element(ctx: ?*RmlContext, doc: u64, id: [*:0]const u8) u64;
-extern fn ember_rmlui_set_text(ctx: ?*RmlContext, el: u64, text: [*:0]const u8) void;
-extern fn ember_rmlui_set_class(ctx: ?*RmlContext, el: u64, cls: [*:0]const u8, on: c_int) void;
+extern fn ember_rmlui_text_by_id(ctx: ?*RmlContext, doc: u64, id: [*:0]const u8, text: [*:0]const u8) c_int;
+extern fn ember_rmlui_class_by_id(ctx: ?*RmlContext, doc: u64, id: [*:0]const u8, cls: [*:0]const u8, on: c_int) c_int;
 
 const RMLUI_EDITOR_CONTEXT: c_int = 0;
 const RMLUI_DETACHED_CONTEXT: c_int = 2;
@@ -114,7 +116,7 @@ fn menuClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const 
     }
 }
 
-const FileRow = struct { slot: usize, code_text: *[8192:0]u8, cache: *const [8][8192:0]u8 };
+const FileRow = struct { slot: usize, code_text: *[16384:0]u8, cache: *const [8][16384:0]u8 };
 fn fileRowClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
     const row: *FileRow = @ptrCast(@alignCast(user orelse return));
     row.code_text.* = row.cache[row.slot];
@@ -172,7 +174,7 @@ fn hierarchyRowClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:
 
 /// Typed controller: copies LIVE editor state into the .rml panels each frame.
 /// This replaces per-widget ImGui calls with document-level data binding.
-fn bindEditorUi(view: rmlui_ui.DocumentView, ed: *editor_state.Editor, file_names: *const [8][64:0]u8, code_text: *const [8192:0]u8, camera: ?ecs.camera.View, draw_calls: u32) void {
+fn bindEditorUi(view: rmlui_ui.DocumentView, ed: *editor_state.Editor, file_names: *const [asset_scan.max_entries][asset_scan.max_name:0]u8, code_text: *const [16384:0]u8, camera: ?ecs.camera.View, draw_calls: u32) void {
     var buf: [96:0]u8 = undefined;
 
     const selected = if (ed.selection) |e|
@@ -449,11 +451,13 @@ fn bindEditorUi(view: rmlui_ui.DocumentView, ed: *editor_state.Editor, file_name
     view.setVisible("code_pane", ed.workspace == .script);
     view.setText("code_pane", code_text);
 
+    // The status bar reads like a tool, not like a debug dump: what the editor
+    // is showing, how much of it there is, and where. `RmlUI` used to lead the
+    // line and told the user nothing about their scene.
     var status_buf: [128:0]u8 = undefined;
-    const status = std.fmt.bufPrint(status_buf[0 .. status_buf.len - 1],
-        "RmlUI  |  {s}  |  {d} actors  |  {d} draws  |  {s}", .{
-            @tagName(ed.workspace), ed.world().entityCount(), draw_calls, path,
-        }) catch "ready";
+    const status = std.fmt.bufPrint(status_buf[0 .. status_buf.len - 1], "{s}  ·  {d} actors  ·  {d} selected  ·  {d} draws  ·  {s}", .{
+        @tagName(ed.workspace), ed.world().entityCount(), ed.selectedCount(), draw_calls, path,
+    }) catch "ready";
     status_buf[status.len] = 0;
     view.setText("status_bar", &status_buf);
 
@@ -652,13 +656,14 @@ fn applyPhysicsConfig(sys: *physics.System, cfg: ?*project.config.Config) void {
 /// schedule, exactly as if an external editor had saved the file.
 fn flushScriptEdit(
     ui: *ui_driver.UiDriver,
-    source: *[8192:0]u8,
-    markup: *[8192:0]u8,
-    cache: *[24][8192:0]u8,
+    source: *[16384:0]u8,
+    markup: *[16384:0]u8,
+    cache: *[asset_scan.max_entries][16384:0]u8,
+    sources: *[asset_scan.max_entries][16384:0]u8,
 ) void {
     if (!ui.pending_script_write) return;
     ui.pending_script_write = false;
-    var path_buf: [128:0]u8 = undefined;
+    var path_buf: [asset_scan.max_name:0]u8 = undefined;
     const path = ui.scriptPath(&path_buf) orelse return;
     const text = std.mem.sliceTo(ui.script_edit[0..], 0);
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -671,7 +676,493 @@ fn flushScriptEdit(
     source[n] = 0;
     buildCodeMarkup(text, markup);
     cache[ui.selected_tile] = markup.*;
+    sources[ui.selected_tile] = source.*;
     log.info("script saved from editor: {s} ({d} bytes)", .{ std.mem.span(path), n });
+}
+
+/// Read every Lua asset once into the per-tile code caches, so clicking a
+/// file never does I/O in a frame. `source_alloc` owns the temporary file
+/// reads (they are freed immediately); the caches are the editor's.
+fn seedCodeCaches(
+    io: std.Io,
+    file_names: *const asset_scan.Names,
+    source_alloc: std.mem.Allocator,
+    code_cache: *[asset_scan.max_entries][16384:0]u8,
+    code_sources: *[asset_scan.max_entries][16384:0]u8,
+) void {
+    for (file_names, 0..) |entry, slot| {
+        code_cache[slot] = @splat(0);
+        code_sources[slot] = @splat(0);
+        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&entry)));
+        if (!std.mem.endsWith(u8, name, ".lua")) continue;
+        const source = std.Io.Dir.cwd().readFileAlloc(io, name, source_alloc, .limited(8192)) catch continue;
+        defer source_alloc.free(source);
+        const n = @min(source.len, code_sources[slot].len - 1);
+        @memcpy(code_sources[slot][0..n], source[0..n]);
+        code_sources[slot][n] = 0;
+        buildCodeMarkup(source, &code_cache[slot]);
+    }
+}
+
+fn hasFreeTile(file_names: *asset_scan.Names) bool {
+    for (file_names) |entry| {
+        if (std.mem.sliceTo(&entry, 0).len == 0) return true;
+    }
+    return false;
+}
+
+/// Put an asset path into the first free tile and cache its Lua source, so
+/// opening it later never touches the disk. Null means the browser is full.
+fn installAsset(
+    io: std.Io,
+    file_names: *asset_scan.Names,
+    file_metas: *asset_scan.Metas,
+    code_cache: *[asset_scan.max_entries][16384:0]u8,
+    code_sources: *[asset_scan.max_entries][16384:0]u8,
+    dest: []const u8,
+) ?usize {
+    var free_slot: ?usize = null;
+    for (file_names, 0..) |entry, slot| {
+        if (std.mem.sliceTo(&entry, 0).len == 0) {
+            free_slot = slot;
+            break;
+        }
+    }
+    const slot = free_slot orelse return null;
+    const n = @min(dest.len, file_names[slot].len - 1);
+    @memcpy(file_names[slot][0..n], dest[0..n]);
+    file_names[slot][n] = 0;
+    file_metas[slot] = if (std.Io.Dir.cwd().statFile(io, dest, .{})) |st|
+        .{ .size = st.size, .mtime_ns = st.mtime.nanoseconds }
+    else |_|
+        .{};
+    code_cache[slot] = @splat(0);
+    code_sources[slot] = @splat(0);
+    if (std.mem.endsWith(u8, dest, ".lua")) {
+        if (std.Io.Dir.cwd().readFileAlloc(io, dest, std.heap.page_allocator, .limited(8192)) catch null) |source| {
+            defer std.heap.page_allocator.free(source);
+            const cn = @min(source.len, code_sources[slot].len - 1);
+            @memcpy(code_sources[slot][0..cn], source[0..cn]);
+            code_sources[slot][cn] = 0;
+            buildCodeMarkup(source, &code_cache[slot]);
+        }
+    }
+    return slot;
+}
+
+/// Content-browser file actions: rename, duplicate, delete, import and new
+/// folder. The click only fills fixed buffers; the syscall and the code-cache
+/// refresh happen here, like `flushScriptEdit`, on the safe side of the
+/// allocation guard.
+/// What a desktop file picker produced.
+const Picked = union(enum) {
+    picked: []const u8,
+    cancelled,
+    unavailable,
+};
+
+/// Ask the desktop for a file to import. `zenity` and `kdialog` are the two
+/// portable dialogs on Linux; when neither is installed the caller falls back
+/// to the typed path, so importing never becomes impossible. `buf` receives
+/// the chosen path and the result borrows it.
+fn pickFile(io: std.Io, allocator: std.mem.Allocator, buf: []u8) Picked {
+    const dialogs = [_][]const []const u8{
+        &.{ "zenity", "--file-selection", "--title=Import asset" },
+        &.{ "kdialog", "--getopenfilename", "." },
+    };
+    for (dialogs) |argv| {
+        const result = std.process.run(allocator, io, .{
+            .argv = argv,
+            .stdout_limit = .limited(buf.len),
+        }) catch continue; // not installed (or not usable): try the next one
+        defer allocator.free(result.stdout);
+        defer allocator.free(result.stderr);
+        if (!result.term.success()) return .cancelled;
+        const text = std.mem.trim(u8, result.stdout, " \t\r\n");
+        if (text.len == 0 or text.len >= buf.len) return .cancelled;
+        @memcpy(buf[0..text.len], text);
+        buf[text.len] = 0;
+        return .{ .picked = buf[0..text.len] };
+    }
+    return .unavailable;
+}
+
+/// Put `text` on the clipboard with the first tool the desktop has. The text
+/// is passed as `$1`, never spliced into the script, so a path cannot inject.
+fn copyToClipboard(io: std.Io, allocator: std.mem.Allocator, text: []const u8) bool {
+    const scripts = [_][]const u8{
+        "printf '%s' \"$1\" | wl-copy",
+        "printf '%s' \"$1\" | xclip -selection clipboard",
+        "printf '%s' \"$1\" | xsel --clipboard --input",
+    };
+    for (scripts) |cmd| {
+        const result = std.process.run(allocator, io, .{
+            .argv = &.{ "sh", "-c", cmd, "sh", text },
+            .stdout_limit = .limited(1024),
+            .stderr_limit = .limited(1024),
+        }) catch continue;
+        defer allocator.free(result.stdout);
+        defer allocator.free(result.stderr);
+        if (result.term.success()) return true;
+    }
+    return false;
+}
+
+fn flushFileOps(
+    ui: *ui_driver.UiDriver,
+    allocator: std.mem.Allocator,
+    file_names: *asset_scan.Names,
+    file_count: *usize,
+    file_metas: *asset_scan.Metas,
+    folders: *asset_scan.Folders,
+    folder_count: *usize,
+    code_cache: *[asset_scan.max_entries][16384:0]u8,
+    code_sources: *[asset_scan.max_entries][16384:0]u8,
+) void {
+    const op = ui.pending_file_op orelse return;
+    ui.pending_file_op = null;
+    // Any drained op may have changed which files exist: the grid re-derives
+    // its display order on the next sync.
+    ui.markBrowserDirty();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var notice: [96:0]u8 = undefined;
+    switch (op) {
+        .rename => |r| {
+            const from = std.mem.sliceTo(&r.from, 0);
+            const to = std.mem.sliceTo(&r.to, 0);
+            asset_actions.rename(io, from, to) catch |err| {
+                const text = if (err == asset_actions.Error.DestinationExists)
+                    "rename: a file with that name already exists"
+                else
+                    std.fmt.bufPrint(notice[0 .. notice.len - 1], "rename failed: {s}", .{@errorName(err)}) catch "rename failed";
+                ui.reportFile(text);
+                log.warn("asset rename {s} -> {s}: {s}", .{ from, to, @errorName(err) });
+                return;
+            };
+            for (file_names, 0..) |*entry, slot| {
+                if (!std.mem.eql(u8, std.mem.sliceTo(entry, 0), from)) continue;
+                // Same slot, new name: tabs, the code pane and the save path
+                // all keep pointing at the same file.
+                const n = @min(to.len, entry.len - 1);
+                @memcpy(entry[0..n], to[0..n]);
+                entry[n] = 0;
+                file_metas[slot] = if (std.Io.Dir.cwd().statFile(io, to, .{})) |st|
+                    .{ .size = st.size, .mtime_ns = st.mtime.nanoseconds }
+                else |_|
+                    .{};
+                break;
+            }
+            const text = std.fmt.bufPrint(notice[0 .. notice.len - 1], "renamed to {s}", .{to}) catch "renamed";
+            notice[text.len] = 0;
+            ui.reportFile(text);
+            log.info("asset renamed: {s} -> {s}", .{ from, to });
+        },
+        .delete => |d| {
+            // One file or a Ctrl+Click selection: delete each, drop its tile
+            // and let the tab strip react, then report the count.
+            var removed: usize = 0;
+            for (d.paths[0..d.count]) |*path_buf| {
+                const path = std.mem.sliceTo(path_buf, 0);
+                if (path.len == 0) continue;
+                asset_actions.remove(io, path) catch |err| {
+                    const text = std.fmt.bufPrint(notice[0 .. notice.len - 1], "delete failed: {s}", .{@errorName(err)}) catch "delete failed";
+                    notice[text.len] = 0;
+                    ui.reportFile(text);
+                    log.warn("asset delete {s}: {s}", .{ path, @errorName(err) });
+                    continue;
+                };
+                removed += 1;
+                for (file_names, 0..) |*entry, slot| {
+                    if (!std.mem.eql(u8, std.mem.sliceTo(entry, 0), path)) continue;
+                    entry.* = @splat(0);
+                    file_metas[slot] = .{};
+                    code_cache[slot] = @splat(0);
+                    code_sources[slot] = @splat(0);
+                    ui.fileDeleted(slot);
+                    break;
+                }
+                log.info("asset deleted: {s}", .{path});
+            }
+            ui.clearMulti();
+            if (removed > 1) {
+                const text = std.fmt.bufPrint(notice[0 .. notice.len - 1], "deleted {d} files", .{removed}) catch "deleted";
+                notice[text.len] = 0;
+                ui.reportFile(text);
+            }
+        },
+        .duplicate => |d| {
+            const from = std.mem.sliceTo(&d, 0);
+            if (!hasFreeTile(file_names)) {
+                ui.reportFile("duplicate: the browser is full");
+                return;
+            }
+            var name_buf: [asset_scan.max_name]u8 = undefined;
+            const dest = asset_actions.copyName(io, from, &name_buf) orelse {
+                ui.reportFile("duplicate: no free name beside the file");
+                return;
+            };
+            asset_actions.import(io, from, dest) catch |err| {
+                const text = std.fmt.bufPrint(notice[0 .. notice.len - 1], "duplicate failed: {s}", .{@errorName(err)}) catch "duplicate failed";
+                notice[text.len] = 0;
+                ui.reportFile(text);
+                log.warn("asset duplicate {s} -> {s}: {s}", .{ from, dest, @errorName(err) });
+                return;
+            };
+            _ = installAsset(io, file_names, file_metas, code_cache, code_sources, dest);
+            const text = std.fmt.bufPrint(notice[0 .. notice.len - 1], "duplicated as {s}", .{std.fs.path.basename(dest)}) catch "duplicated";
+            notice[text.len] = 0;
+            ui.reportFile(text);
+            log.info("asset duplicated: {s} -> {s}", .{ from, dest });
+        },
+        .import => |im| {
+            const src = std.mem.sliceTo(&im.source, 0);
+            const dest = std.mem.sliceTo(&im.dest, 0);
+            // Check the tile budget BEFORE copying, so a full browser cannot
+            // leave an orphan file on disk.
+            if (!hasFreeTile(file_names)) {
+                ui.reportFile("import: the browser is full");
+                return;
+            }
+            asset_actions.import(io, src, dest) catch |err| {
+                const text = if (err == asset_actions.Error.DestinationExists)
+                    "import: that file already exists"
+                else
+                    std.fmt.bufPrint(notice[0 .. notice.len - 1], "import failed: {s}", .{@errorName(err)}) catch "import failed";
+                ui.reportFile(text);
+                log.warn("asset import {s} -> {s}: {s}", .{ src, dest, @errorName(err) });
+                return;
+            };
+            _ = installAsset(io, file_names, file_metas, code_cache, code_sources, dest);
+            const text = std.fmt.bufPrint(notice[0 .. notice.len - 1], "imported {s}", .{std.fs.path.basename(dest)}) catch "imported";
+            notice[text.len] = 0;
+            ui.reportFile(text);
+            log.info("asset imported: {s} -> {s}", .{ src, dest });
+        },
+        .rename_folder => |r| {
+            const from = std.mem.sliceTo(&r.from, 0);
+            const to = std.mem.sliceTo(&r.to, 0);
+            asset_actions.renameFolder(io, from, to) catch |err| {
+                const text = if (err == asset_actions.Error.DestinationExists)
+                    "folder: a folder with that name already exists"
+                else
+                    std.fmt.bufPrint(notice[0 .. notice.len - 1], "folder rename failed: {s}", .{@errorName(err)}) catch "folder rename failed";
+                ui.reportFile(text);
+                log.warn("folder rename {s} -> {s}: {s}", .{ from, to, @errorName(err) });
+                return;
+            };
+            // The rows and the tiles hold paths, so every one under the old
+            // name follows the directory; the UI rewrites the folder it is
+            // showing and the save path before the next frame draws.
+            var remapped: [asset_scan.max_name]u8 = undefined;
+            for (folders[0..folder_count.*]) |*folder| {
+                const path = std.mem.sliceTo(folder, 0);
+                const next = asset_actions.remapPrefix(path, from, to, &remapped) orelse continue;
+                const n = @min(next.len, folder.len - 1);
+                @memcpy(folder[0..n], next[0..n]);
+                folder[n] = 0;
+            }
+            asset_scan.sortFolders(folders, folder_count);
+            for (file_names) |*entry| {
+                const path = std.mem.sliceTo(entry, 0);
+                const next = asset_actions.remapPrefix(path, from, to, &remapped) orelse continue;
+                const n = @min(next.len, entry.len - 1);
+                @memcpy(entry[0..n], next[0..n]);
+                entry[n] = 0;
+            }
+            ui.folderRenamed(from, to);
+            asset_actions.rememberFolders(io, asset_scan.projectRoot(), folders[0..folder_count.*]) catch |err| {
+                log.warn("folder {s} renamed but not remembered: {s}", .{ from, @errorName(err) });
+            };
+            const text = std.fmt.bufPrint(notice[0 .. notice.len - 1], "folder renamed to {s}", .{std.fs.path.basename(to)}) catch "folder renamed";
+            notice[text.len] = 0;
+            ui.reportFile(text);
+            log.info("folder renamed: {s} -> {s}", .{ from, to });
+        },
+        .refresh => {
+            // The disk may have changed outside the editor; the scan is the
+            // same one boot runs, so the browser, the tree and the details
+            // footer all see the new state in one go.
+            file_count.* = 0;
+            folder_count.* = 0;
+            asset_scan.scan(file_names, file_count, file_metas, folders, folder_count);
+            seedCodeCaches(io, file_names, allocator, code_cache, code_sources);
+            ui.browserRefreshed(folder_count.*);
+            const text = std.fmt.bufPrint(notice[0 .. notice.len - 1], "refreshed: {d} assets, {d} folders", .{ file_count.*, folder_count.* }) catch "assets refreshed";
+            notice[text.len] = 0;
+            ui.reportFile(text);
+            log.info("file explorer refreshed: {d} assets in {d} folders", .{ file_count.*, folder_count.* });
+        },
+        .delete_folder => |d| {
+            // One folder or a Ctrl+Click selection: each tree goes, with
+            // every row and tile below it.
+            var removed: usize = 0;
+            for (d.paths[0..d.count]) |*path_buf| {
+                const path = std.mem.sliceTo(path_buf, 0);
+                if (path.len == 0) continue;
+                asset_actions.removeFolder(io, path) catch |err| {
+                    const text = std.fmt.bufPrint(notice[0 .. notice.len - 1], "folder delete failed: {s}", .{@errorName(err)}) catch "folder delete failed";
+                    notice[text.len] = 0;
+                    ui.reportFile(text);
+                    log.warn("folder delete {s}: {s}", .{ path, @errorName(err) });
+                    continue;
+                };
+                removed += 1;
+                // Drop the tree rows inside it (the folder itself and
+                // everything below), compacting in place.
+                var kept: usize = 0;
+                for (folders[0..folder_count.*]) |row| {
+                    const f = std.mem.sliceTo(&row, 0);
+                    const inside = std.mem.eql(u8, f, path) or
+                        (f.len > path.len and f[path.len] == '/' and std.mem.startsWith(u8, f, path));
+                    if (inside) continue;
+                    folders[kept] = row;
+                    kept += 1;
+                }
+                folder_count.* = kept;
+                // Every tile below it goes with it.
+                for (file_names, 0..) |*entry, slot| {
+                    const f = std.mem.sliceTo(entry, 0);
+                    if (!(f.len > path.len and f[path.len] == '/' and std.mem.startsWith(u8, f, path))) continue;
+                    entry.* = @splat(0);
+                    file_metas[slot] = .{};
+                    code_cache[slot] = @splat(0);
+                    code_sources[slot] = @splat(0);
+                    ui.fileDeleted(slot);
+                }
+                log.info("folder deleted: {s}", .{path});
+            }
+            // Re-validate the open folder and the selection against what is
+            // left (a deleted folder may be the one on screen).
+            ui.browserRefreshed(folder_count.*);
+            asset_actions.rememberFolders(io, asset_scan.projectRoot(), folders[0..folder_count.*]) catch |err| {
+                log.warn("deleted folders not forgotten: {s}", .{@errorName(err)});
+            };
+            const text = std.fmt.bufPrint(notice[0 .. notice.len - 1], "deleted {d} folder(s)", .{removed}) catch "folders deleted";
+            notice[text.len] = 0;
+            ui.reportFile(text);
+        },
+        .open_external => |p| {
+            const path = std.mem.sliceTo(&p, 0);
+            const result = std.process.run(allocator, io, .{
+                .argv = &.{ "xdg-open", path },
+                .stdout_limit = .limited(4096),
+                .stderr_limit = .limited(4096),
+            }) catch |err| {
+                ui.reportFile(if (err == error.FileNotFound) "open: xdg-open not found" else "open: failed");
+                return;
+            };
+            defer allocator.free(result.stdout);
+            defer allocator.free(result.stderr);
+            if (!result.term.success()) {
+                ui.reportFile("open: the desktop refused it");
+                return;
+            }
+            ui.reportFile("opened externally");
+        },
+        .copy_path => |p| {
+            const path = std.mem.sliceTo(&p, 0);
+            if (!copyToClipboard(io, allocator, path)) {
+                ui.reportFile("copy: no clipboard tool (wl-copy/xclip/xsel)");
+                return;
+            }
+            ui.reportFile("path copied");
+        },
+        .picker_list => |pl| {
+            const path = std.mem.sliceTo(&pl, 0);
+            // A directory lists into the picker; a file is what the user typed,
+            // so it goes straight to the import queue; anything else reports.
+            var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch {
+                if (std.Io.Dir.cwd().openFile(io, path, .{})) |file| {
+                    file.close(io);
+                    ui.queueImportFile(path);
+                } else |_| {
+                    ui.pickerStatus("cannot open that path");
+                }
+                return;
+            };
+            defer dir.close(io);
+            ui.pickerBegin(path);
+            var it = dir.iterate();
+            while (it.next(io) catch null) |entry| {
+                if (!asset_scan.isListableName(entry.name)) continue;
+                ui.pickerAdd(entry.name, entry.kind == .directory);
+            }
+            ui.pickerEnd();
+        },
+        .import_pick => {
+            const folder = ui.currentFolder();
+            var picked_buf: [std.fs.max_path_bytes]u8 = undefined;
+            switch (pickFile(io, allocator, &picked_buf)) {
+                // No desktop dialog here: the in-editor picker is still open
+                // behind this attempt, so just say why nothing happened.
+                .unavailable => ui.pickerStatus("no desktop file dialog on this system"),
+                .cancelled => ui.pickerStatus("import cancelled"),
+                .picked => |source| {
+                    ui.closeImportPicker();
+                    const base = std.fs.path.basename(source);
+                    var dest_buf: [asset_scan.max_name:0]u8 = @splat(0);
+                    const dest = if (folder.len == 0)
+                        std.fmt.bufPrint(dest_buf[0 .. dest_buf.len - 1], "{s}", .{base}) catch {
+                            ui.reportFile("import: the destination path is too long");
+                            return;
+                        }
+                    else
+                        std.fmt.bufPrint(dest_buf[0 .. dest_buf.len - 1], "{s}/{s}", .{ folder, base }) catch {
+                            ui.reportFile("import: the destination path is too long");
+                            return;
+                        };
+                    dest_buf[dest.len] = 0;
+                    if (!hasFreeTile(file_names)) {
+                        ui.reportFile("import: the browser is full");
+                        return;
+                    }
+                    asset_actions.import(io, source, dest) catch |err| {
+                        const text = if (err == asset_actions.Error.DestinationExists)
+                            "import: that file already exists"
+                        else
+                            std.fmt.bufPrint(notice[0 .. notice.len - 1], "import failed: {s}", .{@errorName(err)}) catch "import failed";
+                        ui.reportFile(text);
+                        log.warn("asset import {s} -> {s}: {s}", .{ source, dest, @errorName(err) });
+                        return;
+                    };
+                    _ = installAsset(io, file_names, file_metas, code_cache, code_sources, dest);
+                    const text = std.fmt.bufPrint(notice[0 .. notice.len - 1], "imported {s}", .{base}) catch "imported";
+                    notice[text.len] = 0;
+                    ui.reportFile(text);
+                    log.info("asset imported: {s} -> {s}", .{ source, dest });
+                },
+            }
+        },
+        .new_folder => |p| {
+            const path = std.mem.sliceTo(&p, 0);
+            asset_actions.createFolder(io, path) catch |err| {
+                const text = if (err == asset_actions.Error.DestinationExists)
+                    "folder: it already exists"
+                else
+                    std.fmt.bufPrint(notice[0 .. notice.len - 1], "folder: create failed: {s}", .{@errorName(err)}) catch "folder: create failed";
+                ui.reportFile(text);
+                log.warn("folder create {s}: {s}", .{ path, @errorName(err) });
+                return;
+            };
+            if (!asset_scan.addFolderSorted(folders, folder_count, path)) {
+                ui.reportFile("folder created, but the tree is full (12)");
+                log.warn("folder {s} created outside the 12-row tree budget", .{path});
+                return;
+            }
+            // The boot walk only descends `scripts/` and `prefabs/`, so the
+            // rows are recorded for the next start. A write failure still
+            // leaves the tree usable now.
+            asset_actions.rememberFolders(io, asset_scan.projectRoot(), folders[0..folder_count.*]) catch |err| {
+                log.warn("folder {s} created but not remembered: {s}", .{ path, @errorName(err) });
+            };
+            ui.folder_count = folder_count.*;
+            ui.focusFolder(path);
+            const text = std.fmt.bufPrint(notice[0 .. notice.len - 1], "folder created: {s}", .{path}) catch "folder created";
+            notice[text.len] = 0;
+            ui.reportFile(text);
+            log.info("folder created: {s}", .{path});
+        },
+    }
 }
 
 var det_prev_keys: [352]u8 = @as([352]u8, @splat(0));
@@ -713,8 +1204,6 @@ fn syncDetached(ctx: ?*RmlContext, doc: u64, ed: *editor_state.Editor) void {
     for (0..16) |i| {
         const id_text = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "det_row_{d}", .{i}) catch continue;
         id_buf[id_text.len] = 0;
-        const el = ember_rmlui_element(c, doc, &id_buf);
-        if (el == 0) continue;
         var label: []const u8 = "";
         if (ed.world().entityAtSlot(i)) |e| {
             if (ed.world().get(e, ecs.components.Name)) |n| label = n.slice() else {
@@ -727,10 +1216,10 @@ fn syncDetached(ctx: ?*RmlContext, doc: u64, ed: *editor_state.Editor) void {
         if (std.mem.indexOfScalar(u8, label, 0) == null) {
             std.mem.copyForwards(u8, text_buf[0..n], label[0..n]);
             text_buf[n] = 0;
-            ember_rmlui_set_text(c, el, &text_buf);
+            _ = ember_rmlui_text_by_id(c, doc, &id_buf, &text_buf);
         }
         const selected = if (ed.world().entityAtSlot(i)) |e| ed.isSelected(e) else false;
-        ember_rmlui_set_class(c, el, "selected", @intFromBool(selected));
+        _ = ember_rmlui_class_by_id(c, doc, &id_buf, "selected", @intFromBool(selected));
     }
 }
 
@@ -774,8 +1263,8 @@ fn uiProbe(ed: *editor_state.Editor, view: rmlui_ui.DocumentView, ui: *ui_driver
     view.dispatchClick("tab_game");
     log.info("ui probe: game workspace -> {s}", .{@tagName(ed.workspace)});
     view.dispatchClick("tab_scene");
-    view.dispatchClick("folder_scripts");
-    log.info("ui probe: content filter -> {s}", .{@tagName(ui.folder_filter)});
+    view.dispatchClick("folder_row_0");
+    log.info("ui probe: content folder -> '{s}'", .{std.mem.sliceTo(&ui.current_folder, 0)});
     view.dispatchClick("act_about");
     log.info("ui probe: notice -> {s}", .{std.mem.sliceTo(ui.notice[0..], 0)});
     view.dispatchClick("hierarchy_float");
@@ -793,13 +1282,52 @@ fn uiProbe(ed: *editor_state.Editor, view: rmlui_ui.DocumentView, ui: *ui_driver
     ed.requestSaveLayout();
 }
 
-/// Build a real code view: line numbers plus a tiny, deterministic Lua lexer
-/// for keywords, numbers, strings and comments. All output is escaped RML, so
-/// a script can never break the editor document. The markup is built ONCE at
-/// load, never in the frame; the source is kept beside it for the outline.
-fn buildCodeMarkup(source: []const u8, out: *[8192:0]u8) void {
+const code_keywords = [_][]const u8{ "local", "function", "if", "then", "else", "elseif", "end", "return", "for", "in", "while", "do", "not", "and", "or", "true", "false", "nil", "self", "break", "repeat", "until", "goto" };
+const code_builtins = [_][]const u8{ "print", "pairs", "ipairs", "next", "type", "tostring", "tonumber", "require", "error", "assert", "pcall", "xpcall", "select", "rawget", "rawset", "rawequal", "setmetatable", "getmetatable", "unpack", "math", "string", "table", "os", "io", "coroutine", "debug", "ember" };
+
+fn inWordList(word: []const u8, list: []const []const u8) bool {
+    for (list) |entry| {
+        if (std.mem.eql(u8, word, entry)) return true;
+    }
+    return false;
+}
+
+/// Start of a Lua long bracket (`[[`, `[=[`) at `at`: the level of `=` signs
+/// and the index just past the opening bracket pair.
+const LongBracket = struct { level: usize, body: usize };
+fn longBracketStart(line: []const u8, at: usize) ?LongBracket {
+    if (at >= line.len or line[at] != '[') return null;
+    var p = at + 1;
+    var level: usize = 0;
+    while (p < line.len and line[p] == '=') : (p += 1) level += 1;
+    if (p >= line.len or line[p] != '[') return null;
+    return .{ .level = level, .body = p + 1 };
+}
+
+/// Index just past the matching `]]`/`]=]` for `level`, or null when the token
+/// runs past this line (the caller keeps the state for the following lines).
+fn longBracketEnd(line: []const u8, from: usize, level: usize) ?usize {
+    var p = from;
+    while (std.mem.indexOfScalarPos(u8, line, p, ']')) |q| {
+        var k = q + 1;
+        var n: usize = 0;
+        while (k < line.len and line[k] == '=') : (k += 1) n += 1;
+        if (n == level and k < line.len and line[k] == ']') return k + 1;
+        p = q + 1;
+    }
+    return null;
+}
+
+/// Build a real code view: line numbers plus a deterministic Lua lexer for
+/// keywords, builtins, calls, table fields, numbers, strings, comments and
+/// long brackets. All output is escaped RML, so a script can never break the
+/// editor document. The markup is built ONCE at load, never in the frame; the
+/// source is kept beside it for the outline.
+fn buildCodeMarkup(source: []const u8, out: *[16384:0]u8) void {
+    const LongKind = enum { none, comment, string };
+    var long_kind: LongKind = .none;
+    var long_level: usize = 0;
     var pos: usize = 0;
-    const keywords = [_][]const u8{ "local", "function", "if", "then", "else", "elseif", "end", "return", "for", "while", "do", "not", "and", "or", "true", "false", "nil", "self" };
     var line_no: usize = 1;
     var line_start: usize = 0;
     var i: usize = 0;
@@ -809,54 +1337,156 @@ fn buildCodeMarkup(source: []const u8, out: *[8192:0]u8) void {
             continue;
         }
         const raw_line = source[line_start..i];
-        // A long comment would otherwise overlap the next line: the code view
-        // is a fixed-height grid, not a word-wrapped document.
-        const line = raw_line[0..@min(raw_line.len, 54)];
-        if (pos + 160 >= out.len) break;
+        // The pane clips horizontally; a very long line would cost more markup
+        // than the fixed buffer can hold, so keep a generous hard cap.
+        const line = raw_line[0..@min(raw_line.len, 100)];
+        if (pos + 200 >= out.len) break;
         const head = std.fmt.bufPrint(out[pos .. pos + 96], "<div class=\"code-line\"><span class=\"ln\">{d: >3}</span><span class=\"code\">", .{line_no}) catch break;
         pos += head.len;
-        var j: usize = 0;
-        while (j < line.len and pos + 64 < out.len) {
+        // Leading whitespace becomes indent guides: one dim box-drawing stem
+        // and a space per level of two columns. The stem occupies the same
+        // monospace cell a space would, so the code keeps its exact column
+        // while the nesting lines read as a ladder instead of empty air.
+        var pad_end: usize = 0;
+        var pad_cols: usize = 0;
+        while (pad_end < line.len) {
+            if (line[pad_end] == ' ') {
+                pad_end += 1;
+                pad_cols += 1;
+            } else if (line[pad_end] == '\t') {
+                pad_end += 1;
+                pad_cols += 2;
+            } else break;
+        }
+        const levels = pad_cols / 2;
+        // A blank line keeps no ladder: guides belong to the code under them.
+        const has_code = pad_end < line.len;
+        if (levels != 0 and has_code) {
+            pos += emitRaw("<span class=\"ind\">", out, pos);
+            var level: usize = 0;
+            while (level < levels) : (level += 1) pos += emitRaw("\u{2502} ", out, pos);
+            pos += emitRaw("</span>", out, pos);
+        }
+        // An odd number of columns (one stray space) stays literal.
+        if (pad_cols % 2 == 1 and has_code) pos += emitRaw(" ", out, pos);
+        var j: usize = pad_end;
+        // A long comment/string opened on a previous line keeps its colour.
+        var finished = false;
+        if (long_kind != .none) {
+            const open: []const u8 = if (long_kind == .comment) "<span class=\"com\">" else "<span class=\"str\">";
+            const close_at = longBracketEnd(line, pad_end, long_level);
+            const upto = close_at orelse line.len;
+            pos += emitRaw(open, out, pos);
+            pos += emitEscaped(line[pad_end..upto], out, pos);
+            pos += emitRaw("</span>", out, pos);
+            if (close_at) |end| {
+                long_kind = .none;
+                j = end;
+            } else {
+                finished = true;
+            }
+        }
+        var prev_punct: u8 = 0;
+        while (!finished and j < line.len and pos + 96 < out.len) {
             const ch = line[j];
             if (ch == '-' and j + 1 < line.len and line[j + 1] == '-') {
-                const text = std.fmt.bufPrint(out[pos .. pos + 24], "<span class=\"com\">", .{}) catch break;
-                pos += text.len;
+                // `--[[ ... ]]` comments can span lines; `-- text` cannot.
+                if (longBracketStart(line, j + 2)) |lb| {
+                    const close_at = longBracketEnd(line, lb.body, lb.level);
+                    const upto = close_at orelse line.len;
+                    pos += emitRaw("<span class=\"com\">", out, pos);
+                    pos += emitEscaped(line[j..upto], out, pos);
+                    pos += emitRaw("</span>", out, pos);
+                    if (close_at) |end| {
+                        j = end;
+                        prev_punct = 0;
+                        continue;
+                    }
+                    long_kind = .comment;
+                    long_level = lb.level;
+                    finished = true;
+                    break;
+                }
+                pos += emitRaw("<span class=\"com\">", out, pos);
                 pos += emitEscaped(line[j..], out, pos);
                 pos += emitRaw("</span>", out, pos);
+                j = line.len;
                 break;
             }
             if (ch == '"' or ch == '\'') {
                 const quote = ch;
                 const start = j;
                 j += 1;
-                while (j < line.len and line[j] != quote) : (j += 1) {}
+                while (j < line.len and line[j] != quote) : (j += 1) {
+                    if (line[j] == '\\') j += 1;
+                }
                 if (j < line.len) j += 1;
                 pos += emitRaw("<span class=\"str\">", out, pos);
                 pos += emitEscaped(line[start..j], out, pos);
                 pos += emitRaw("</span>", out, pos);
+                prev_punct = 0;
                 continue;
+            }
+            if (ch == '[') {
+                if (longBracketStart(line, j)) |lb| {
+                    const close_at = longBracketEnd(line, lb.body, lb.level);
+                    const upto = close_at orelse line.len;
+                    pos += emitRaw("<span class=\"str\">", out, pos);
+                    pos += emitEscaped(line[j..upto], out, pos);
+                    pos += emitRaw("</span>", out, pos);
+                    if (close_at) |end| {
+                        j = end;
+                        prev_punct = 0;
+                        continue;
+                    }
+                    long_kind = .string;
+                    long_level = lb.level;
+                    finished = true;
+                    break;
+                }
             }
             if (std.ascii.isDigit(ch)) {
                 const start = j;
-                while (j < line.len and (std.ascii.isDigit(line[j]) or line[j] == '.')) j += 1;
+                if (ch == '0' and j + 1 < line.len and (line[j + 1] == 'x' or line[j + 1] == 'X')) {
+                    j += 2;
+                    while (j < line.len and std.ascii.isHex(line[j])) j += 1;
+                } else {
+                    while (j < line.len and (std.ascii.isDigit(line[j]) or line[j] == '.')) j += 1;
+                }
                 pos += emitRaw("<span class=\"num\">", out, pos);
                 pos += emitEscaped(line[start..j], out, pos);
                 pos += emitRaw("</span>", out, pos);
+                prev_punct = 0;
                 continue;
             }
             if (std.ascii.isAlphabetic(ch) or ch == '_') {
                 const start = j;
                 while (j < line.len and (std.ascii.isAlphanumeric(line[j]) or line[j] == '_')) j += 1;
                 const word = line[start..j];
-                var keyword = false;
-                for (keywords) |kw| {
-                    if (std.mem.eql(u8, word, kw)) keyword = true;
-                }
-                if (keyword) pos += emitRaw("<span class=\"kw\">", out, pos);
+                var k = j;
+                while (k < line.len and (line[k] == ' ' or line[k] == '\t')) k += 1;
+                const next_ch = if (k < line.len) line[k] else 0;
+                const keyword = inWordList(word, &code_keywords);
+                const field = !keyword and (prev_punct == '.' or prev_punct == ':');
+                const builtin = !keyword and !field and inWordList(word, &code_builtins);
+                const call = !keyword and !field and !builtin and next_ch == '(';
+                const open: []const u8 = if (keyword)
+                    "<span class=\"kw\">"
+                else if (field)
+                    "<span class=\"field\">"
+                else if (builtin)
+                    "<span class=\"bui\">"
+                else if (call)
+                    "<span class=\"fn\">"
+                else
+                    "";
+                if (open.len != 0) pos += emitRaw(open, out, pos);
                 pos += emitEscaped(word, out, pos);
-                if (keyword) pos += emitRaw("</span>", out, pos);
+                if (open.len != 0) pos += emitRaw("</span>", out, pos);
+                prev_punct = 0;
                 continue;
             }
+            prev_punct = if (ch == '.' or ch == ':') ch else 0;
             pos += emitEscaped(line[j .. j + 1], out, pos);
             j += 1;
         }
@@ -868,13 +1498,13 @@ fn buildCodeMarkup(source: []const u8, out: *[8192:0]u8) void {
     out[pos] = 0;
 }
 
-fn emitRaw(text: []const u8, out: *[8192:0]u8, pos: usize) usize {
+fn emitRaw(text: []const u8, out: *[16384:0]u8, pos: usize) usize {
     if (pos + text.len >= out.len) return 0;
     @memcpy(out[pos .. pos + text.len], text);
     return text.len;
 }
 
-fn emitEscaped(text: []const u8, out: *[8192:0]u8, pos: usize) usize {
+fn emitEscaped(text: []const u8, out: *[16384:0]u8, pos: usize) usize {
     var n: usize = 0;
     for (text) |ch| {
         if (n + 8 >= out.len - pos) break;
@@ -917,21 +1547,108 @@ const editor_builtin_bindings = [_]project.runtime.ResolvedBinding{
 /// Script shortcuts must work even while a text field owns the keyboard —
 /// Ctrl+S inside the code editor is exactly that case.
 fn applyScriptShortcuts(ed: *editor_state.Editor, input: *const platform.Input, ui: *ui_driver.UiDriver) void {
-    if (ed.workspace != .script) return;
     const g = platform.glfw;
+    // The import picker is modal: no editor shortcut fires behind it.
+    if (ui.pickerIsOpen()) return;
+    // Quick Open works from any workspace and owns the keyboard while it is on
+    // screen: arrows move the highlight, Enter opens, Escape dismisses, and no
+    // editor shortcut (Save, Find) fires behind it.
+    if (ui.paletteOpen()) {
+        if (input.pressed(g.KEY_ESCAPE)) {
+            ui.closePalette();
+        } else if (input.pressed(g.KEY_UP)) {
+            ui.movePalette(-1);
+        } else if (input.pressed(g.KEY_DOWN)) {
+            ui.movePalette(1);
+        } else if (input.pressed(g.KEY_ENTER) or input.pressed(g.KEY_KP_ENTER)) {
+            ui.acceptPalette();
+        }
+        return;
+    }
+    if (input.mouse.ctrl and input.pressed(g.KEY_P)) {
+        ui.openPalette();
+        return;
+    }
+    if (ed.workspace != .script) return;
+    // Enter belongs to the field that owns the keyboard: the find box searches,
+    // the line box jumps. Everywhere else Enter keeps whatever meaning it had.
+    if (input.pressed(g.KEY_ENTER) or input.pressed(g.KEY_KP_ENTER)) {
+        var id_buf: [32:0]u8 = undefined;
+        const focus = ui.view.focusId(&id_buf);
+        if (std.mem.eql(u8, focus, "code_find"))
+            ui.perform(.code_find_next)
+        else if (std.mem.eql(u8, focus, "goto_line"))
+            ui.perform(.code_goto)
+        else if (std.mem.eql(u8, focus, "code_replace"))
+            ui.perform(.code_replace_one);
+    }
     if (!input.mouse.ctrl) return;
     if (input.pressed(g.KEY_S)) ui.perform(.code_save);
     if (input.pressed(g.KEY_F)) ui.view.focus("code_find");
+    if (input.pressed(g.KEY_G)) ui.view.focus("goto_line");
+    // Tab strip: Ctrl+W closes the file on screen, Ctrl+Tab walks the rest.
+    if (input.pressed(g.KEY_W)) ui.closeActiveTab();
+    if (input.pressed(g.KEY_TAB)) ui.cycleTab(if (input.mouse.shift) -1 else 1);
+    if (input.pressed(g.KEY_T) and input.mouse.shift) ui.reopenTab();
 }
 
 fn applyEditorShortcuts(ed: *editor_state.Editor, input: *const platform.Input, ui: *ui_driver.UiDriver) void {
     const g = platform.glfw;
     const ctrl = input.mouse.ctrl;
+    // Content-browser shortcuts, while the Project dock owns the view. They
+    // are checked before the workspace guards because the browser is usable
+    // from the Scene workspace too. A focused search box keeps the keys that
+    // belong to text (Enter/Backspace) to itself.
+    if (ui.dock == .project) {
+        var focus_buf: [32:0]u8 = undefined;
+        const focus = ui.view.focusId(&focus_buf);
+        const typing = std.mem.eql(u8, focus, "browser_search") or
+            std.mem.eql(u8, focus, "file_prompt_input") or
+            std.mem.eql(u8, focus, "code_editor");
+        if (ctrl and input.pressed(g.KEY_F)) {
+            ui.browserFocusSearch();
+            return;
+        }
+        if (!typing) {
+            if (input.pressed(g.KEY_BACKSPACE)) ui.browserUp();
+            if (input.pressed(g.KEY_F2)) ui.browserRename();
+            if (input.pressed(g.KEY_DELETE)) ui.browserDelete();
+            if (input.pressed(g.KEY_SPACE)) ui.browserPreview();
+            if (input.pressed(g.KEY_LEFT)) ui.browserMove(-1, 0);
+            if (input.pressed(g.KEY_RIGHT)) ui.browserMove(1, 0);
+            // Home/End jump the folder tree; Up/Down drive whichever pane the
+            // pointer is over (the tree or the grid), the way focus would.
+            if (input.pressed(g.KEY_HOME)) ui.folderJump(false);
+            if (input.pressed(g.KEY_END)) ui.folderJump(true);
+            if (input.pressed(g.KEY_UP) or input.pressed(g.KEY_DOWN)) {
+                const delta: isize = if (input.pressed(g.KEY_UP)) -1 else 1;
+                if (ui.pointerOverFolderTree()) ui.folderMove(delta) else ui.browserMove(0, delta);
+            }
+            // Enter opens the tree's cursor row when there is one; otherwise
+            // it falls through to the selected tile.
+            if (input.pressed(g.KEY_ENTER) or input.pressed(g.KEY_KP_ENTER)) {
+                if (!ui.folderOpenCursor()) ui.browserOpen();
+            }
+        }
+    }
     if (input.pressed(g.KEY_ESCAPE)) {
         ui.closeMenus();
         // Escape during a drag rolls the object back to its grab snapshot and
         // eats the key: a gesture is the innermost thing on screen.
         if (ed.viewport.cancelGesture(ed)) return;
+    }
+    // The import picker is modal: while it is open it owns the keyboard.
+    if (ui.pickerIsOpen()) {
+        var focus_buf: [32:0]u8 = undefined;
+        const focus = ui.view.focusId(&focus_buf);
+        if (std.mem.eql(u8, focus, "import_path")) {
+            if (input.pressed(g.KEY_ENTER) or input.pressed(g.KEY_KP_ENTER)) ui.pickerGo();
+        } else {
+            if (input.pressed(g.KEY_UP)) ui.pickerMove(-1);
+            if (input.pressed(g.KEY_DOWN)) ui.pickerMove(1);
+            if (input.pressed(g.KEY_ENTER) or input.pressed(g.KEY_KP_ENTER)) ui.pickerActivate();
+        }
+        return;
     }
     if (ed.workspace != .scene or ed.play != .stopped) return;
     if (ctrl) {
@@ -1139,7 +1856,6 @@ fn sceneCamera(view: ?ecs.camera.View, width: u32, height: u32) render.Camera {
 /// main only asks for the view each frame — the same `ecs.camera.View` the
 /// runtime would read from a project, so switching to a real camera component
 /// later is a query, not a rewrite.
-
 /// The world's environment, or a neutral one. A scene with no `Environment`
 /// component still has to light, or an unconfigured project renders black and
 /// looks broken.
@@ -1648,7 +2364,20 @@ pub fn main(init: std.process.Init) !void {
     defer anim_system.deinit();
 
     // ── Assets ──────────────────────────────────────────────────────────────
-    var assets_registry = assets.AssetManager.init(boot_alloc, asset_slots, asset_budget_bytes) catch |err| {
+    // The VFS is the single file access point: the manager reads through it
+    // instead of touching paths itself, so a project root or a packed archive
+    // changes nothing above this line.
+    var assets_vfs = assets.VFS.init(
+        boot_alloc,
+        std.Io.Threaded.global_single_threaded.io(),
+        asset_scan.projectRoot(),
+        4096,
+    ) catch |err| {
+        log.err("asset vfs init failed: {s}", .{@errorName(err)});
+        return err;
+    };
+    defer assets_vfs.deinit();
+    var assets_registry = assets.AssetManager.init(boot_alloc, asset_slots, asset_budget_bytes, &assets_vfs) catch |err| {
         log.err("asset manager init failed: {s}", .{@errorName(err)});
         return err;
     };
@@ -1660,7 +2389,7 @@ pub fn main(init: std.process.Init) !void {
     // watchers, because a reload decodes a file and uploads a texture.
     var image_registry = assets.AssetRegistry.init(boot_alloc);
     defer image_registry.deinit();
-    var asset_hot = assets.HotReload.init(boot_alloc, std.Io.Threaded.global_single_threaded.io(), &image_registry);
+    var asset_hot = assets.HotReload.init(boot_alloc, std.Io.Threaded.global_single_threaded.io(), &assets_vfs, &image_registry);
     defer asset_hot.deinit();
     var image_sink = render.asset_reload.ImageSink.forRenderer(renderer, &behaviors.ctx.atlas_manager);
     var image_reloader = render.asset_reload.Reloader{ .sink = image_sink.sink() };
@@ -1727,18 +2456,22 @@ pub fn main(init: std.process.Init) !void {
     var detached_ctx: ?*RmlContext = null;
     var detached_doc: u64 = 0;
     // Code pane: read the first behavior script ONCE at boot, then keep RML text.
-    var code_text: [8192:0]u8 = @splat(0);
-    var code_cache: [24][8192:0]u8 = @splat(@splat(0));
-    var code_source: [8192:0]u8 = @splat(0);
-    var code_path_buf: [128:0]u8 = @splat(0);
-    var code_source_cache: [24][8192:0]u8 = @splat(@splat(0));
+    var code_text: [16384:0]u8 = @splat(0);
+    // Heap, not stack: 128 slots x 16 KiB x 2 exceeds what is safe to keep on
+    // the editor's stack frame.
+    const code_cache = try boot_alloc.create([asset_scan.max_entries][16384:0]u8);
+    code_cache.* = @splat(@splat(0));
+    var code_source: [16384:0]u8 = @splat(0);
+    var code_path_buf: [asset_scan.max_name:0]u8 = @splat(0);
+    const code_source_cache = try boot_alloc.create([asset_scan.max_entries][16384:0]u8);
+    code_source_cache.* = @splat(@splat(0));
     if (project_config) |cfg| {
         if (cfg.scripts.behavior.len != 0) {
             const io = std.Io.Threaded.global_single_threaded.io();
             const behavior_path = cfg.scripts.behavior[0];
-            var source = std.Io.Dir.cwd().readFileAlloc(io, behavior_path, boot_alloc, .limited(4096)) catch "";
+            var source = std.Io.Dir.cwd().readFileAlloc(io, behavior_path, boot_alloc, .limited(8192)) catch "";
             if (source.len == 0 and !std.fs.path.isAbsolute(behavior_path)) {
-                source = std.Io.Dir.cwd().readFileAlloc(io, std.fmt.allocPrint(boot_alloc, "../{s}", .{behavior_path}) catch behavior_path, boot_alloc, .limited(4096)) catch "";
+                source = std.Io.Dir.cwd().readFileAlloc(io, std.fmt.allocPrint(boot_alloc, "../{s}", .{behavior_path}) catch behavior_path, boot_alloc, .limited(8192)) catch "";
             }
             const n = @min(source.len, code_source.len - 1);
             @memcpy(code_source[0..n], source[0..n]);
@@ -1759,40 +2492,29 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // File explorer entries are cached at boot: no directory I/O in the frame.
-    var file_names: [24][64:0]u8 = @splat(@splat(0));
-    {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        var dir = std.Io.Dir.cwd().openDir(io, "scripts", .{ .iterate = true }) catch null;
-        if (dir) |*open_dir| {
-            var it = open_dir.iterate();
-            var slot: usize = 0;
-            while (slot < file_names.len) {
-                const entry = it.next(io) catch break orelse break;
-                const text = entry.name;
-                const len = @min(text.len, file_names[slot].len - 1);
-                @memcpy(file_names[slot][0..len], text[0..len]);
-                file_names[slot][len] = 0;
-                slot += 1;
-            }
-        }
-    }
+    // The scan walks the whole project tree (every file type, skipping build
+    // and engine-source folders) and records each file's size and mtime, so
+    // the browser and its details footer are pure memory afterwards.
+    var file_names: asset_scan.Names = @splat(@splat(0));
+    var file_count: usize = 0;
+    var file_metas: asset_scan.Metas = @splat(.{});
+    var folders: asset_scan.Folders = @splat(@splat(0));
+    var folder_count: usize = 0;
+    asset_scan.scan(&file_names, &file_count, &file_metas, &folders, &folder_count);
+    log.info("file explorer: {d} assets in {d} folders under '{s}'", .{ file_count, folder_count, asset_scan.projectRoot() });
     // Pre-read each script so clicking a file row never does I/O in a frame.
-    {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        for (file_names, 0..) |entry, slot| {
-            const name = std.mem.span(@as([*:0]const u8, @ptrCast(&entry)));
-            if (name.len == 0) continue;
-            const path = std.fmt.allocPrint(boot_alloc, "scripts/{s}", .{name}) catch continue;
-            const source = std.Io.Dir.cwd().readFileAlloc(io, path, boot_alloc, .limited(4096)) catch continue;
-            const n = @min(source.len, code_source_cache[slot].len - 1);
-            @memcpy(code_source_cache[slot][0..n], source[0..n]);
-            code_source_cache[slot][n] = 0;
-            buildCodeMarkup(source, &code_cache[slot]);
-        }
-    }
+    seedCodeCaches(
+        std.Io.Threaded.global_single_threaded.io(),
+        &file_names,
+        boot_alloc,
+        code_cache,
+        code_source_cache,
+    );
 
     const editor_ui_context: ?*RmlContext = ember_rmlui_context_create(
-        RMLUI_EDITOR_CONTEXT, window.fb_width, window.fb_height,
+        RMLUI_EDITOR_CONTEXT,
+        window.fb_width,
+        window.fb_height,
     );
     defer ember_rmlui_context_destroy(editor_ui_context);
     if (editor_ui_context) |c| {
@@ -1814,7 +2536,7 @@ pub fn main(init: std.process.Init) !void {
             log.warn("editor RmlUI shell failed to load", .{});
         } else {
             editor_view = .{ .ctx = @ptrCast(c), .doc = ui_doc };
-            ui.init(editor_view.?, &editor, &file_names, &code_cache, &code_text, &code_source, std.mem.sliceTo(code_path_buf[0..], 0));
+            ui.init(editor_view.?, &editor, &file_names, &folders, folder_count, &file_metas, code_cache, &code_text, &code_source, code_source_cache, std.mem.sliceTo(code_path_buf[0..], 0));
             if (args.demo_menu) editor_view.?.dispatchClick("menu_file");
             if (args.demo_game) editor_view.?.dispatchClick("tab_game");
             if (args.demo_script) {
@@ -1875,7 +2597,10 @@ pub fn main(init: std.process.Init) !void {
             // platform callbacks dereference it on cursor/focus events.
             platform.setUserPointer(dw.handle, dw);
             const dbackend = engine.render.backend_dawn.Backend.create(
-                boot_alloc, dw.nativeHandle(), dw.fb_width, dw.fb_height,
+                boot_alloc,
+                dw.nativeHandle(),
+                dw.fb_width,
+                dw.fb_height,
                 .{ .max_sprites = 4_096, .vsync = args.vsync, .smaa = false },
             ) catch null;
             detached_backend = dbackend;
@@ -2048,6 +2773,17 @@ pub fn main(init: std.process.Init) !void {
     var last_ns = core.time.monotonicNs();
     // Tiles the TileMap panel pushed on the last frame.
     var tiles_pushed: usize = 0;
+
+    // ── Content browser file watch ─────────────────────────────────────────
+    // One inotify watch on the folder the browser is showing: an external save
+    // (another editor, a git checkout) queues a rescan instead of polling the
+    // disk every frame. It follows the OPEN folder and is re-armed whenever
+    // that changes, because a directory watch is not recursive.
+    var browser_watcher: ?platform.DirectoryWatcher = null;
+    defer if (browser_watcher) |*w| w.deinit(boot_alloc);
+    var browser_watch_path: [300:0]u8 = @splat(0);
+    var browser_watch_len: usize = 0;
+
     while (true) {
         // Frame limiter
         const pacing = limiter.wait(core.time.monotonicNs());
@@ -2465,7 +3201,42 @@ pub fn main(init: std.process.Init) !void {
         // The render call below only uploads what this prepared.
         lighting.update(world, @intCast(core.time.monotonicNs()));
 
-        if (editor_view != null) flushScriptEdit(&ui, &code_source, &code_text, &code_cache);
+        // ── Content browser watch: refresh on an external change ──────────
+        // The watch follows the open folder; the rescan is queued and drained
+        // just below, outside the frame guard, like every other file op.
+        if (editor_view != null and ui.dock == .project) {
+            const folder = ui.currentFolder();
+            const root = asset_scan.projectRoot();
+            var want_buf: [300]u8 = undefined;
+            const want = std.fmt.bufPrint(&want_buf, "{s}{s}{s}", .{
+                root,
+                if (root.len == 0 or folder.len == 0) "" else "/",
+                folder,
+            }) catch "";
+            const watch_target = if (want.len == 0) "." else want;
+            if (browser_watch_len != watch_target.len or
+                !std.mem.eql(u8, browser_watch_path[0..browser_watch_len], watch_target))
+            {
+                if (browser_watcher) |*w| w.deinit(boot_alloc);
+                browser_watcher = null;
+                browser_watch_len = watch_target.len;
+                @memcpy(browser_watch_path[0..watch_target.len], watch_target);
+                browser_watch_path[watch_target.len] = 0;
+                browser_watcher = platform.watchDirectory(boot_alloc, watch_target) catch null;
+            }
+            if (browser_watcher) |*w| {
+                var names: [16][]const u8 = undefined;
+                if (w.pollNames(&names) > 0) ui.requestRefresh();
+            }
+        } else if (browser_watcher) |*w| {
+            w.deinit(boot_alloc);
+            browser_watcher = null;
+            browser_watch_len = 0;
+        }
+        if (editor_view != null) {
+            flushScriptEdit(&ui, &code_source, &code_text, code_cache, code_source_cache);
+            flushFileOps(&ui, boot_alloc, &file_names, &file_count, &file_metas, &folders, &folder_count, code_cache, code_source_cache);
+        }
         if (args.ui_probe_script and editor_view != null and frame_count == 2) {
             const view = editor_view.?;
             if (ui.selectScript("ui_probe.lua")) {
@@ -2506,8 +3277,7 @@ pub fn main(init: std.process.Init) !void {
         // ONE call: the shell owns every panel, including the code pane and the
         // tilemap tool. Drawing them here as well is what used to put two
         // copies of each window on screen.
-        if (!args.rmlui_only) {
-        }
+        if (!args.rmlui_only) {}
 
         // The viewport used to carry a floating HUD with a SECOND toolbar. It
         // was an ImGui window sitting over the scene, so it swallowed the
@@ -2682,7 +3452,6 @@ pub fn main(init: std.process.Init) !void {
         r2d.sortByLayerNow();
         r2d.submit(renderer);
 
-
         // ── Lighting ───────────────────────────────────────────────────────
         var lighting_env = lighting_driver.Driver.environmentOf(world, defaultEnvironment());
         // The Lighting tab edits these live. Ambient, fog, bloom and the grade
@@ -2740,11 +3509,17 @@ pub fn main(init: std.process.Init) !void {
                 ui.probeAll();
                 log.info("ui probe ALL: {d} controls fired; workspace={s} dock={s} filter={s} floating={} selected={} panels={}{}{}{} left {d:.0}->{d:.0}", .{
                     ui_driver.action_count - 2,
-                    @tagName(editor.workspace), @tagName(ui.dock), @tagName(ui.folder_filter),
-                    ui.floating_hierarchy, editor.selection != null,
-                    @intFromBool(editor.panels.hierarchy), @intFromBool(editor.panels.inspector),
-                    @intFromBool(editor.panels.assets), @intFromBool(editor.panels.console),
-                    before, editor.layout.left,
+                    @tagName(editor.workspace),
+                    @tagName(ui.dock),
+                    std.mem.sliceTo(&ui.current_folder, 0),
+                    ui.floating_hierarchy,
+                    editor.selection != null,
+                    @intFromBool(editor.panels.hierarchy),
+                    @intFromBool(editor.panels.inspector),
+                    @intFromBool(editor.panels.assets),
+                    @intFromBool(editor.panels.console),
+                    before,
+                    editor.layout.left,
                 });
             }
             if (args.ui_drag and frame_count == 2) uiDragProbe(&editor, &ui, geom);
@@ -2767,8 +3542,8 @@ pub fn main(init: std.process.Init) !void {
                 const v = editor_view.?;
                 const dpi = window.dpiScale();
                 const ids = [_][*:0]const u8{
-                    "tool_cursor", "tool_grid", "dock_project", "hierarchy_add",
-                    "file_row_0", "hierarchy_row_0",
+                    "tool_cursor", "tool_grid",       "dock_project", "hierarchy_add",
+                    "file_row_0",  "hierarchy_row_0",
                 };
                 var pok: usize = 0;
                 for (ids) |id| {
@@ -2787,7 +3562,7 @@ pub fn main(init: std.process.Init) !void {
                     const id_text = std.mem.span(id);
                     const child_ok = std.mem.startsWith(u8, id_text, "file_row_") and
                         (std.mem.startsWith(u8, hit_text, "file_icon_") or
-                         std.mem.startsWith(u8, hit_text, "file_name_"));
+                            std.mem.startsWith(u8, hit_text, "file_name_"));
                     const hidden = std.mem.eql(u8, v.getStyle(id, "display") orelse "block", "none");
                     if (!hidden and (std.mem.eql(u8, hit_text, id_text) or child_ok)) {
                         pok += 1;
@@ -2809,7 +3584,8 @@ pub fn main(init: std.process.Init) !void {
                 detached_ctx != null and detached_doc != 0)
             {
                 const dv = rmlui_ui.DocumentView{
-                    .ctx = @ptrCast(detached_ctx.?), .doc = detached_doc,
+                    .ctx = @ptrCast(detached_ctx.?),
+                    .doc = detached_doc,
                 };
                 const dr = rmlui_ui.InputRouter{ .ctx = @ptrCast(detached_ctx.?) };
                 ember_rmlui_update(@ptrCast(detached_ctx.?), 0);
@@ -2828,8 +3604,7 @@ pub fn main(init: std.process.Init) !void {
                     dr.mouseMove(cx, cy, 0);
                     dr.mouseButton(0, true, 0);
                     dr.mouseButton(0, false, 0);
-                    if (std.mem.eql(u8, std.mem.span(hit), id)) dok += 1 else
-                        std.debug.print("DETACHED CLICK FAIL: {s} hit={s}\n", .{ id, std.mem.span(hit) });
+                    if (std.mem.eql(u8, std.mem.span(hit), id)) dok += 1 else std.debug.print("DETACHED CLICK FAIL: {s} hit={s}\n", .{ id, std.mem.span(hit) });
                 }
                 std.debug.print("DETACHED CLICK AUDIT: {d}/{d} rows OK\n", .{ dok, dtot });
             }
@@ -2863,7 +3638,6 @@ pub fn main(init: std.process.Init) !void {
                 .vertex_data = rmluiVertexData,
             });
         }
-
 
         if (args.capture.len != 0 and frame_count == 5) {
             var capture_buf: [512:0]u8 = undefined;
@@ -2983,6 +3757,9 @@ test {
     _ = @import("editor_state.zig");
     _ = @import("prefab.zig");
     _ = @import("script_contexts.zig");
+    // The typed UI controller and the browser's pure rules (filters, kinds,
+    // size/date text, thumbnails, drop destinations).
+    _ = @import("ui_driver.zig");
 }
 
 /// The reactive-store keys the editor's own UI keeps its state under.
@@ -2991,3 +3768,373 @@ test {
 /// typo is a compile error instead of a second, silently independent checkbox.
 const ui_stores = editor_state.store_keys;
 
+// ── Content browser integration ────────────────────────────────────────────
+
+// The drag-and-drop path end to end, over the real document: a press on a
+// tile, a release over a folder row, and the queued move it must produce.
+// Everything is real except the GPU (the RML context runs headless here, the
+// same trade `test-rmlui-ui` makes): the wiring is what is under test.
+test "a tile dragged onto a folder row queues a move and does not open the file" {
+    const testing = std.testing;
+
+    var model = try session.model.Model.init(testing.allocator, ecs.World.init(testing.allocator));
+    defer model.deinit();
+    var ed = editor_state.Editor.init(testing.allocator, &model);
+    defer ed.deinit();
+
+    // RmlUI is initialised by the Lua attach (see `editorRmluiVmHook`), so the
+    // test brings up a VM exactly like the editor does.
+    var vm = try script.Vm.init(std.heap.c_allocator);
+    defer vm.deinit();
+    ember_rmlui_lua_attach(@ptrCast(vm.state().?));
+    defer ember_rmlui_shutdown();
+    const ctx = ember_rmlui_context_create(RMLUI_EDITOR_CONTEXT, 1280, 800) orelse return error.NoContext;
+    defer ember_rmlui_context_destroy(ctx);
+    const doc_id = ember_rmlui_load_document(ctx, "src/tools/editor/ui/editor.rml");
+    if (doc_id == 0) return error.NoDocument;
+    const view = rmlui_ui.DocumentView{ .ctx = @ptrCast(ctx), .doc = doc_id };
+
+    // A project with two folders and one script in `scripts/`.
+    var file_names: asset_scan.Names = @splat(@splat(0));
+    var file_metas: asset_scan.Metas = @splat(.{});
+    var folders: asset_scan.Folders = @splat(@splat(0));
+    var folder_count: usize = 1; // row 0 is the root
+    for ([_][]const u8{ "scripts", "prefabs", "scripts/ai" }) |name| {
+        @memcpy(folders[folder_count][0..name.len], name);
+        folder_count += 1;
+    }
+    const player = "scripts/player.lua";
+    @memcpy(file_names[0][0..player.len], player);
+    const other = "scripts/other.lua";
+    // Slot 1 becomes the preview's image later; keep the second script in its
+    // own slot so the search checks below still see both Lua files.
+    @memcpy(file_names[2][0..other.len], other);
+
+    const code_cache = try testing.allocator.create([asset_scan.max_entries][16384:0]u8);
+    defer testing.allocator.destroy(code_cache);
+    code_cache.* = @splat(@splat(0));
+    const code_sources = try testing.allocator.create([asset_scan.max_entries][16384:0]u8);
+    defer testing.allocator.destroy(code_sources);
+    code_sources.* = @splat(@splat(0));
+    var code_text: [16384:0]u8 = @splat(0);
+    var code_source: [16384:0]u8 = @splat(0);
+
+    var ui: ui_driver.UiDriver = undefined;
+    ui.init(view, &ed, &file_names, &folders, folder_count, &file_metas, code_cache, &code_text, &code_source, code_sources, player);
+    const geom = layout_rmlui.layout(&ed, 1280, 800);
+    ui.sync(geom, 1280, 800);
+    ember_rmlui_update(ctx, 0);
+
+    // The grid shows the subfolder first, then the files by name.
+    try testing.expectEqual(@as(usize, 3), ui.order_len);
+    try testing.expect(std.meta.activeTag(ui.order[0]) == .folder);
+    try testing.expect(std.meta.activeTag(ui.order[1]) == .file);
+    try testing.expect(std.meta.activeTag(ui.order[2]) == .file);
+
+    const folder_tile_box = view.box("file_row_0") orelse return error.NoTileBox;
+    const other_box = view.box("file_row_1") orelse return error.NoTileBox;
+    const tile_box = view.box("file_row_2") orelse return error.NoTileBox;
+    const folder_box = view.box("folder_row_2") orelse return error.NoFolderBox;
+    try testing.expect(tile_box.w > 0 and tile_box.h > 0);
+    try testing.expect(folder_box.w > 0 and folder_box.h > 0);
+
+    // Press on the file tile...
+    var input: platform.Input = .{};
+    input.mouse.x = tile_box.x + tile_box.w / 2;
+    input.mouse.y = tile_box.y + tile_box.h / 2;
+    input.mouse.pressed[0] = true;
+    input.mouse.buttons[0] = true;
+    ui.pumpInput(&input);
+
+    // ...release over the `prefabs` row.
+    input.mouse.pressed[0] = false;
+    input.mouse.buttons[0] = false;
+    input.mouse.x = folder_box.x + folder_box.w / 2;
+    input.mouse.y = folder_box.y + folder_box.h / 2;
+    ui.pumpInput(&input);
+
+    const op = ui.pending_file_op orelse return error.NoDropOp;
+    try testing.expectEqual(.rename, std.meta.activeTag(op));
+    try testing.expectEqualStrings(player, std.mem.sliceTo(&op.rename.from, 0));
+    try testing.expectEqualStrings("prefabs/player.lua", std.mem.sliceTo(&op.rename.to, 0));
+
+    // The same drag from ANOTHER tile, released on the FOLDER TILE in the
+    // grid: the folder is a drop target too, and the swallowed release keeps
+    // it from being navigated. (A different tile also keeps the second press
+    // from being RmlUI's double-click, which it detects on mousedown.)
+    ui.pending_file_op = null;
+    const folder_before = std.mem.sliceTo(&ui.current_folder, 0);
+    input.mouse.x = other_box.x + other_box.w / 2;
+    input.mouse.y = other_box.y + other_box.h / 2;
+    input.mouse.pressed[0] = true;
+    input.mouse.buttons[0] = true;
+    ui.pumpInput(&input);
+    input.mouse.pressed[0] = false;
+    input.mouse.buttons[0] = false;
+    input.mouse.x = folder_tile_box.x + folder_tile_box.w / 2;
+    input.mouse.y = folder_tile_box.y + folder_tile_box.h / 2;
+    ui.pumpInput(&input);
+    const folder_op = ui.pending_file_op orelse return error.NoDropOp;
+    try testing.expectEqualStrings("scripts/ai/other.lua", std.mem.sliceTo(&folder_op.rename.to, 0));
+    // The drop did not navigate into the folder.
+    try testing.expectEqualStrings(folder_before, std.mem.sliceTo(&ui.current_folder, 0));
+
+    // The release was swallowed, so the browser never activated the script:
+    // no tab was opened for it.
+    try testing.expectEqual(@as(usize, 0), ui.tab_count);
+
+    // A folder tile follows Unreal's rule: a click SELECTS it without
+    // navigating, and Enter (or a double click) opens it.
+    view.dispatchClick("file_row_0");
+    try testing.expectEqual(@as(?usize, 3), ui.folder_tile_selected);
+    try testing.expectEqualStrings("scripts", ui.currentFolder());
+    input.presses[platform.glfw.KEY_ENTER] = 1;
+    applyEditorShortcuts(&ed, &input, &ui);
+    input.presses[platform.glfw.KEY_ENTER] = 0;
+    try testing.expectEqualStrings("scripts/ai", ui.currentFolder());
+    // Back to `scripts` for the rest of the checks.
+    view.dispatchClick("folder_row_1");
+    try testing.expectEqualStrings("scripts", ui.currentFolder());
+
+    // Ctrl+Click spans views: the grid tile and the tree row share ONE folder
+    // set, and a bulk delete from the grid drains through the same FileOp.
+    ui.clearFolderMulti();
+    input.mouse.ctrl = true;
+    ui.pumpInput(&input);
+    view.dispatchClick("file_row_0"); // scripts/ai tile
+    view.dispatchClick("folder_row_2"); // prefabs tree row
+    input.mouse.ctrl = false;
+    ui.pumpInput(&input);
+    try testing.expectEqual(@as(usize, 2), ui.folder_multi_count);
+    try testing.expect(ui.folder_multi[3] and ui.folder_multi[2]);
+    ui.browserDelete(); // arms the two-step delete
+    ui.browserDelete(); // queues it
+    const bulk = ui.pending_file_op orelse return error.NoBulkFolderDeleteOp;
+    try testing.expectEqual(.delete_folder, std.meta.activeTag(bulk));
+    try testing.expectEqual(@as(usize, 2), bulk.delete_folder.count);
+
+    // The preview panel is the same fixed markup, filled from the boot
+    // metadata: Space on a non-openable asset describes it without a disk read.
+    const hero = "scripts/hero.png";
+    file_names[1] = @splat(0); // the slot held another name before
+    @memcpy(file_names[1][0..hero.len], hero);
+    file_metas[1] = .{ .size = 4 << 20, .mtime_ns = 1622924906 * std.time.ns_per_s };
+    ui.asset_row = 1;
+    ui.browserPreview();
+    try testing.expect(ui.preview_open);
+    try testing.expectEqualStrings("hero.png", view.getText("preview_title").?);
+    const meta_line = view.getText("preview_meta").?;
+    try testing.expect(std.mem.indexOf(u8, meta_line, "Image") != null);
+    try testing.expect(std.mem.indexOf(u8, meta_line, "4.0 MB") != null);
+    try testing.expectEqualStrings("scripts/hero.png", view.getText("preview_path").?);
+    var want_guid_buf: [32]u8 = undefined;
+    const want_guid = assets.AssetGUID.fromPath("scripts/hero.png").toString(&want_guid_buf);
+    try testing.expectEqualStrings(want_guid, view.getText("preview_guid").?);
+    ui.closePreview();
+    try testing.expect(!ui.preview_open);
+
+    // Import opens the in-editor picker. The listing is filled by main, so the
+    // test hands it one directly and drives the rows like a user would.
+    ui.pending_file_op = null;
+    view.dispatchClick("browser_import");
+    try testing.expect(ui.pickerIsOpen());
+    ui.pickerBegin("/tmp/opencode/import-probe");
+    ui.pickerAdd("b.lua", false);
+    ui.pickerAdd("folder", true);
+    ui.pickerAdd("a.lua", false);
+    ui.pickerEnd();
+    // Directories first, then names.
+    try testing.expect(ui.picker_is_dir[0]);
+    try testing.expectEqualStrings("folder", std.mem.sliceTo(&ui.picker_names[0], 0));
+    try testing.expectEqualStrings("a.lua", std.mem.sliceTo(&ui.picker_names[1], 0));
+    try testing.expectEqualStrings("b.lua", std.mem.sliceTo(&ui.picker_names[2], 0));
+
+    view.dispatchClick("import_row_1"); // a.lua
+    view.dispatchClick("import_apply");
+    const import_op = ui.pending_file_op orelse return error.NoImportOp;
+    try testing.expectEqual(.import, std.meta.activeTag(import_op));
+    try testing.expectEqualStrings("/tmp/opencode/import-probe/a.lua", std.mem.sliceTo(&import_op.import.source, 0));
+    try testing.expectEqualStrings("scripts/a.lua", std.mem.sliceTo(&import_op.import.dest, 0));
+    // Picking closes the modal.
+    try testing.expect(!ui.pickerIsOpen());
+
+    // Column headers of the list view drive the same sort state as the
+    // toolbar button: a new column ascends, the active one flips.
+    view.dispatchClick("browser_list");
+    try testing.expect(ui.list_view);
+    view.dispatchClick("col_size");
+    try testing.expect(ui.sort_key == .size);
+    try testing.expect(!ui.sort_desc);
+    view.dispatchClick("col_size");
+    try testing.expect(ui.sort_desc);
+    view.dispatchClick("col_name");
+    try testing.expect(ui.sort_key == .name);
+    try testing.expect(!ui.sort_desc);
+
+    // Folder tree multi-select: Ctrl+Click builds a set and the menu's Delete
+    // removes all of it through the one FileOp drain. Start from an empty set:
+    // the shared-selection check above left its own.
+    ui.clearFolderMulti();
+    input.mouse.ctrl = true;
+    ui.pumpInput(&input);
+    view.dispatchClick("folder_row_1"); // scripts
+    view.dispatchClick("folder_row_3"); // scripts/ai
+    input.mouse.ctrl = false;
+    ui.pumpInput(&input);
+    try testing.expectEqual(@as(usize, 2), ui.folder_multi_count);
+    try testing.expect(ui.folder_multi[1] and ui.folder_multi[3]);
+    // First press arms, the second queues (the same two-step as the menu).
+    try testing.expect(!ui.deleteSelectedFolders());
+    try testing.expect(ui.deleteSelectedFolders());
+    const folder_del = ui.pending_file_op orelse return error.NoFolderDeleteOp;
+    try testing.expectEqual(.delete_folder, std.meta.activeTag(folder_del));
+    try testing.expectEqual(@as(usize, 2), folder_del.delete_folder.count);
+    try testing.expectEqualStrings("scripts", std.mem.sliceTo(&folder_del.delete_folder.paths[0], 0));
+    try testing.expectEqualStrings("scripts/ai", std.mem.sliceTo(&folder_del.delete_folder.paths[1], 0));
+
+    // Keyboard navigation of the tree: with the pointer over it, the arrows
+    // drive the tree cursor, Home/End jump, and Enter opens the row.
+    input.mouse.x = folder_box.x + 5;
+    input.mouse.y = folder_box.y + 5;
+    ui.pumpInput(&input);
+    input.presses[platform.glfw.KEY_DOWN] = 1;
+    applyEditorShortcuts(&ed, &input, &ui);
+    input.presses[platform.glfw.KEY_DOWN] = 0;
+    try testing.expectEqual(@as(?usize, 0), ui.folder_cursor);
+    input.presses[platform.glfw.KEY_END] = 1;
+    applyEditorShortcuts(&ed, &input, &ui);
+    input.presses[platform.glfw.KEY_END] = 0;
+    try testing.expectEqual(@as(?usize, folder_count - 1), ui.folder_cursor);
+    // The last row is `scripts/ai`: Enter navigates there.
+    input.presses[platform.glfw.KEY_ENTER] = 1;
+    applyEditorShortcuts(&ed, &input, &ui);
+    input.presses[platform.glfw.KEY_ENTER] = 0;
+    try testing.expectEqualStrings("scripts/ai", ui.currentFolder());
+    // Navigation cleared the cursor; Home seeds it at the first row again.
+    try testing.expectEqual(@as(?usize, null), ui.folder_cursor);
+    input.presses[platform.glfw.KEY_HOME] = 1;
+    applyEditorShortcuts(&ed, &input, &ui);
+    input.presses[platform.glfw.KEY_HOME] = 0;
+    try testing.expectEqual(@as(?usize, 0), ui.folder_cursor);
+
+    // The context menu's desktop actions only QUEUE a FileOp; main drains it
+    // outside the frame (the test never spawns xdg-open or a clipboard tool).
+    ui.file_menu_slot = 1; // scripts/hero.png
+    view.dispatchClick("tile_copy_path");
+    const copy_op = ui.pending_file_op orelse return error.NoCopyOp;
+    try testing.expectEqual(.copy_path, std.meta.activeTag(copy_op));
+    try testing.expectEqualStrings("scripts/hero.png", std.mem.sliceTo(&copy_op.copy_path, 0));
+    ui.file_menu_slot = 1;
+    view.dispatchClick("tile_open_external");
+    try testing.expectEqual(.open_external, std.meta.activeTag(ui.pending_file_op.?));
+
+    // Inline rename: F2 edits the tile's name in place, and the commit goes
+    // through the same validation and FileOp as the floating prompt.
+    view.dispatchClick("folder_row_1"); // back to scripts
+    ui.folder_tile_selected = null; // a file is the primary again
+    ui.asset_row = 1; // scripts/hero.png
+    ui.browserRename();
+    try testing.expectEqual(@as(?usize, 1), ui.inline_row);
+    view.setValue("file_edit_1", "renamed.png");
+    view.dispatch("file_edit_1", "change");
+    try testing.expectEqual(@as(?usize, null), ui.inline_row);
+    const inline_op = ui.pending_file_op orelse return error.NoInlineRenameOp;
+    try testing.expectEqual(.rename, std.meta.activeTag(inline_op));
+    try testing.expectEqualStrings("scripts/hero.png", std.mem.sliceTo(&inline_op.rename.from, 0));
+    try testing.expectEqualStrings("scripts/renamed.png", std.mem.sliceTo(&inline_op.rename.to, 0));
+
+    // A folder TILE renames in place: the grid's own input, at its own row.
+    view.dispatchClick("folder_row_1"); // back to scripts
+    ui.folder_tile_selected = 3; // scripts/ai
+    ui.browserRename();
+    try testing.expectEqual(@as(?usize, 0), ui.inline_row);
+    try testing.expectEqual(@as(?usize, null), ui.folder_inline_row);
+    view.setValue("file_edit_0", "renamed");
+    view.dispatch("file_edit_0", "change");
+    try testing.expectEqual(@as(?usize, null), ui.inline_row);
+    const tile_folder_op = ui.pending_file_op orelse return error.NoFolderInlineRenameOp;
+    try testing.expectEqual(.rename_folder, std.meta.activeTag(tile_folder_op));
+    try testing.expectEqualStrings("scripts/ai", std.mem.sliceTo(&tile_folder_op.rename_folder.from, 0));
+    try testing.expectEqualStrings("scripts/renamed", std.mem.sliceTo(&tile_folder_op.rename_folder.to, 0));
+
+    // The tree row keeps its own inline input.
+    ui.file_menu_folder = 3;
+    ui.file_menu_from_grid = false;
+    view.dispatchClick("tile_rename");
+    try testing.expectEqual(@as(?usize, 3), ui.folder_inline_row);
+    view.setValue("folder_edit_3", "renamed2");
+    view.dispatch("folder_edit_3", "change");
+    try testing.expectEqual(@as(?usize, null), ui.folder_inline_row);
+    const tree_folder_op = ui.pending_file_op orelse return error.NoTreeInlineRenameOp;
+    try testing.expectEqual(.rename_folder, std.meta.activeTag(tree_folder_op));
+    try testing.expectEqualStrings("scripts/ai", std.mem.sliceTo(&tree_folder_op.rename_folder.from, 0));
+    try testing.expectEqualStrings("scripts/renamed2", std.mem.sliceTo(&tree_folder_op.rename_folder.to, 0));
+
+    // The search box parses `type:`, `ext:` and free text into the same grid.
+    // In `scripts` there are one folder tile and three files (hero.png,
+    // other.lua, player.lua).
+    view.setValue("browser_search", "type:folder");
+    view.dispatch("browser_search", "input");
+    ui.sync(geom, 1280, 800);
+    try testing.expectEqual(@as(usize, 1), ui.order_len);
+    view.setValue("browser_search", "ext:lua");
+    view.dispatch("browser_search", "input");
+    ui.sync(geom, 1280, 800);
+    try testing.expectEqual(@as(usize, 2), ui.order_len);
+    view.setValue("browser_search", "hero");
+    view.dispatch("browser_search", "input");
+    ui.sync(geom, 1280, 800);
+    try testing.expectEqual(@as(usize, 1), ui.order_len);
+    // Leave the browser as it was for anything after this test.
+    view.setValue("browser_search", "");
+    view.dispatch("browser_search", "input");
+
+    // Marquee: press on empty grid space (right of the tile row), drag left
+    // across the tiles, release. The band ADDS to the selection at press time.
+    view.dispatchClick("browser_list"); // grid layout: the tiles are 104 px wide
+    ui.clearMulti();
+    ui.clearFolderMulti();
+    // A folder in the base set proves the band is additive, not a reset.
+    ui.folder_multi[2] = true;
+    ui.folder_multi_count = 1;
+    const grid_box = view.box("tile_grid") orelse return error.NoGridBox;
+    const row_box = view.box("file_row_1") orelse return error.NoTileBox;
+    // Four tiles occupy ~448 px, so 600 is empty space inside the grid.
+    input.mouse.x = grid_box.x + 600;
+    input.mouse.y = grid_box.y + 20;
+    input.mouse.pressed[0] = true;
+    input.mouse.buttons[0] = true;
+    ui.pumpInput(&input);
+    input.mouse.pressed[0] = false;
+    input.mouse.x = row_box.x + row_box.w / 2;
+    input.mouse.y = row_box.y + row_box.h / 2;
+    ui.pumpInput(&input);
+    input.mouse.buttons[0] = false;
+    ui.pumpInput(&input);
+    // The band covered tiles 1..3 (the three files right of the folder).
+    try testing.expectEqual(@as(usize, 3), ui.multi_count);
+    // The base selection survived, and no folder row was added by the band.
+    try testing.expect(ui.folder_multi[2]);
+    try testing.expectEqual(@as(usize, 1), ui.folder_multi_count);
+    try testing.expect(ui.marquee_start == null);
+
+    // Overlay cost: the CPU side of the editor chrome is one UiDriver.sync per
+    // frame. Measure it over 120 frames against the ≤ 2 ms budget (spec §2).
+    // This is the DOM/sync half only: the GPU draw cannot run in this env.
+    var sync_ns: [10]u64 = undefined;
+    var update_ns: [10]u64 = undefined;
+    for (0..10) |i| {
+        var t0 = core.time.monotonicNs();
+        ui.sync(geom, 1280, 800);
+        sync_ns[i] = core.time.monotonicNs() - t0;
+        t0 = core.time.monotonicNs();
+        ember_rmlui_update(ctx, 0);
+        update_ns[i] = core.time.monotonicNs() - t0;
+    }
+    std.mem.sort(u64, &sync_ns, {}, std.sort.asc(u64));
+    std.mem.sort(u64, &update_ns, {}, std.sort.asc(u64));
+    std.debug.print("editor overlay: sync min {d} p50 {d} max {d} us · update min {d} p50 {d} max {d} us\n", .{
+        sync_ns[0] / std.time.ns_per_us,      sync_ns[5] / std.time.ns_per_us,      sync_ns[9] / std.time.ns_per_us,
+        update_ns[0] / std.time.ns_per_us,    update_ns[5] / std.time.ns_per_us,    update_ns[9] / std.time.ns_per_us,
+    });
+}

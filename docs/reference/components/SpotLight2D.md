@@ -14,6 +14,7 @@
 | `cone_angle` | `f32` | `0.785` | The full opening in radians |
 | `penumbra` | `f32` | `0.2` | The fraction of the cone given over to a soft edge |
 | `attenuation` | `f32` | `1` | Falloff exponent |
+| `height` | `f32` | `0` | Height of the lamp above the floor, in world units. Same finite-shadow rule as `PointLight2D.height` |
 
 **Driven by:** `render/light.zig`.
 

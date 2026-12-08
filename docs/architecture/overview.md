@@ -48,8 +48,8 @@ The engine is built on a few core principles:
 │   core  ·  ecs  ·  platform  ·  render  ·  batcher  ·  script       │
 ├──────────────────────────┬──────────────────────────────────────────┤
 │         core             │              ecs                          │
-│  math (2D), math3d (3D-  │  World (slots + archetypes)              │
-│  ready), arena, tracker  │  Actor facade                            │
+│  math (2D), math3d (future│  World (slots + archetypes)              │
+│  3D math only), arena    │  Actor facade                            │
 │  profiler, loop, log     │  Components, Queries, Hierarchy           │
 │                          │  Signals, .zson                           │
 ├──────────────────────────┴──────────────────────────────────────────┤

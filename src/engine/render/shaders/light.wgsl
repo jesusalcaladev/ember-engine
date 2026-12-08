@@ -2,7 +2,9 @@
 //!
 //! One instanced quad per light. Everything a pixel needs — where the light is,
 //! how far it reaches, how wide its cone is, how soft its shadow is — arrives in
-//! the instance, and the only texture lookup is the 1D shadow map the CPU built.
+//! the instance. The only texture lookups are the shadow the CPU built, which is
+//! an angular [start, end] interval for a lamp and a projected 2D mask for a
+//! sun, plus the layer and normal attachments the sprite pass wrote.
 //!
 //! # Why a quad per light and not a fullscreen loop
 //!
@@ -75,6 +77,16 @@ struct Globals {
     inv_screen: vec2f,
     // Ambient colour and the global light energy: the Environment (M7).
     ambient: vec4f,
+    // The occluder mask's world rectangle: xy = min, zw = size. The directional
+    // shadow masks are indexed by WORLD position, so this is how a fragment
+    // becomes a texel. Zero size means "no mask yet", and the shader then
+    // leaves the pixel lit rather than shadowed.
+    mask_rect: vec4f,
+    // Phase 2 material globals. x is the specular AMPLITUDE (the
+    // `lighting.specular` dial); the rest is reserved and must stay zero rather
+    // than become three more dials nobody documented. Width is deliberately NOT
+    // here: it is per-pixel, read from the normal attachment's blue channel.
+    surface: vec4f,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -104,6 +116,19 @@ struct Globals {
 /// One byte per pixel, written for free by a pass that already runs, and read
 /// once by a fragment that already runs. The cost is a second attachment.
 @group(0) @binding(2) var layer_tex: texture_2d<f32>;
+
+/// The projected shadow masks, one LAYER per directional shadow channel.
+///
+/// A sun's rays are parallel, so its shadows cannot live in the angular map
+/// above: that map is indexed by an angle FROM the light, and a sun is not
+/// anywhere. This is a plain 2D coverage mask over the same world rectangle as
+/// the occluder mask, indexed by the fragment's world position, which is what
+/// makes two identical walls at opposite ends of the screen cast identical,
+/// parallel shadows.
+///
+/// The channel each light was granted IS its layer, so no extra attribute is
+/// needed and a point light and a sun can share the four-channel budget.
+@group(0) @binding(4) var dir_shadow: texture_2d_array<f32>;
 
 /// The sprite pass's third target: tangent normal in rg, sprite alpha in b,
 /// and the 0..2 strength in a. `textureLoad`, not a sampler, at the SAME integer
@@ -216,11 +241,15 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
         let light_dir = vec2f(cos(in.si_angle), sin(in.si_angle));
         let pixel_dir = to_pixel / max(dist, 1e-6);
         let c = dot(light_dir, pixel_dir);
-        if (c <= in.si_cos_outer) {
+        // FULLY INSIDE FIRST. A directional light carries both cosines as 1,
+        // and testing the outer edge first meant `1 <= 1` was true: every sun
+        // was rejected as "outside its own cone" and lit nothing. Same order
+        // as `light.zig`'s `coverage`, which is the reference.
+        if (c >= in.si_cos_inner) {
+            falloff = 1.0 - min(rec01, 1.0);
+        } else if (c <= in.si_cos_outer) {
             // Behind the cone, or past its outer edge: nothing.
             falloff = 0.0;
-        } else if (c >= in.si_cos_inner) {
-            falloff = 1.0 - min(rec01, 1.0);
         } else {
             // The penumbra: a smooth ramp across the cone's edge, so a spotlight
             // looks like a light and not a triangle. Mirrors `coverage`.
@@ -236,13 +265,20 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     // SHADOWS. The 1D shadow map is indexed by the pixel's ANGLE from the
     // light, in the light's own row — one texel fetch for the whole test.
     //
-    // The value is blocker PROXIMITY (`1 - distance/reach`), so the pixel is lit
-    // when it is nearer the light than the blocker is. Averaging those values
-    // over filter taps widens the penumbra; averaging two boolean masks would
-    // give you a boolean mask with greyer corners.
+    // Each texel is an INTERVAL: where the shadow starts and where it ends,
+    // both as fractions of the light's shadow reach. Two values rather than one
+    // because a shadow has a LENGTH in 2.5D — a lamp at height `zl` over a
+    // blocker of top `top` ends its shadow at `t*zl/(zl-top)` — and one
+    // "proximity" value could only describe a shadow that never ends.
     var vis: f32 = 1.0;
     if ((in.si_flags & (1u << HAS_SHADOW_SHIFT)) != 0u) {
         let channel: u32 = (in.si_flags >> CHANNEL_SHIFT) & CHANNEL_MASK;
+        if (kind == KIND_DIRECTIONAL) {
+            vis = directionalVisibility(in.world, channel, in.si_filter, in.si_softness);
+            if (vis <= 0.0) {
+                return vec4f(0.0);
+            }
+        } else {
         var theta = atan2(to_pixel.y, to_pixel.x);
         if (theta < 0.0) {
             theta = theta + 6.283185307179586;
@@ -251,49 +287,35 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
         let turn = 6.283185307179586 / f32(n_angles);
         let idx = min(u32(theta / turn), n_angles - 1u);
 
-        // Normalized by the SHADOW reach, not by the light's radius. The map
-        // holds `1 - t/reach` because the sweep traced that far, and the
-        // directional light's reach is its shadow length rather than its
-        // falloff — so the two sides of the comparison have to be in the same
-        // units or the shadow is silently the wrong length.
-        let ratio = max(in.si_shadow_ratio, 1e-4);
-        let here = 1.0 - min(rec01 / ratio, 1.0);
-        let w = max(in.si_softness * rec01, 1e-4);
+        // Distance from the light as a fraction of the SHADOW reach, which is
+        // the unit the stored interval is in. Using the falloff radius here
+        // instead is a shadow of invisibly the wrong length.
+        let r01 = rec01 / max(in.si_shadow_ratio, 1e-4);
+        let w = max(in.si_softness * r01, 1e-4);
 
-        let o0 = textureLoad(shadow_map, vec2u(idx, channel), 0).r;
+        let se = textureLoad(shadow_map, vec2u(idx, channel), 0).rg;
+        vis = intervalVis(se, r01, w);
 
-        // 255 MEANS CLEAR, and it collides with "a blocker at distance zero": the
-        // sweep writes `1 - t/reach` and both `t = 0` and "nothing there" leave
-        // it at 1.0. The test below asks "is the pixel CLOSER than the blocker",
-        // which needs `here > o0` -- and `here` can never exceed 1. So a stored
-        // 1.0 could never be exceeded, and every pixel whose ray found nothing was
-        // fully shadowed.
-        //
-        // Tested FIRST and on the CPU identically: this is one arithmetic
-        // expression in two languages, and a divergence here is a scene where the
-        // reference and the GPU disagree about what light is.
-        if (o0 >= 0.999) {
-            vis = 1.0;
-        } else {
-            vis = smoothstep(o0 - w, o0, here);
-
-            // The filter is an average of NEIGHBOURS, which is what makes a shadow
-            // edge soft rather than blocky. Weights sum to 1 and the centre tap
-            // always counts, so `off` and the highest filter cannot differ in
-            // brightness -- only in how hard the edge is.
-            if (in.si_filter != 0u) {
-                let op = textureLoad(shadow_map, vec2u((idx + n_angles - 1u) % n_angles, channel), 0).r;
-                let on = textureLoad(shadow_map, vec2u((idx + 1u) % n_angles, channel), 0).r;
-                let vp = smoothstep(op - w, op, here);
-                let vn = smoothstep(on - w, on, here);
-                if (in.si_filter == 1u) {
-                    vis = vp * 0.25 + vis * 0.5 + vn * 0.25;
-                } else if (in.si_filter == 2u) {
-                    vis = vis * 0.5 + 0.5 * vp;
-                } else {
-                    vis = vis * 0.25 + vp * 0.375 + vn * 0.375;
-                }
+        // The filter is an average of NEIGHBOURS, which is what makes a shadow
+        // edge soft rather than blocky. Weights sum to 1 and the centre tap
+        // always counts, so `off` and the highest filter cannot differ in
+        // brightness -- only in how hard the edge is.
+        if (in.si_filter != 0u) {
+            let sp = textureLoad(shadow_map, vec2u((idx + n_angles - 1u) % n_angles, channel), 0).rg;
+            let sn = textureLoad(shadow_map, vec2u((idx + 1u) % n_angles, channel), 0).rg;
+            let vp = intervalVis(sp, r01, w);
+            let vn = intervalVis(sn, r01, w);
+            if (in.si_filter == 1u) {
+                vis = vp * 0.25 + vis * 0.5 + vn * 0.25;
+            } else if (in.si_filter == 2u) {
+                vis = vis * 0.5 + 0.5 * vn;
+            } else {
+                let sn2 = textureLoad(shadow_map, vec2u((idx + 2u) % n_angles, channel), 0).rg;
+                let sp2 = textureLoad(shadow_map, vec2u((idx + n_angles - 2u) % n_angles, channel), 0).rg;
+                vis = intervalVis(sp2, r01, w) * 0.15 + vp * 0.2 + vis * 0.3 +
+                    vn * 0.2 + intervalVis(sn2, r01, w) * 0.15;
             }
+        }
         }
     }
 
@@ -302,6 +324,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
     // no extra blend mode — and why `mix` can lerp by the amount that arrives
     // rather than by the colour.
     var a = falloff * vis * in.si_energy * color.a;
+    var spec: f32 = 0.0;
 
     // DIFFUSE. The sprite pass wrote a tangent-space normal into a third
     // attachment. Strength zero means "flat sprite", the common case, and
@@ -324,22 +347,115 @@ fn fs_main(in: VSOut) -> @location(0) vec4f {
             } else {
                 ldir = vec2f(cos(in.si_angle), sin(in.si_angle));
             }
-            // Elevation is a byte in bits 12..19 of the packed flags — the same
-            // byte `light.zig` reads. Zero is the legacy flat default.
-            var lz = f32((in.si_flags >> 12u) & 255u) / 255.0;
-            if (lz <= 0.0) {
-                lz = 0.5;
+
+            // HEIGHT, a byte in bits 12..19 of the packed flags.
+            //
+            // A sun's byte is its 0..1 ELEVATION DIAL: `elevation = dial * 90°`,
+            // so the light vector is `(cos(e) * direction, sin(e))` — the same
+            // angle the CPU used to project the shadow, which is what makes the
+            // shading and the shadow agree.
+            //
+            // A lamp's byte is its world height divided by its reach, because
+            // the light vector needs `z / distance` and `distance` is already
+            // here as `rec01`. Zero means "no height configured" and keeps the
+            // old flat-ish default; it used to be the ONLY value, because the
+            // CPU never wrote this byte at all.
+            let dial = f32((in.si_flags >> 12u) & 255u) / 255.0;
+            var L: vec3f;
+            if (kind == KIND_DIRECTIONAL) {
+                let elev = dial * 1.5707963267948966;
+                L = normalize(vec3f(ldir * cos(elev), max(sin(elev), 0.05)));
+            } else {
+                var zl = dial / max(rec01, 0.02);
+                if (dial <= 0.0) {
+                    zl = 0.5;
+                }
+                L = normalize(vec3f(ldir, max(zl, 0.05)));
             }
-            let L = normalize(vec3f(ldir, max(lz, 0.05)));
 
             // Half-Lambert: the wrap carries light halfway round the back of a
             // sprite, so a 2D face does not snap to black across one column.
             let d = dot(vec3f(nxy, nz), L);
             factor = pow(clamp((d + 0.5) / 1.5, 0.0, 1.0), 1.5);
+
+            // SPECULAR. Blinn-Phong against a viewer straight on: a 2D scene
+            // has no depth buffer to derive a view vector from, and a
+            // camera-derived one would slide the highlight as the camera pans.
+            // The lobe is NOT energy-normalized by (n+8)/8pi: at roughness 0.1
+            // that is a spike of ~800 in a single-sample pass, which clips every
+            // mirror to white. 0..1 lobe x an authored amplitude keeps the
+            // roughness changing the WIDTH and nothing else.
+            if (globals.surface.x > 0.0) {
+                let V = vec3f(0.0, 0.0, 1.0);
+                let H = normalize(L + V);
+                let nh = max(dot(vec3f(nxy, nz), H), 0.0);
+                // The BLUE channel is the surface roughness, authored with the
+                // atlas page's normal map. 1 is matte.
+                let rough = clamp(n4.b, 0.02, 1.0);
+                let r2 = rough * rough;
+                let shininess = max(2.0 / (r2 * r2) - 2.0, 0.0);
+                spec = globals.surface.x * pow(nh, shininess);
+            }
         }
         a *= factor;
     }
-    return vec4f(color.rgb * a, a);
+    // The specular is ADDED to the diffuse and tinted by the light's colour,
+    // because the additive pipeline consumes a premultiplied colour. Alpha stays
+    // the diffuse coverage: `mix` blends by how much light arrives, and a
+    // highlight is not a second light.
+    return vec4f(color.rgb * (a + spec), a);
+}
+
+/// The sun's visibility at a world position, from its projected mask.
+///
+/// Indexed by WORLD position rather than by an angle: a sun has no position to
+/// measure an angle from, and pretending it does is what produced radial
+/// shadows. Outside the mask's rectangle the pixel is lit — the mask is built
+/// over the view plus a margin, so a fragment out there is a fragment the mask
+/// was never asked about, and shadowing it would darken the screen's edge.
+///
+/// Filters average NEIGHBOURING TEXELS and return coverage, which is why a hard
+/// mask plus a filter is a penumbra rather than a blocky edge. `off` is one tap.
+fn directionalVisibility(world: vec2f, layer: u32, steps: u32, softness: f32) -> f32 {
+    let rect = globals.mask_rect;
+    if (rect.z <= 0.0 || rect.w <= 0.0) {
+        return 1.0;
+    }
+    let uv = (world - rect.xy) / rect.zw;
+    if (uv.x < 0.0 || uv.y < 0.0 || uv.x >= 1.0 || uv.y >= 1.0) {
+        return 1.0;
+    }
+    let dims_i = vec2i(textureDimensions(dir_shadow));
+    let dims = vec2f(dims_i);
+    let max_i = dims_i - vec2i(1);
+    let base = vec2i(floor(uv * dims));
+    let li = i32(layer);
+
+    var occ = textureLoad(dir_shadow, clamp(base, vec2i(0), max_i), li, 0).r;
+    if (steps != 0u) {
+        var rr: i32 = select(1, 2, steps >= 2u);
+        rr = max(rr, i32(round(max(softness, 0.0) * 12.0)));
+        var sum = 0.0;
+        var n = 0.0;
+        for (var dy = -rr; dy <= rr; dy = dy + 1) {
+            for (var dx = -rr; dx <= rr; dx = dx + 1) {
+                let o = clamp(base + vec2i(dx, dy), vec2i(0), max_i);
+                sum = sum + textureLoad(dir_shadow, o, li, 0).r;
+                n = n + 1.0;
+            }
+        }
+        occ = sum / max(n, 1.0);
+    }
+    return 1.0 - occ;
+}
+
+/// Visibility from one angular interval: lit before the shadow starts, dark
+/// between start and end, lit again past its end. `w` softens both edges, which
+/// is what gives a lamp's shadow a penumbra at its tip as well as at its caster.
+fn intervalVis(se: vec2f, r01: f32, w: f32) -> f32 {
+    let enter = smoothstep(se.x - w, se.x, r01);
+    let leave = smoothstep(se.y, se.y + w, r01);
+    return 1.0 - enter * (1.0 - leave);
 }
 
 /// A smoothstep, mirroring `light.zig`'s.

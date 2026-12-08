@@ -523,7 +523,9 @@ test "an edited PNG on disk reaches the atlas through the reload manager" {
 
     var reg = assets.AssetRegistry.init(testing.allocator);
     defer reg.deinit();
-    var hot = assets.HotReload.init(testing.allocator, io, &reg);
+    var vfs = try assets.VFS.init(testing.allocator, io, ".", 4096);
+    defer vfs.deinit();
+    var hot = assets.HotReload.init(testing.allocator, io, &vfs, &reg);
     defer hot.deinit();
 
     var mgr = try atlas_bridge.AtlasManager.init(testing.allocator, 64, 64, 2);

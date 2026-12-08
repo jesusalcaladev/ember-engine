@@ -275,8 +275,15 @@ Two things the M4.5 close found and fixed rather than papered over:
   `Behaviors.startAll` (idempotent) after the snapshot is taken, so everything
   `start` does is gameplay — part of what Stop throws away.
 
-Still open for M5: crash-safe autosave, the written rules for editing during
-Play, and a measured overlay-cost number against the ≤ 2 ms budget.
+M5's remaining items (`2026-12-07`): the recovery prompt is now in the File
+menu (**Recover/Discard Autosave**, shown only while a recovery file exists),
+the editing-during-Play rules are written and enforced
+([editor-play](docs/reference/editor-play.md)), and the overlay cost is
+measured: an id→element index in the RmlUI shim took one editor `sync` from
+**968 ms to 9 ms p50** in a Debug build. The **≤ 2 ms budget is NOT validated
+here**: release builds do not link in this environment (UBSan symbols from the
+vendored C libraries), so only Debug numbers exist. Re-measure on a release
+build before closing M5.
 
 ### M5.5 — Code editor + integrated documentation (Godot-style)
 **Goal**: comfortable Lua writing inside the engine and the whole API one Ctrl+Click away.
@@ -619,6 +626,16 @@ Docs: [audio-system](docs/reference/audio-system.md),
 - Standalone player runtime: data-driven initial scene, no editor, no external dependencies.
 
 **Criteria**: the full demo runs on the 3 targets within budget (Web: load < 10 s, RAM ≤ 200 MB, 60 FPS on reference Chrome).
+
+**Status (`2026-12-07`): the Linux export exists as `zig build export`.** It
+writes `zig-out/dist/{ember, game.pak, project.config}` with `ember-pak` as the
+single writer of the archive. The runtime mounts `game.pak` (or `--pak`), sets
+the VFS to pak-only, and reads the scene, `project.config`, scripts, fonts and
+decoded audio through it. Verified outside the project tree with the bundle:
+`assets: mounted game.pak (pak-only)` and `scene 'samples/scene.zson': 28
+entities`, while a scene that exists on disk but not in the pak reports
+`FileNotFound`. Still open: a single static binary (Dawn is linked shared; the
+static build is in progress), streaming audio, and the Windows/Web targets.
 
 ### M11 — Optimization + performance CI
 - Bench suite: 3 canonical scenes (static sprites; lights + GI; physics + behaviors) running in CI on the 3 targets.

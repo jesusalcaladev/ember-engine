@@ -96,6 +96,12 @@ void             ember_rmlui_set_checked(EmberUiContext* ctx, EmberUiElementId e
                                       int checked);
 int              ember_rmlui_get_checked(EmberUiContext* ctx, EmberUiElementId el);
 void             ember_rmlui_set_focus(EmberUiContext* ctx, EmberUiElementId el);
+/* Id of the element that owns the keyboard, or "" when nothing is focused.
+ * Shortcuts need it: Enter in the find box searches, Enter elsewhere does not. */
+void             ember_rmlui_focus_id(EmberUiContext* ctx, char* out, int capacity);
+/// Releases the keyboard so the editor's own shortcuts work again (closing a
+/// palette must not leave an invisible input eating every key).
+void             ember_rmlui_clear_focus(EmberUiContext* ctx);
 
 /* Dynamic DOM: the registry-driven inspector creates property rows at runtime.
  * Elements stay alive until explicitly removed (or the document is unloaded). */
@@ -114,6 +120,10 @@ void             ember_rmlui_element_box(EmberUiContext* ctx, EmberUiElementId e
                                        float* x, float* y, float* width, float* height);
 void             ember_rmlui_set_variable(EmberUiContext* ctx, EmberUiDocId doc,
                                        const char* name, const char* value);
+/* Releases a handle returned by ember_rmlui_element(). The document keeps the
+ * element; this frees the lookup wrapper. Getters use it so a per-frame read
+ * does not allocate for the life of the process. */
+void             ember_rmlui_release(EmberUiElementId el);
 
 /* events: one callback, kind string; no C++ across. */
 typedef void (*EmberUiEventFn)(void* user, EmberUiDocId doc,
@@ -122,11 +132,31 @@ typedef void (*EmberUiEventFn)(void* user, EmberUiDocId doc,
 void ember_rmlui_dispatch_click(EmberUiContext* ctx, EmberUiDocId doc, const char* element_id);
 void ember_rmlui_dispatch_event(EmberUiContext* ctx, EmberUiDocId doc, const char* element_id, const char* kind);
 
+/* The host's file reader: fills `out_data` (malloc'd, freed by RmlUI's Close)
+ * and `out_size` for `path`, returning 0 on failure. Installed before RmlUI is
+ * initialised, it makes every document/font load go through the host's VFS
+ * instead of stdio. */
+typedef int (*EmberRmlFileReader)(void* ctx, const char* path,
+                                  unsigned char** out_data, size_t* out_size);
+void ember_rmlui_set_file_reader(EmberRmlFileReader reader, void* ctx);
+
 /* Curated ember.ui facade (no Rml::* crosses this boundary). */
 int  ember_rmlui_text_by_id(EmberUiContext* ctx, EmberUiDocId doc, const char* id, const char* text);
 int  ember_rmlui_value_by_id(EmberUiContext* ctx, EmberUiDocId doc, const char* id, const char* value);
 int  ember_rmlui_style_by_id(EmberUiContext* ctx, EmberUiDocId doc, const char* id, const char* prop, const char* value);
 int  ember_rmlui_class_by_id(EmberUiContext* ctx, EmberUiDocId doc, const char* id, const char* cls, int on);
+/* Visibility keyed by id: the saved `display` lives in the document, so a
+ * hide/show pair cannot lose the element's real layout value. */
+int  ember_rmlui_visible_by_id(EmberUiContext* ctx, EmberUiDocId doc, const char* id, int visible);
+/* Programmatic scroll of a clipped container. The browser keeps
+ * `overflow: hidden` because scrollable overflow breaks RmlUI's child
+ * hit-testing here, so the wheel moves the content through these instead. */
+int  ember_rmlui_set_scroll_top_by_id(EmberUiContext* ctx, EmberUiDocId doc, const char* id, float top);
+float ember_rmlui_scroll_top_by_id(EmberUiContext* ctx, EmberUiDocId doc, const char* id);
+/* Diagnostics: how many text writes actually reached the DOM. A frame that
+ * writes identical strings must not grow this (see test-rmlui-ui). */
+uint64_t ember_rmlui_text_writes(void);
+uint64_t ember_rmlui_text_skips(void);
 int  ember_rmlui_poll_click(EmberUiContext* ctx, EmberUiDocId doc, const char* id);
 void ember_rmlui_on(EmberUiContext* ctx, EmberUiDocId doc, const char* element_id,
                  const char* kind, EmberUiEventFn fn, void* user);

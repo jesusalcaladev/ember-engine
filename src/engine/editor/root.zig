@@ -73,6 +73,8 @@ pub const goto = @import("lang/lua/goto.zig");
 pub const rename = @import("lang/lua/rename.zig");
 pub const help_index = @import("lang/lua/help_index.zig");
 pub const format = @import("lang/lua/format.zig");
+/// The single-file entry point for the whole Lua code editor (ember-lua).
+pub const lua_source = @import("lua_source.zig");
 
 // Short names for what the UI layer imports constantly. `Token` is a highlighted
 // run; `Span` is a plain byte range, and the two names are kept distinct because

@@ -53,6 +53,12 @@ pub const fields = @import("fields.zig");
 pub const spatial = @import("spatial.zig");
 pub const steer = @import("steer.zig");
 pub const batch = @import("batch.zig");
+/// Per-worker write buffers, applied deterministically on the main thread.
+pub const commands = @import("commands.zig");
+/// Real-thread Lua behavior dispatch over read-only snapshots + command buffers.
+pub const parallel_behaviors = @import("parallel_behaviors.zig");
+/// Real-thread, isolated-VM script validation (load time, not frame time).
+pub const lua_parallel = @import("lua_parallel.zig");
 pub const render = @import("render");
 
 // Short names for what the runtime imports constantly.

@@ -58,6 +58,11 @@ pub fn tick(world: *World, dt: f32, bridge: SignalBridge) void {
         const e = world.entityAtSlot(slot) orelse continue;
         const t = world.get(e, components.Timer) orelse continue;
         if (t.finished or t.paused) continue;
+        // A NaN dt (corrupt replay, scripted time override) would make
+        // `elapsed` NaN, turn the `@intFromFloat` below into undefined
+        // behaviour and silently stop the timer forever. Skip the tick.
+        if (!std.math.isFinite(dt) or !std.math.isFinite(t.elapsed) or
+            !std.math.isFinite(t.time_scale) or !std.math.isFinite(t.duration)) continue;
 
         // The timer's OWN speed, multiplied by the delta. The global time
         // scale is already in the delta (the loop runs fewer steps), so this
@@ -111,7 +116,9 @@ pub fn tick(world: *World, dt: f32, bridge: SignalBridge) void {
         // and got 16 is running late, and "late" is invisible unless
         // something says so.
         if (t.duration > 0 and t.elapsed >= t.duration) {
-            const pending: u32 = @intFromFloat(@floor(t.elapsed / t.duration));
+            const cycles_f = @floor(t.elapsed / t.duration);
+            if (!std.math.isFinite(cycles_f)) continue;
+            const pending: u32 = @intFromFloat(@min(@as(f32, @floatFromInt(std.math.maxInt(u32))), cycles_f));
             const missed = pending -| cycles;
             if (missed > 0) {
                 t.dropped_cycles += missed;
@@ -299,4 +306,28 @@ test "an empty signal name fires nothing anywhere" {
     var rec = Recorder{};
     tick(&world, 1.0, rec.bridge());
     try testing.expectEqual(@as(usize, 0), rec.len);
+}
+
+test "a non-finite tick leaves a timer untouched and finite" {
+    var world = World.init(std.testing.allocator);
+    defer world.deinit();
+    var signals: u32 = 0;
+    const bridge = SignalBridge{
+        .ctx = &signals,
+        .dispatch = struct {
+            fn f(ctx: ?*anyopaque, _: []const u8) void {
+                const n: *u32 = @ptrCast(@alignCast(ctx.?));
+                n.* += 1;
+            }
+        }.f,
+    };
+    var timer = components.Timer{ .duration = 0.5, .kind = .once };
+    timer.done_signal.set("done");
+    const e = try world.spawn(.{timer});
+    tick(&world, std.math.nan(f32), bridge);
+    try std.testing.expectEqual(@as(u32, 0), signals);
+    try std.testing.expect(std.math.isFinite(world.get(e, components.Timer).?.elapsed));
+    // A valid tick afterwards still fires — the guard is not a latch.
+    tick(&world, 0.5, bridge);
+    try std.testing.expectEqual(@as(u32, 1), signals);
 }

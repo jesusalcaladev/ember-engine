@@ -9,7 +9,7 @@
 |---|---|---|---|
 | `base` | `LightBase` | `{}` | The shared light fields |
 | `angle` | `f32` | `0` | The direction the light **travels**, radians. 0 is to the right |
-| `height` | `f32` | `0.5` | 0..1, how high above the scene it sits. It scales shadow **length** |
+| `height` | `f32` | `0.5` | 0..1 elevation dial: `elevation = height · 90°`. Shadows are `caster_height / tan(elevation)` long, so 0.5 (45°) makes a shadow exactly as long as its caster and 1.0 casts none. Inspector: **Elevation** |
 | `max_distance` | `f32` | `0` | How far it reaches. 0 = unbounded |
 
 **Driven by:** `render/light.zig`.
@@ -17,6 +17,8 @@
 **Lua:** `directional.new(self)`, `directional.set_angle(self, radians)`, `directional.set_height(self, h)`.
 
 **Gotcha:** `angle` is the direction of **travel**, not the direction it points — a sun at 0 shines right, so shadows fall left.
+
+**Gotcha:** the sun's shadows are **parallel**, not radial: they are built as a projected mask indexed by world position, not swept from the centre of the view. Two identical walls at opposite ends of the screen cast the same shadow.
 
 ---
 

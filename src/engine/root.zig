@@ -8,15 +8,6 @@
 
 pub const core = @import("core");
 pub const ecs = @import("ecs");
-/// 3D-ready surface at the public boundary: pure math, a parked camera and
-/// transform, and a culler the 2D renderer can use today. All of it compiles
-/// and is tested without a GPU; none of it changes 2D serialization.
-pub const math3d = core.math3d;
-pub const Camera3D = ecs.components.Camera3D;
-pub const Transform3D = ecs.components.Transform3D;
-pub const frustum = ecs.frustum;
-pub const lighting3d = render.lighting3d;
-pub const transform3d_system = ecs.transform3d_system;
 // `platform` and `render` are build MODULES, not paths: `script` imports the
 // renderer too (for the camera view and the stats it publishes), and a file can
 // only belong to one module. So the boundary reaches them by module name and
@@ -48,6 +39,8 @@ pub const physics = @import("physics");
 /// through the engine boundary so gameplay/runtime can drive it without ever
 /// importing LuaJIT directly (spec §7: Lua never touches the platform).
 pub const script = @import("script");
+/// `ember-lua`: public alias for the engine-integrated Lua layer.
+pub const lua = script;
 /// M-project: `project.config` — the file that says what a project IS. The UI
 /// panel drives `project.Config`; the engine consumes `project.RuntimeConfig`.
 pub const project = @import("project");
@@ -56,7 +49,6 @@ pub const assets = @import("assets");
 /// runtime reaches it through this boundary (the same way it does `assets`),
 /// so nothing above the engine ever imports a backend by path.
 pub const audio = @import("audio");
-pub const session = @import("session");
 
 test {
     @import("std").testing.refAllDecls(@This());

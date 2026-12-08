@@ -27,6 +27,26 @@ pub const AtlasEntry = struct {
 /// the page it is relative to, and every caller that packs needs both.
 const Packed = struct { entry: atlas.Entry, page: u32 };
 
+/// The "no authored normal here" texel: a flat tangent normal, roughness 1
+/// (matte) and A = 0 (not authored). Every texel an image does not cover reads
+/// as this, which is why an atlas with one normal-mapped sprite leaves the rest
+/// of its sprites exactly as they were.
+const flat_normal: [4]u8 = .{ 128, 128, 255, 0 };
+
+fn fillFlatNormals(pixels: []u8) void {
+    var i: usize = 0;
+    while (i + 4 <= pixels.len) : (i += 4) {
+        @memcpy(pixels[i..][0..4], &flat_normal);
+    }
+}
+
+/// Writes the page material's roughness into the blue channel of every texel.
+fn writeRoughnessChannel(pixels: []u8, roughness: f32) void {
+    const b: u8 = @intFromFloat(@min(@max(roughness, 0.0), 1.0) * 255.0 + 0.5);
+    var i: usize = 0;
+    while (i + 4 <= pixels.len) : (i += 4) pixels[i + 2] = b;
+}
+
 /// AtlasManager — owns multiple AtlasPacker pages and GPU textures.
 /// Automatically creates new pages when the current one is full.
 pub const AtlasManager = struct {
@@ -92,6 +112,27 @@ pub const AtlasManager = struct {
     pub const Page = struct {
         packer: AtlasPacker,
         pixels: []u8,
+        /// The authored NORMAL page: same size and same rects as `pixels`.
+        ///
+        /// Null until an image on this page gets a normal map, because a 2048²
+        /// page is 16 MB and a project that never authors a normal should not
+        /// pay for one. Once allocated it mirrors the albedo page rect for
+        /// rect, so the sprite shader samples it with the SAME uv it already
+        /// has — that is the whole reason normals are authored by atlas and not
+        /// per sprite.
+        ///
+        /// Layout: R,G = tangent normal xy encoded as (n * 0.5 + 0.5), B =
+        /// the page material's ROUGHNESS (0 = mirror, 1 = matte), A = 255 for
+        /// texels whose normal was authored and 0 for the flat filler. A tells
+        /// the shader whether to trust RG or fall back to the alpha-derived
+        /// relief, which is what keeps an unauthored sprite looking exactly as
+        /// it did before Phase 2.
+        normal_pixels: ?[]u8 = null,
+        /// The page's material roughness. ONE number per page and not per
+        /// texel: a normal map's blue channel is the normal's z, so reading
+        /// roughness from it would darken every highlight to nothing. The
+        /// atlas is the material, and a mirror and a wool coat are two pages.
+        normal_roughness: f32 = 1.0,
         dirty: bool,
         texture_handle: ?*anyopaque = null,
 
@@ -121,6 +162,7 @@ pub const AtlasManager = struct {
 
         pub fn deinit(self: *Page, allocator: std.mem.Allocator) void {
             allocator.free(self.pixels);
+            if (self.normal_pixels) |p| allocator.free(p);
             self.* = undefined;
         }
     };
@@ -319,6 +361,88 @@ pub const AtlasManager = struct {
                 image.pixels[src_idx .. src_idx + row_bytes],
             );
         }
+    }
+
+    /// Attaches an authored normal map to an image already packed by
+    /// `addImage`/`replaceImage`.
+    ///
+    /// The normal must have the SAME dimensions as the albedo: it is sampled
+    /// with the albedo's uv rect, and a normal map of another size would be
+    /// stretched or cropped against its own sprite, which reads as a light
+    /// coming from the wrong side on part of the art.
+    ///
+    /// The blue channel of the authored image is IGNORED and replaced by
+    /// `roughness`: standard normal maps store the normal's z there, so keeping
+    /// it would make every authored surface matte at z = 1. The page gets ONE
+    /// roughness because the page is the material.
+    pub fn setNormalImage(
+        self: *AtlasManager,
+        allocator: std.mem.Allocator,
+        path: []const u8,
+        image: Image,
+        roughness: f32,
+    ) !void {
+        const e = self.entries.getPtr(path) orelse return error.UnknownImage;
+        if (image.width != e.entry.w or image.height != e.entry.h) return error.NormalMapSizeMismatch;
+
+        const page = &self.pages.items[e.page];
+        if (page.normal_pixels == null) {
+            const buf = try allocator.alloc(u8, @as(usize, self.width) * @as(usize, self.height) * 4);
+            fillFlatNormals(buf);
+            page.normal_pixels = buf;
+        }
+        const dst_page = page.normal_pixels.?;
+        const W = @as(usize, self.width);
+        const row_bytes = @as(usize, image.width) * 4;
+
+        var y: usize = 0;
+        while (y < @as(usize, image.height)) : (y += 1) {
+            const src_idx = y * row_bytes;
+            const dst_idx = (@as(usize, e.entry.y) + y) * W * 4 + @as(usize, e.entry.x) * 4;
+            var x: usize = 0;
+            while (x < @as(usize, image.width)) : (x += 1) {
+                const si = src_idx + x * 4;
+                const di = dst_idx + x * 4;
+                dst_page[di] = image.pixels[si];
+                dst_page[di + 1] = image.pixels[si + 1];
+                // Authored marker. The shader trusts RG only where this is set.
+                dst_page[di + 3] = 255;
+            }
+        }
+
+        page.normal_roughness = @min(@max(roughness, 0.0), 1.0);
+        writeRoughnessChannel(dst_page, page.normal_roughness);
+        page.dirty = true;
+    }
+
+    /// Changes the page material's roughness without re-pack.
+    ///
+    /// Rewrites the blue channel of every texel, which is why the roughness is
+    /// a page value: a per-texel authoring of B would need the normal map's z
+    /// somewhere else, and there is nowhere else.
+    pub fn setPageRoughness(self: *AtlasManager, page_index: u32, roughness: f32) void {
+        const page = &self.pages.items[page_index];
+        const r = @min(@max(roughness, 0.0), 1.0);
+        page.normal_roughness = r;
+        if (page.normal_pixels) |p| writeRoughnessChannel(p, r);
+        page.dirty = true;
+    }
+
+    /// The normal page of the CURRENT page, or null when nothing on it has a
+    /// normal map. The backend uploads exactly this and nothing more: a page
+    /// with no authored normals must not cost a 16 MB texture.
+    pub fn getPageNormalPixels(self: *AtlasManager) ?[]const u8 {
+        return self.getCurrentPage().normal_pixels;
+    }
+
+    pub fn getPageNormalPixelsOf(self: *AtlasManager, page: u32) ?[]const u8 {
+        if (page >= self.pages.items.len) return null;
+        return self.pages.items[page].normal_pixels;
+    }
+
+    pub fn getPageRoughness(self: *AtlasManager, page: u32) f32 {
+        if (page >= self.pages.items.len) return 1.0;
+        return self.pages.items[page].normal_roughness;
     }
 
     /// UVs for a path, or null when it was never packed. Null rather than a
@@ -584,6 +708,63 @@ test "atlas bridge blit copies source pixels to the packed rect" {
         const src = y * @as(usize, w) * 4;
         try std.testing.expectEqualSlices(u8, pixels[src .. src + @as(usize, w) * 4], page_pixels[dst .. dst + @as(usize, w) * 4]);
     }
+}
+
+test "atlas bridge packs a normal page beside the albedo, with roughness baked" {
+    const allocator = std.testing.allocator;
+    var atlas_mgr = try AtlasManager.init(allocator, 64, 64, 2);
+    defer atlas_mgr.deinit(allocator);
+
+    const w = 4;
+    const h = 3;
+    const albedo = try allocator.alloc(u8, w * h * 4);
+    defer allocator.free(albedo);
+    @memset(albedo, 200);
+    _ = try atlas_mgr.addImage(allocator, "wall.png", .{ .width = w, .height = h, .channels = 4, .pixels = albedo });
+
+    // A standard-ish normal map: xy encode the lean, z in blue (which must be
+    // REPLACED, not trusted, or every surface would read as matte).
+    const normal = try allocator.alloc(u8, w * h * 4);
+    defer allocator.free(normal);
+    var i: usize = 0;
+    while (i < normal.len) : (i += 4) {
+        normal[i] = 200; // nx
+        normal[i + 1] = 100; // ny
+        normal[i + 2] = 255; // nz, ignored
+        normal[i + 3] = 0; // an opaque PNG decodes with alpha 0 sometimes; must not matter
+    }
+    try atlas_mgr.setNormalImage(allocator, "wall.png", .{ .width = w, .height = h, .channels = 4, .pixels = normal }, 0.25);
+
+    const page = atlas_mgr.getPageNormalPixels().?;
+    const entry = atlas_mgr.getEntry("wall.png").?;
+    const W = @as(usize, atlas_mgr.width);
+
+    // Inside the rect: RG authored, B the page roughness, A the authored marker.
+    const inside = (@as(usize, entry.entry.y) * W + @as(usize, entry.entry.x)) * 4;
+    try std.testing.expectEqual(@as(u8, 200), page[inside]);
+    try std.testing.expectEqual(@as(u8, 100), page[inside + 1]);
+    try std.testing.expectEqual(@as(u8, 64), page[inside + 2]); // 0.25 * 255
+    try std.testing.expectEqual(@as(u8, 255), page[inside + 3]);
+
+    // Outside the rect: the flat filler (R,G = 128,128 and A = 0, so the shader
+    // falls back to the alpha-derived relief), with the PAGE roughness in blue
+    // — the page is the material, so roughness applies to every texel of it.
+    const outside = ((@as(usize, entry.entry.y) + h) * W + @as(usize, entry.entry.x)) * 4;
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 128, 128, 64, 0 }, page[outside..][0..4]);
+
+    // A normal map of another size cannot line up with the albedo's uv rect.
+    try std.testing.expectError(error.NormalMapSizeMismatch, atlas_mgr.setNormalImage(
+        allocator,
+        "wall.png",
+        .{ .width = w + 1, .height = h, .channels = 4, .pixels = normal },
+        1.0,
+    ));
+    try std.testing.expectError(error.UnknownImage, atlas_mgr.setNormalImage(
+        allocator,
+        "ghost.png",
+        .{ .width = w, .height = h, .channels = 4, .pixels = normal },
+        1.0,
+    ));
 }
 
 // ── Hot reload: replacing a resident image ───────────────────────────────────

@@ -95,7 +95,17 @@ zig build bench -- --scene    # writes scene.zson and reloads it (bit-exact)
 # 5. Profiling: report + spec.md verdicts + CI regression gate (M11)
 zig build run -- --frames 600 --report-json report.json
 ./zig-out/bin/ember-profile report.json --baseline baseline.json  # exit 1 on >5%
+
+# 6. Export (M10): the runtime + one .pak + the config, in zig-out/dist
+zig build export               # dist/{ember, game.pak, project.config}
+zig build pak                  # just the archive tool: zig-out/bin/ember-pak
+./zig-out/bin/ember-pak list zig-out/dist/game.pak
+./scripts/verify-export.sh      # runs the bundle OUTSIDE the project tree
 ```
+
+The runtime mounts `game.pak` (or `--pak <path>`) and serves every asset from
+it: `./ember --headless --frames 2 --scene samples/scene.zson` works with no
+asset tree beside it.
 
 `zig build bench` always builds in ReleaseSafe: a Debug build measures the
 compiler, not the engine. It exits non-zero if any budget is exceeded.

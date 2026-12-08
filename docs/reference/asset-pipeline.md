@@ -117,29 +117,75 @@ const hero = try archive.extractPathAlloc(allocator, "sprites/hero.png");
 
 ## Virtual filesystem
 
-`vfs.VFS` gives one `readFileAlloc` / `exists` / `fileSize` surface over the
-filesystem and a mounted `.pak`. The `.pak` wins when it has the entry; misses
-fall through to `root/`.
+`vfs.VFS` gives one `readFileAlloc` / `stat` / `exists` / `fileSize` surface
+over the filesystem and a mounted `.pak`. The `.pak` wins when it has the
+entry; misses fall through to `root/`. `exists` and `fileSize` both read the
+one `stat`, so a probe never stats twice, and `stat` is what the hot reload
+compares (size + mtime) before reading a file.
 
 ```zig
 var vfs = try VFS.init(allocator, io, ".", 64 * 1024);
 defer vfs.deinit();
 try vfs.openPak("game.pak");                 // read whole + parse once
 const source = try vfs.readFileAlloc(allocator, "scripts/player.lua");
+if (vfs.stat("scripts/player.lua")) |st| {   // size, mtime_ns
+    _ = st.size;
+}
 ```
 
 The `.pak` is read whole and parsed at mount; afterwards an entry is a slice of
-a buffer the VFS already owns. In an export the `.pak` *is* the filesystem and
-`root` is never consulted.
+a buffer the VFS already owns. In an export the `.pak` *is* the filesystem:
+`setPakOnly(true)` makes a miss an error instead of a fallback to `root`.
+
+## Export
+
+```sh
+zig build export     # zig-out/dist/{ember, game.pak, project.config}
+zig build pak        # just the tool: zig-out/bin/ember-pak
+```
+
+`ember-pak` is the single writer of the format the runtime reads:
+
+```sh
+ember-pak build game.pak assets scripts samples/scene.zson
+ember-pak list game.pak
+ember-pak extract game.pak out/
+```
+
+The runtime mounts `game.pak` when it sits beside the working directory (or
+`--pak <path>`), switches the VFS to pak-only, and reads the scene through the
+same VFS, so `--scene samples/scene.zson` works whether the file is on disk or
+inside the archive. A path that exists on disk but not in the pak is reported
+as `FileNotFound` — that is the export guarantee, not a fallback.
+
+What already goes through the VFS in an export: the scene document,
+`project.config` (when the pak carries it), behavior and global scripts, the UI
+font bytes, and audio — both decoded sounds and streams (the bank takes an
+optional byte reader, which the runtime points at the VFS; the backend decodes
+from memory with `ma_decoder_init_memory` and keeps its own copy for an open
+stream). A pak is resident in memory anyway, so streaming from it keeps the
+mixer's bounded window without touching the filesystem.
+
+Still loose on the road to a fully self-contained export:
+
+- The mixer still needs the whole compressed entry read once at stream open
+  (the window is what stays resident afterwards).
+- The runtime links Dawn as shared libraries; the static link is the
+  packaging step still in progress.
+
+RmlUI's own file interface is served by the VFS too: the runtime installs a
+host reader (`ember_rmlui_set_file_reader`) before RmlUI initialises, so its
+`.rml` documents and font faces load from the `.pak` like everything else.
 
 ## Hot reload
 
 `hot_reload.HotReload` watches paths and reports changes. Detection is a `stat`
 compared by mtime and size, then confirmed by **content hash**, so a `touch`
-that rewrites nothing emits no event.
+that rewrites nothing emits no event. Every stat and read goes through the
+injected `VFS`, which is the single file access point of the whole pipeline.
 
 ```zig
-var hr = HotReload.init(allocator, io, &registry);
+var hr = HotReload.init(allocator, io, &vfs, &registry);
 defer hr.deinit();
 try hr.watch("sprites/hero.png");
 

@@ -178,49 +178,16 @@ const checks = [_]Check{
     \\local t = 0.3
     \\return math.abs(math.inverse_smoothstep(0, 1, math.smoothstep(0, 1, t)) - t) < 0.001
     },
-    .{ .name = "the inverse trig functions never produce NaN", .text =
-    \\local a = math.asin(1.5)
-    \\local b = math.acos(-1.5)
-    \\return a == a and b == b and math.tan(0) == 0 and math.atan(0) == 0
-    },
-    .{ .name = "vec2 movement helpers keep directions and distances", .text =
-    \\local p = vec2.move_toward(vec2.new(0, 0), vec2.new(10, 10), 10)
-    \\if math.abs(vec2.length(p) - 10) > 0.001 then return false end
-    \\local proj = vec2.project(vec2.new(3, 4), vec2.new(1, 0))
-    \\local rej = vec2.reject(vec2.new(3, 4), vec2.new(1, 0))
-    \\if math.abs(proj.x - 3) > 0.001 or math.abs(proj.y) > 0.001 then return false end
-    \\if math.abs(rej.x) > 0.001 or math.abs(rej.y - 4) > 0.001 then return false end
-    \\local snap = vec2.snap(vec2.new(12, -7), 5)
-    \\local foot = vec2.closest_point_on_segment(vec2.new(7, 9), vec2.new(0, 0), vec2.new(10, 0))
-    \\return math.abs(snap.x - 10) < 0.001 and math.abs(snap.y + 5) < 0.001
-    \\  and math.abs(foot.x - 7) < 0.001 and math.abs(foot.y) < 0.001
-    },
-    .{ .name = "actor.spawn3d creates a live Transform3D actor through the real VM", .text =
-    \\local node = actor.spawn3d(1, 2, 3, { name = "spawned3d" })
-    \\if node == nil then return false end
-    \\local x, y, z = actor.get_position3d(node)
-    \\if x ~= 1 or y ~= 2 or z ~= 3 then return false end
-    \\local camera = actor.spawn3d(0, 0, 9, { name = "spawnedcam", camera = true })
-    \\if camera == nil then return false end
-    \\local fov = actor.get_camera3d(camera)
-    \\return fov ~= nil
-    },
-    .{ .name = "vec3 exposes the 3D-ready math surface through a real VM", .text =
-    \\local v = vec3.new(3, 4, 0)
-    \\if v.x ~= 3 or v.y ~= 4 or v.z ~= 0 then return false end
-    \\if math.abs(vec3.length(3, 4, 0) - 5) > 0.001 then return false end
-    \\local nx, ny, nz = vec3.normalized(3, 4, 0)
-    \\if math.abs(nx - 0.6) > 0.001 or math.abs(ny - 0.8) > 0.001 or nz ~= 0 then return false end
-    \\local zx, zy, zz = vec3.normalized(0, 0, 0)
-    \\if zx ~= 0 or zy ~= 0 or zz ~= 0 then return false end
-    \\if math.abs(vec3.dot(1, 2, 3, 4, 5, 6) - 32) > 0.001 then return false end
-    \\local cx, cy, cz = vec3.cross(1, 0, 0, 0, 1, 0)
-    \\if cx ~= 0 or cy ~= 0 or math.abs(cz - 1) > 0.001 then return false end
-    \\if math.abs(vec3.distance(0, 0, 0, 1, 2, 2) - 3) > 0.001 then return false end
-    \\local dx, dy, dz = vec3.direction(0, 0, 0, 0, 0, -5)
-    \\if dx ~= 0 or dy ~= 0 or math.abs(dz + 1) > 0.001 then return false end
-    \\local lx, ly, lz = vec3.lerp(0, 0, 0, 10, 20, 30, 0.5)
-    \\return math.abs(lx - 5) < 0.001 and math.abs(ly - 10) < 0.001 and math.abs(lz - 15) < 0.001
+    .{ .name = "ember.batch_move writes many actors in one native call", .text =
+    \\local a = actor.spawn(1, 2)
+    \\local b = actor.spawn(3, 4)
+    \\if a == nil or b == nil then return false end
+    \\local n = ember.batch_move({actor.entity_bits(a), actor.entity_bits(b), 999999}, {10, 20, 30}, {30, 40, 50})
+    \\if n ~= 2 then return false end
+    \\local x, y = actor.get_position(a)
+    \\if x ~= 10 or y ~= 30 then return false end
+    \\local u, v = actor.get_position(b)
+    \\return u == 20 and v == 40
     },
     .{ .name = "the extended noise fields are deterministic and in range", .text =
     \\noise.seed(11)

@@ -105,6 +105,14 @@ pub const MaskRect = struct {
         };
     }
 
+    /// Whether two rectangles are the same. Zig gives no `==` for a struct of
+    /// floats, and a mask built over a different rectangle is a mask whose
+    /// texels mean something else, so "same rect" is worth naming once.
+    pub fn eql(self: MaskRect, other: MaskRect) bool {
+        return self.min.x == other.min.x and self.min.y == other.min.y and
+            self.max.x == other.max.x and self.max.y == other.max.y;
+    }
+
     pub fn containsPoint(self: MaskRect, p: Vec2) bool {
         return p.x >= self.min.x and p.x < self.max.x and
             p.y >= self.min.y and p.y < self.max.y;
@@ -306,6 +314,17 @@ pub const Occluder = struct {
     /// Alpha at or above which a texel counts as solid. From
     /// `LightOccluder2D.alpha_threshold`.
     alpha_threshold: f32 = 0.5,
+    /// How tall this occluder is above its base, in world units. Resolved at
+    /// gather time from the component, the sprite's visual height or the
+    /// project default, so the rasterizer never has to know about `-1`.
+    height: f32 = 0,
+    /// Z of the occluder's base. 0 sits on the floor.
+    base: f32 = 0,
+
+    /// World-space height of the occluder's top.
+    pub fn top(self: Occluder) f32 {
+        return self.base + self.height;
+    }
 };
 
 /// Resolves a sprite's asset-pipeline coverage into a pool slot, or null.
@@ -325,7 +344,10 @@ fn resolveCoverage(
     const cov = store.get(sp.coverage_index) orelse return null;
     if (cov.w == 0 or cov.h == 0 or cov.pixels.len < @as(usize, cov.w) * cov.h) return null;
     if (world_w <= 0 or world_h <= 0) return null;
-    if (self.occluders.items.len > self.coverage_pool.len) {
+    // `>=`, not `>`: the slot is indexed by `occluders.len`, so when the pool is
+    // already exactly full the next occluder MUST drop instead of writing one
+    // element past the end of the boot-reserved buffer.
+    if (self.occluders.items.len >= self.coverage_pool.len) {
         self.stats.coverage_dropped += 1;
         return null;
     }
@@ -618,6 +640,10 @@ pub fn registerAtlasCoverage(
     page_h: u32,
     opts: CoverageOptions,
 ) !CoverageReport {
+    // A page whose byte length disagrees with its dimensions would make the
+    // crop below read outside the uploaded texture; a bad upload must cost a
+    // rectangle-fallback occluder, not a bounds panic in the loader.
+    if (page_w == 0 or page_h == 0 or pixels.len < @as(usize, page_w) * page_h * 4) return error.InvalidAtlasPage;
     var report = CoverageReport{};
 
     // `defer` and not `errdefer`: the rect list and its per-rect actor lists are
@@ -806,10 +832,21 @@ pub const Stats = struct {
     sweep_skips: u32 = 0,
     /// Cells written by the rasterizer.
     raster_cells: u64 = 0,
+    /// Cells of the height field that carry a non-zero top. Zero means every
+    /// occluder is flat (or nobody set a height), which is exactly the legacy
+    /// scene and is worth being able to tell apart from "the height field is
+    /// not being written at all".
+    height_cells: u64 = 0,
+    /// Directional shadow masks built THIS FRAME. A static scene reports zero
+    /// after the first frame, for the same reason `raster_skipped` exists: the
+    /// mask is a function of the occluders and the sun, so it is either new or
+    /// it is not.
+    directional_masks: u32 = 0,
 
     collect_ns: u64 = 0,
     raster_ns: u64 = 0,
     sweep_ns: u64 = 0,
+    directional_mask_ns: u64 = 0,
 
     /// Clears the PER-FRAME fields, and only those.
     ///
@@ -834,9 +871,11 @@ pub const Stats = struct {
         self.sweep_steps = 0;
         self.sweep_skips = 0;
         self.raster_cells = 0;
+        self.directional_masks = 0;
         self.collect_ns = 0;
         self.raster_ns = 0;
         self.sweep_ns = 0;
+        self.directional_mask_ns = 0;
     }
 };
 
@@ -854,12 +893,95 @@ const AreaRank = struct { area: f32, index: u32 };
 /// the sentinel.
 const occluder_hash_seed: u64 = 0xcbf29ce484222325;
 
+/// One directional light's projected shadow, as a 2D coverage mask.
+///
+/// ## Why a sun cannot use the angular map
+///
+/// The 1D map stores, per ANGLE from the light, how near the first blocker is.
+/// That is correct for a lamp, whose rays radiate from a point, and wrong for a
+/// sun, whose rays are PARALLEL: from a sun there is no "angle from the light"
+/// at all, so the map has to be indexed by the pixel's world position instead.
+/// That is this mask, and it is the only way two identical walls at opposite
+/// ends of the screen can cast identical, parallel shadows.
+///
+/// `mask` is 0..255 coverage in the same world rectangle as the occluder mask,
+/// so the shader turns a world position into a texel with one multiply. It is
+/// built from the height field, so a caster's shadow is
+/// `[base, top] / tan(elevation)` long and slides in the sun's direction — the
+/// geometry a 2.5D scene actually has, rather than a radial smear.
+pub const DirectionalShadow = struct {
+    /// `w * h` bytes of coverage, 0 = lit, 255 = fully shadowed.
+    mask: []u8 = &.{},
+    w: u32 = 0,
+    h: u32 = 0,
+    rect: MaskRect = .{},
+    /// The sun's azimuth and elevation the mask was built for, so a moved sun
+    /// invalidates it without comparing every pixel.
+    angle: f32 = 0,
+    elevation: f32 = 0,
+    /// Fingerprint of (occluders, angle, elevation, resolution).
+    hash: u64 = 0,
+    /// Whether `mask` describes the current world at all.
+    built: bool = false,
+    /// Bumped every rebuild. The uploader compares it against what the GPU last
+    /// saw, which is how a static scene uploads nothing at all.
+    revision: u64 = 0,
+};
+
 pub const Lighting = struct {
     allocator: std.mem.Allocator,
     cfg: Quality = .medium,
 
     /// Binary occluder occupancy, one byte per cell, 0 or 255.
     mask: []u8 = &.{},
+
+    /// Per-cell HEIGHT of the occluders: two bytes per cell, base then top,
+    /// normalized by `height_scale`.
+    ///
+    /// The binary `mask` above stays, and stays the fast path: a scene that
+    /// only needs "is something here" reads one byte and never looks at this.
+    /// A scene with height reads the pair and gets the 2.5D answer — a wall 100
+    /// tall at 45° casts 100 units of shadow, at 26.6° casts 200, and a sun
+    /// overhead casts none.
+    ///
+    /// Allocated beside `mask` in `allocMask`, so it costs one more megabyte at
+    /// 1024² and nothing per frame.
+    height_mask: []u8 = &.{},
+    /// World units that a `height_mask` byte of 255 represents. 8 bits over 256
+    /// units is one unit of precision, which is the size of a mask cell in any
+    /// scene that has one — so the quantization is invisible. A project that
+    /// needs more changes this number, not the format.
+    height_scale: f32 = 256,
+    /// Height given to a MANUAL occluder that left `height` at -1. 64 units is
+    /// knee-high for a character, tall enough that a wall casts a shadow and
+    /// short enough that nothing needs re-authoring.
+    default_occluder_height: f32 = 64,
+    /// Longest shadow a sun at a low elevation may cast, in world units. A
+    /// sunset would otherwise project a shadow tens of thousands of units long
+    /// and cost the rasterizer the whole screen to draw it.
+    max_shadow_length: f32 = 4096,
+
+    /// One projected mask per shadow channel, for the directional lights. Empty
+    /// masks mean no channel is a sun, which is the common case and costs four
+    /// length checks per frame.
+    directional: [4]DirectionalShadow = @as([4]DirectionalShadow, @splat(.{})),
+    /// The resolution of a directional mask, in cells along each axis. Square
+    /// because a shadow is a world-space field and the view is not always the
+    /// same shape as it was when the mask was allocated.
+    directional_resolution: u32 = 512,
+    /// The kind of light behind each shadow channel. A directional light is
+    /// sampled from `directional` instead of the angular map, and this is how
+    /// the sweep knows not to waste time building a map nobody reads.
+    channel_kind: [4]components.LightKind = @as([4]components.LightKind, @splat(.point)),
+    /// The light's height above the floor for each shadow channel, in world
+    /// units. 0 is the legacy rule (a shadow that runs to the edge of reach).
+    channel_z: [4]f32 = @as([4]f32, @splat(0)),
+    /// The azimuth of each shadow channel's light, in radians. Directional
+    /// masks are built from it; the angular map gets it from the instance.
+    channel_angle: [4]f32 = @as([4]f32, @splat(0)),
+    /// Elevation in RADIANS for each shadow channel, used only by a directional
+    /// light. Kept per channel because the mask is built per channel.
+    channel_elevation: [4]f32 = @as([4]f32, @splat(0)),
     mask_w: u32 = 0,
     mask_h: u32 = 0,
     /// The user mask actually allocated. Distinct from `mask_w`/`mask_h` because
@@ -869,9 +991,20 @@ pub const Lighting = struct {
     alloc_h: u32 = 0,
     rect: MaskRect = .{},
 
-    /// 1D shadow maps, `angles` bytes per channel, four channels. Each byte is a
-    /// blocker *proximity*: 255 means nothing blocks within the light's reach,
-    /// and a lower value means a blocker sits nearer than this pixel does.
+    /// 1D shadow maps, `angles` INTERVALS per channel, four channels. Each
+    /// interval is two u16 UNORM values — where the shadow starts and where it
+    /// ends, both as fractions of the light's shadow reach.
+    ///
+    /// Two values and not one, because a 2.5D shadow has a LENGTH: a lamp at
+    /// height `zl` throws a blocker of top `top` at distance `t` into a shadow
+    /// that runs from `t*zl/(zl-base)` to `t*zl/(zl-top)`. A single "blocker
+    /// proximity" byte could only ever say "shadow starts here and never
+    /// stops", which is the legacy look and makes every point light's height
+    /// dial inert.
+    ///
+    /// Layout: `4 * angles` records of 4 bytes (start lo/hi, end lo/hi), one
+    /// record per (channel, angle). `angles * 4` u16 texels per row, four rows —
+    /// which is exactly an Rg16Unorm texture of `angles` x 4.
     shadow: []u8 = &.{},
     angles: u16 = 128,
     /// Per channel: the light the map was built for, and where it was when the
@@ -1043,6 +1176,8 @@ pub const Lighting = struct {
 
     pub fn deinit(self: *Lighting) void {
         self.allocator.free(self.mask);
+        self.allocator.free(self.height_mask);
+        for (&self.directional) |*d| self.allocator.free(d.mask);
         self.allocator.free(self.shadow);
         self.allocator.free(self.coverage_pool);
         for (self.channel_mask) |m| if (m) |g| self.allocator.free(g);
@@ -1058,7 +1193,12 @@ pub const Lighting = struct {
     fn setAngles(self: *Lighting, n: u16) !void {
         if (n == self.angles and self.shadow.len != 0) return;
         if (self.shadow.len != 0) self.allocator.free(self.shadow);
-        self.shadow = try self.allocator.alloc(u8, @as(usize, n) * 4);
+        // Four bytes per (angle, channel): two u16 intervals.
+        self.shadow = try self.allocator.alloc(u8, @as(usize, n) * 4 * 4);
+        @memset(self.shadow, 0);
+        // A fresh map has never been written; clearing `channel_built` is what
+        // makes the next sweep fill it instead of skipping it as unchanged.
+        self.channel_built = @as([4]bool, @splat(false));
         self.angles = n;
     }
 
@@ -1080,11 +1220,29 @@ pub const Lighting = struct {
         const ah = roundPow2(h);
 
         self.allocator.free(self.mask);
+        self.allocator.free(self.height_mask);
         for (self.channel_mask) |m| if (m) |g| self.allocator.free(g);
         self.mask = try self.allocator.alloc(u8, @as(usize, aw) * ah);
         @memset(self.mask, 0);
+        self.height_mask = try self.allocator.alloc(u8, @as(usize, aw) * ah * 2);
+        @memset(self.height_mask, 0);
         self.alloc_w = aw;
         self.alloc_h = ah;
+        // Directional masks live in their own square grid. Allocated here
+        // (load/resize time) and not in `buildDirectionalShadows`, because that
+        // runs inside a frame and a frame may not allocate.
+        const dres = @max(1, self.directional_resolution);
+        for (&self.directional) |*d| {
+            self.allocator.free(d.mask);
+            d.mask = try self.allocator.alloc(u8, @as(usize, dres) * dres);
+            @memset(d.mask, 0);
+            d.w = dres;
+            d.h = dres;
+            d.rect = self.rect;
+            d.built = false;
+            d.hash = 0;
+            d.revision +%= 1;
+        }
         self.dirty = true;
         self.mask_changed = true;
         self.occluder_hash = 0;
@@ -1217,7 +1375,20 @@ pub const Lighting = struct {
                 .extent = 0,
                 .cull_mask = oc.cull_mask,
                 .alpha_threshold = oc.alpha_threshold,
+                .base = @max(oc.base, 0),
             };
+            // HEIGHT, resolved once here so nothing downstream has to know that
+            // -1 means "automatic". An automatic occluder takes its sprite's
+            // visual height (the thing a top-down game means by "how tall is
+            // this crate"), a manual one the project default. A scene authored
+            // before heights existed therefore keeps casting a plausible
+            // shadow instead of collapsing to a flat footprint.
+            out.height = if (oc.height >= 0)
+                oc.height
+            else if (oc.mode == .auto_sdf and sprite != null) blk: {
+                const sy = if (t) |tt| @abs(tt.scale.y) else 1;
+                break :blk @abs(sprite.?.size.y * sy);
+            } else self.default_occluder_height;
             if (oc.mode == .auto_sdf) {
                 const sp = sprite orelse continue;
                 const sx = if (t) |tt| tt.scale.x else 1;
@@ -1292,6 +1463,13 @@ pub const Lighting = struct {
             // block different lights are not interchangeable.
             h = (h ^ @as(u64, out.cull_mask)) *% 0x100000001b3;
             h = (h ^ @intFromBool(out.coverage != null)) *% 0x100000001b3;
+            // Height and base change the SHADOW without changing the footprint,
+            // so a mask that hashed only the footprint would say "nothing moved"
+            // when an author dragged the height slider — a shadow that ignores
+            // its own caster's height.
+            h = (h ^ @as(u64, @as(u32, @bitCast(out.height)))) *% 0x100000001b3;
+            h = (h ^ @as(u64, @as(u32, @bitCast(out.base)))) *% 0x100000001b3;
+            h = (h ^ @as(u64, @as(u32, @bitCast(self.height_scale)))) *% 0x100000001b3;
         }
         // `hash_valid` rather than comparing against a sentinel: a real scene can
         // hash to any value at all, including whatever a resize leaves behind, and
@@ -1341,6 +1519,23 @@ pub const Lighting = struct {
             }
             self.channel_pos[slot] = .{ .x = inst.pos[0], .y = inst.pos[1] };
             self.channel_radius[slot] = self.reach_of.items[cand.index];
+            // What kind of light is behind this channel, and how high it sits.
+            // A sun needs a projected mask rather than an angular sweep; a lamp
+            // needs its z to end a shadow at the right distance.
+            const kind = inst.kind();
+            self.channel_kind[slot] = kind;
+            self.channel_z[slot] = if (kind == .directional)
+                0
+            else
+                // The dial is `z / radius` (see `instanceFor`), and a light
+                // taller than its own reach is clamped there — past that point
+                // the shadow is already finite for every plausible occluder.
+                inst.height() * @max(inst.radius, 1e-4);
+            self.channel_elevation[slot] = if (kind == .directional)
+                elevationFromHeight(inst.height())
+            else
+                0;
+            self.channel_angle[slot] = inst.angle;
         }
         self.stats.shadow_lights = granted;
         self.stats.shadow_denied = @as(u32, @intCast(self.scratch.items.len)) - granted;
@@ -1531,6 +1726,7 @@ pub const Lighting = struct {
             drawn += 1;
         }
 
+        self.rasterizeHeights();
         self.stats.occluders_rasterized = drawn;
         self.stats.raster_cells = written;
         self.stats.mask_fill = @as(f32, @floatFromInt(written)) /
@@ -1547,6 +1743,89 @@ pub const Lighting = struct {
         // exists, and the comment on it says so.
         self.sweep_stale = true;
         self.stats.raster_ns = self.tick() - t0;
+    }
+
+    /// Writes every occluder's `[base, top]` into the height field.
+    ///
+    /// A second pass rather than a second write inside each rasterizer: the
+    /// shapes are the same, and folding height into all four rasterizers would
+    /// mean four places where "which of two overlapping occluders is on top"
+    /// could disagree. One pass, one rule — the taller top wins, and the base
+    /// that comes with it.
+    ///
+    /// The binary `mask` is left alone; a scene that ignores height reads it
+    /// exactly as before, and pays for this pass only when the mask rebuilds.
+    fn rasterizeHeights(self: *Lighting) void {
+        const w = self.alloc_w;
+        const h = self.alloc_h;
+        if (w == 0 or h == 0 or self.height_mask.len < @as(usize, w) * h * 2) return;
+        @memset(self.height_mask[0 .. @as(usize, w) * h * 2], 0);
+
+        const cell = self.rect.cell(w, h);
+        var cells: u64 = 0;
+
+        for (self.occluders.items) |oc| {
+            const top = oc.top();
+            if (top <= 0) continue;
+            const base_q = heightByte(oc.base, self.height_scale);
+            var top_q = heightByte(top, self.height_scale);
+            if (top_q == 0) top_q = 1;
+
+            var b: [4]f32 = .{ oc.pos.x, oc.pos.y, oc.pos.x, oc.pos.y };
+            if (oc.coverage) |cov| {
+                const hw = cov.cell.x * @as(f32, @floatFromInt(cov.w)) * 0.5;
+                const hh = cov.cell.y * @as(f32, @floatFromInt(cov.h)) * 0.5;
+                b = .{ oc.pos.x - hw, oc.pos.y - hh, oc.pos.x + hw, oc.pos.y + hh };
+            } else if (oc.circle) {
+                b = .{ oc.pos.x - oc.radius, oc.pos.y - oc.radius, oc.pos.x + oc.radius, oc.pos.y + oc.radius };
+            } else if (oc.rect_half) |half| {
+                b = .{ oc.pos.x - half.x, oc.pos.y - half.y, oc.pos.x + half.x, oc.pos.y + half.y };
+            } else if (oc.polygon.vertexCount() >= 3) {
+                var pb: [4]f32 = undefined;
+                oc.polygon.bounds(&pb);
+                b = .{ oc.pos.x + pb[0], oc.pos.y + pb[1], oc.pos.x + pb[2], oc.pos.y + pb[3] };
+            } else continue;
+
+            const lo = worldToMask(self.rect, w, h, .{ .x = b[0], .y = b[1] });
+            const hi = worldToMask(self.rect, w, h, .{ .x = b[2], .y = b[3] });
+            const x0: u32 = @intCast(@max(lo[0], 0));
+            const y0: u32 = @intCast(@max(lo[1], 0));
+            const x1: u32 = @intCast(@min(hi[0], w));
+            const y1: u32 = @intCast(@min(hi[1], h));
+            var y = y0;
+            while (y < y1) : (y += 1) {
+                var x = x0;
+                while (x < x1) : (x += 1) {
+                    const wx = self.rect.min.x + (@as(f32, @floatFromInt(x)) + 0.5) * cell.x;
+                    const wy = self.rect.min.y + (@as(f32, @floatFromInt(y)) + 0.5) * cell.y;
+                    if (!occluderContains(oc, wx, wy)) continue;
+                    const idx = (@as(usize, y) * w + x) * 2;
+                    if (self.height_mask[idx + 1] >= top_q) continue;
+                    self.height_mask[idx] = base_q;
+                    self.height_mask[idx + 1] = top_q;
+                    cells += 1;
+                }
+            }
+        }
+        self.stats.height_cells = cells;
+    }
+
+    /// The `[base, top]` of the occluder under a world point, or null when
+    /// nothing is there. Reads the height field, so it answers exactly what the
+    /// GPU will read.
+    pub fn heightAt(self: *const Lighting, x: f32, y: f32) ?[2]f32 {
+        const w = self.alloc_w;
+        const h = self.alloc_h;
+        if (w == 0 or h == 0 or self.height_mask.len < @as(usize, w) * h * 2) return null;
+        if (!self.rect.containsPoint(.{ .x = x, .y = y })) return null;
+        const c = worldToMask(self.rect, w, h, .{ .x = x, .y = y });
+        if (c[0] < 0 or c[1] < 0) return null;
+        if (c[0] >= @as(i32, @intCast(w)) or c[1] >= @as(i32, @intCast(h))) return null;
+        const idx = (@as(usize, @intCast(c[1])) * w + @as(usize, @intCast(c[0]))) * 2;
+        const top = @as(f32, @floatFromInt(self.height_mask[idx + 1])) / 255.0 * self.height_scale;
+        if (top <= 0) return null;
+        const base = @as(f32, @floatFromInt(self.height_mask[idx])) / 255.0 * self.height_scale;
+        return .{ base, top };
     }
 
     /// Builds the per-channel occupancy grids, for the channels that need one.
@@ -1859,6 +2138,14 @@ pub const Lighting = struct {
             // nothing.
             const grid = if (self.channel_mask[ch]) |g| g else self.mask;
 
+            // A SUN does not sweep. Its rays are parallel, so there is no angle
+            // to sweep from and the 1D map cannot express it; the projected
+            // mask in `buildDirectionalShadows` owns this channel instead. This
+            // is also where the old radial smear came from: sweeping a sun from
+            // the centre of the view produced shadows that fanned out from the
+            // screen's middle instead of being parallel.
+            if (self.channel_kind[ch] == .directional) continue;
+
             // Sweeping a light that has not moved pays nothing: the map is a
             // function of the light and the mask, and neither changed. A static
             // scene therefore costs zero after the first frame, which is the
@@ -1892,7 +2179,10 @@ pub const Lighting = struct {
                 const theta = (@as(f32, @floatFromInt(a)) + 0.5) * turn;
                 const dir = Vec2{ .x = @cos(theta), .y = @sin(theta) };
 
-                var hit: f32 = 1.0;
+                // [start, end], both as fractions of the reach. "Nothing hit"
+                // is start = end = 1, which is a zero-length shadow at the far
+                // edge and therefore lit everywhere the map is consulted.
+                var interval: [2]f32 = .{ 1.0, 1.0 };
                 // Marching at half a cell: a full-cell march steps over an
                 // occluder thinner than a cell, which is exactly the "a thin
                 // wall stops casting a shadow once you zoom out" bug.
@@ -1908,11 +2198,36 @@ pub const Lighting = struct {
                     const c = worldToMask(self.rect, self.alloc_w, self.alloc_h, p);
                     const idx = @as(usize, @intCast(c[1])) * self.alloc_w + @as(usize, @intCast(c[0]));
                     if (grid[idx] != 0) {
-                        hit = 1.0 - (t / radius);
+                        // HEIGHT. A lamp at `zl` throws a blocker occupying
+                        // `[base, top]` at distance `t` into a shadow running
+                        // from `t*zl/(zl-base)` to `t*zl/(zl-top)`.
+                        //
+                        // `zl <= 0` is the legacy lamp-on-the-floor rule: the
+                        // shadow starts at the caster and never ends, which is
+                        // exactly `[t, reach]`. A blocker whose top is at or
+                        // above the lamp blocks the rest of the ray, and a
+                        // floating occluder (`base > 0`) casts a shadow that
+                        // starts away from its own footprint.
+                        const zl = self.channel_z[ch];
+                        const hs = self.heightAt(p.x, p.y);
+                        const oc_base = if (hs) |hz| hz[0] else 0;
+                        const oc_top = if (hs) |hz| hz[1] else 0;
+                        var start = t;
+                        var end = radius;
+                        if (zl > 0) {
+                            if (oc_base < zl) start = t * zl / (zl - oc_base);
+                            end = if (oc_top >= zl) radius else t * zl / (zl - oc_top);
+                        }
+                        interval = .{
+                            @min(@max(start / radius, 0), 1),
+                            @min(@max(end / radius, 0), 1),
+                        };
                         break;
                     }
                 }
-                self.shadow[base + a] = @intCast(clampI32(@as(i32, @intFromFloat(hit * 255.0)), 0, 255));
+                const off = (base + a) * 4;
+                writeHalf(self.shadow[off..][0..2], interval[0]);
+                writeHalf(self.shadow[off + 2 ..][0..2], interval[1]);
             }
             self.channel_pos_prev[ch] = origin;
             self.channel_built[ch] = true;
@@ -1922,6 +2237,121 @@ pub const Lighting = struct {
         // Consumed: the four maps now describe the mask as it is.
         self.sweep_stale = false;
         self.stats.sweep_ns = self.tick() - t0;
+    }
+
+    /// Builds one projected mask per DIRECTIONAL shadow channel.
+    ///
+    /// ## The model
+    ///
+    /// A caster occupies `[base, top]` above the floor. A sun travelling along
+    /// the unit vector `d` projects that column into the segment from
+    /// `p + d * base * cot(e)` to `p + d * top * cot(e)` — so the shadow of the
+    /// whole footprint is the union of those segments. Testing a cell `q` is
+    /// therefore "march backwards along `-d` between the two projected depths
+    /// and ask whether the footprint covers the point you land on", which is
+    /// exact for every shape and produces PARALLEL shadows by construction: the
+    /// same caster anywhere on screen gets the same length and the same
+    /// direction, because the computation only ever uses `d` and never the
+    /// distance to any light position.
+    ///
+    /// Rebuilds only when the occluders or the sun changed: the hash covers
+    /// both, plus the elevation, so a resting scene builds nothing.
+    pub fn buildDirectionalShadows(self: *Lighting) void {
+        const t0 = self.tick();
+        var built: u32 = 0;
+
+        for (0..4) |ch| {
+            const d = &self.directional[ch];
+            if (d.mask.len == 0 or d.w == 0 or d.h == 0) continue;
+            if (self.channel_kind[ch] != .directional) {
+                if (d.built) {
+                    d.built = false;
+                    d.revision +%= 1;
+                }
+                continue;
+            }
+            const elev = self.channel_elevation[ch];
+            const angle = self.channel_angle[ch];
+            const phi: u64 = @as(u32, @bitCast(angle));
+            const eps: u64 = @as(u32, @bitCast(elev));
+            const msl: u64 = @as(u32, @bitCast(self.max_shadow_length));
+            const h = (self.occluder_hash ^ phi) *% 0x100000001b3;
+            const hash = ((h ^ eps) *% 0x100000001b3 ^ msl) *% 0x100000001b3;
+            if (d.built and d.hash == hash and d.rect.eql(self.rect)) continue;
+
+            d.rect = self.rect;
+            d.angle = angle;
+            d.elevation = elev;
+            d.hash = hash;
+            d.built = true;
+            d.revision +%= 1;
+            built += 1;
+
+            @memset(d.mask, 0);
+            const dir = Vec2{ .x = @cos(angle), .y = @sin(angle) };
+            const cot = 1.0 / @tan(@max(elev, std.math.degreesToRadians(2.0)));
+            const cell = d.rect.cell(d.w, d.h);
+            const cell_min = @max(@min(cell.x, cell.y), 1e-6);
+
+            for (self.occluders.items) |oc| {
+                const top = oc.top();
+                if (top <= 0) continue;
+                const k0 = oc.base * cot;
+                const k1 = @min(top * cot, self.max_shadow_length);
+                if (k1 <= k0) continue;
+
+                var b = occluderBounds(oc);
+                // The footprint swept along the sun's direction, so the loop
+                // only visits cells that can possibly be covered.
+                const ex = dir.x * k1;
+                const ey = dir.y * k1;
+                b = .{
+                    @min(b[0], b[0] + ex), @min(b[1], b[1] + ey),
+                    @max(b[2], b[2] + ex), @max(b[3], b[3] + ey),
+                };
+
+                const lo = worldToMask(d.rect, d.w, d.h, .{ .x = b[0], .y = b[1] });
+                const hi = worldToMask(d.rect, d.w, d.h, .{ .x = b[2], .y = b[3] });
+                const x0: u32 = @intCast(@max(lo[0], 0));
+                const y0: u32 = @intCast(@max(lo[1], 0));
+                const x1: u32 = @intCast(@min(hi[0], d.w));
+                const y1: u32 = @intCast(@min(hi[1], d.h));
+                if (x1 <= x0 or y1 <= y0) continue;
+
+                // One closed-form test per cell rather than a march per cell.
+                // A march costs `range / cell` containments per texel, which for
+                // a 200-wall level at a low sun was 13.8 ms — the mask is a
+                // function of the geometry, so it can be solved, not sampled.
+                var y = y0;
+                while (y < y1) : (y += 1) {
+                    var x = x0;
+                    while (x < x1) : (x += 1) {
+                        const wx = d.rect.min.x + (@as(f32, @floatFromInt(x)) + 0.5) * cell.x;
+                        const wy = d.rect.min.y + (@as(f32, @floatFromInt(y)) + 0.5) * cell.y;
+                        if (sweptContains(oc, .{ .x = wx, .y = wy }, dir, k0, k1, cell_min)) {
+                            d.mask[@as(usize, y) * d.w + x] = 255;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.stats.directional_masks = built;
+        self.stats.directional_mask_ns = self.tick() - t0;
+    }
+
+    /// The `[base, top]` a directional mask holds at a world point, 0..1
+    /// coverage. The CPU reference for the shader's mask sample.
+    pub fn directionalAt(self: *const Lighting, ch: usize, x: f32, y: f32) f32 {
+        if (ch >= 4) return 0;
+        const d = self.directional[ch];
+        if (!d.built or d.mask.len == 0 or d.w == 0 or d.h == 0) return 0;
+        if (!d.rect.containsPoint(.{ .x = x, .y = y })) return 0;
+        const c = worldToMask(d.rect, d.w, d.h, .{ .x = x, .y = y });
+        if (c[0] < 0 or c[1] < 0) return 0;
+        if (c[0] >= @as(i32, @intCast(d.w)) or c[1] >= @as(i32, @intCast(d.h))) return 0;
+        const idx = @as(usize, @intCast(c[1])) * d.w + @as(usize, @intCast(c[0]));
+        return @as(f32, @floatFromInt(d.mask[idx])) / 255.0;
     }
 
     // ── sampling ─────────────────────────────────────────────────────────────
@@ -1938,6 +2368,121 @@ pub const Lighting = struct {
             li_.color[1] * a,
             li_.color[2] * a,
         };
+    }
+
+    /// One pixel's surface, as the light pass sees it: a tangent-space normal,
+    /// a roughness and the strength dial that turns the normal off.
+    ///
+    /// This is the CPU half of the sprite pass's normal attachment. On the GPU
+    /// the three numbers come from one RGBA8 texel (rg = encoded normal, b =
+    /// roughness, a = strength); here they are fields, because a test that has
+    /// to encode a float to read it back is testing the packing and not the
+    /// shading.
+    pub const Surface = struct {
+        /// Tangent-space normal xy, -1..1. `.{0, 0}` is the flat surface that
+        /// faces the viewer.
+        normal: [2]f32 = .{ 0, 0 },
+        /// 0 = mirror, 1 = fully matte. This is the atlas's authored material
+        /// value, not a per-pixel map.
+        roughness: f32 = 1,
+        /// 0 skips the normal (and therefore the specular) entirely, which is
+        /// what an unauthored flat sprite is.
+        strength: f32 = 1,
+    };
+
+    /// The shader's `fs_main` for one surface: diffuse plus specular, scaled by
+    /// how much of the light arrives.
+    ///
+    /// The specular term is the half of Phase 2 the request named: a
+    /// Blinn-Phong lobe whose width is set by the surface's ROUGHNESS. A smooth
+    /// surface (roughness near 0) has a narrow, bright highlight that moves with
+    /// the light; a rough one has almost none, which is what keeps cloth from
+    /// looking wet.
+    pub fn sampleSurface(self: *const Lighting, li: usize, x: f32, y: f32, surface: Surface, specular: f32) [3]f32 {
+        const li_ = self.lights.items[li];
+        const a = self.coverage(li, x, y);
+        if (a <= 0) return .{ 0, 0, 0 };
+
+        var lit = a;
+        if (surface.strength > 0) {
+            const l = self.lightVector(li, x, y);
+            const n = normalVec3(surface.normal);
+
+            // Half-Lambert: the wrap carries light halfway round the back of a
+            // sprite, so a 2D face does not snap to black across one column.
+            // Mirrors the WGSL line for line.
+            const diff = dot3(n, l);
+            const wrapped = @max((diff + 0.5) / 1.5, 0.0);
+            const factor = std.math.pow(f32, @min(wrapped, 1.0), 1.5);
+            lit *= factor;
+
+            // SPECULAR. The viewer is straight on (0, 0, 1): a 2D scene has no
+            // camera to derive a view vector from, and inventing one per pixel
+            // would make the highlight move as the camera pans, which no 2D
+            // game wants.
+            if (specular > 0) {
+                const view = [3]f32{ 0, 0, 1 };
+                var h = [3]f32{ l[0] + view[0], l[1] + view[1], l[2] + view[2] };
+                const hl = @sqrt(h[0] * h[0] + h[1] * h[1] + h[2] * h[2]);
+                if (hl > 1e-6) {
+                    h = .{ h[0] / hl, h[1] / hl, h[2] / hl };
+                }
+                const nh = @max(dot3(n, h), 0.0);
+                // The standard roughness-to-exponent curve: 2/r^4 - 2. At
+                // r = 0.1 the lobe is a few degrees wide; at r = 1 the
+                // exponent is 0 and the term is a dull sheen, not a hotspot.
+                const r = @max(surface.roughness, 0.02);
+                const r2 = r * r;
+                const exp = @max(2.0 / (r2 * r2) - 2.0, 0.0);
+                // NOT normalized by (n+8)/8pi. That factor is energy-conserving
+                // in a full BRDF integral and a spike of 800 at r = 0.1 in a
+                // single-sample 2D pass, which clips every mirror to white. The
+                // lobe stays in 0..1 and `specular` is the amplitude, so
+                // roughness changes the WIDTH of the highlight and its author
+                // controls the brightness — the trade 2D engines make.
+                const lobe = std.math.pow(f32, nh, exp);
+                lit += a * specular * lobe;
+            }
+        }
+        return .{
+            li_.color[0] * lit,
+            li_.color[1] * lit,
+            li_.color[2] * lit,
+        };
+    }
+
+    /// The direction FROM the pixel TO the light, in 3D, with the height dial
+    /// folded in the same way `light.wgsl` folds it.
+    ///
+    /// A sun's dial is an ELEVATION (`dial * 90°`), so the light vector is
+    /// `(cos(e) * direction, sin(e))`. A lamp's dial is its world height over
+    /// its reach, because the light vector needs `z / distance` and `distance`
+    /// is already normalized here. Zero keeps the old flat default.
+    fn lightVector(self: *const Lighting, li: usize, x: f32, y: f32) [3]f32 {
+        const li_ = self.lights.items[li];
+        const pos = Vec2{ .x = li_.pos[0], .y = li_.pos[1] };
+        const d = distance(pos, .{ .x = x, .y = y });
+        const rec01 = d / @max(li_.radius, 1e-4);
+        const dial = li_.height();
+
+        var xy: Vec2 = undefined;
+        if (li_.kind() == .point or li_.kind() == .spot) {
+            xy = .{ .x = (pos.x - x) / @max(d, 1e-6), .y = (pos.y - y) / @max(d, 1e-6) };
+        } else {
+            xy = .{ .x = @cos(li_.angle), .y = @sin(li_.angle) };
+        }
+
+        var z: f32 = 0;
+        if (li_.kind() == .directional) {
+            z = @max(@sin(dial * math.pi * 0.5), 0.05);
+            const ch = @cos(dial * math.pi * 0.5);
+            xy = .{ .x = xy.x * ch, .y = xy.y * ch };
+        } else {
+            z = if (dial <= 0) 0.5 else @max(dial / @max(rec01, 0.02), 0.05);
+        }
+        const len = @sqrt(xy.x * xy.x + xy.y * xy.y + z * z);
+        if (len <= 1e-6) return .{ 0, 0, 1 };
+        return .{ xy.x / len, xy.y / len, z / len };
     }
 
     /// How much of this light reaches the point: attenuation x visibility x
@@ -1971,8 +2516,16 @@ pub const Lighting = struct {
                     to = .{ .x = to.x / d, .y = to.y / d };
                 }
                 const c = dir.x * to.x + dir.y * to.y;
-                if (c <= li_.cos_outer) falloff = 0 else if (c >= li_.cos_inner) {
+                // FULLY INSIDE FIRST. A light with no cone has
+                // `cos_outer == cos_inner == 1`, and testing the outer edge
+                // first put every pixel of a sun exactly on it: `1 <= 1` is
+                // true, so a sun lit NOTHING except where `c > 1`, which no
+                // dot product reaches. The order is the fix, and it is the
+                // same order `light.wgsl` uses.
+                if (c >= li_.cos_inner) {
                     falloff = 1 - @min(rec01, 1);
+                } else if (c <= li_.cos_outer) {
+                    falloff = 0;
                 } else {
                     // Penumbra: a smooth ramp across the cone's edge, so a
                     // spotlight looks like a light and not a triangle.
@@ -1987,57 +2540,64 @@ pub const Lighting = struct {
 
         var vis: f32 = 1;
         const ch = li_.shadowChannel();
-        if (ch >= 0) {
-            const base = @as(usize, @intCast(ch)) * self.angles;
+        if (ch >= 0 and li_.kind() == .directional) {
+            // A sun is sampled from its projected mask, not from the angular
+            // map: the map is indexed by "angle from the light", which a sun
+            // does not have.
+            vis = 1.0 - self.directionalAt(@intCast(ch), x, y);
+        } else if (ch >= 0) {
+            const base = @as(usize, @intCast(ch)) * self.angles * 4;
             var theta = math.atan2(y - pos.y, x - pos.x);
             if (theta < 0) theta += 2 * math.pi;
             const inv = 1.0 / (2.0 * math.pi);
-            var idx: u32 = @intFromFloat(theta * @as(f32, @floatFromInt(self.angles)) * inv);
-            idx = @min(idx, self.angles - 1);
-            const occ = @as(f32, @floatFromInt(self.shadow[base + idx])) / 255.0;
-            // Normalized by the SHADOW reach, not by the light's. The map holds
-            // `1 - t/shadow_reach` because the sweep traced that far, so the
-            // pixel has to be measured in the same units or the two sides of the
-            // comparison mean different things — which is a shadow that is
-            // subtly, invisibly the wrong length.
-            const w = @max(li_.softness * rec01, 1e-4);
-            const here = 1.0 - @min(rec01 / @max(li_.shadow_ratio, 1e-4), 1.0);
-
-            // 255 MEANS CLEAR, and it collides with "a blocker at distance zero":
-            // both encode to 255, because the sweep writes `1 - t/radius` and both
-            // `t = 0` and "nothing there" leave it at 1.0.
-            //
-            // The test below compares the pixel's normalized distance (`here`)
-            // against the stored proximity (`occ`) and asks "is the pixel CLOSER
-            // than the blocker", which needs `here > occ` -- and `here` can never
-            // exceed 1. So a stored 1.0 could never be exceeded, and EVERY PIXEL
-            // whose ray found nothing was reported as fully shadowed.
-            //
-            // It hid because every shadow test in this file sampled a point
-            // BEHIND a wall, where the ray IS blocked and the comparison happens
-            // to give the right answer. A point in open space was never sampled,
-            // which is the one thing a lighting system has to get right.
-            if (occ >= 0.999) {
-                vis = 1;
-            } else {
-                vis = smoothstep(occ - w, occ, here);
-                // A filter is an average of neighbours, not a single sample.
-                switch (li_.filter()) {
-                    .off => {},
-                    .pcf1 => vis = averageMask(occ, li_, here),
-                    .pcf3 => vis = 0.5 * vis + 0.5 * averageMask(occ, li_, here),
-                    .pcf5 => vis = 0.25 * vis + 0.5 * averageMask(occ, li_, here) +
-                        0.25 * averageMask(occ, li_, here),
-                }
+            const na: u32 = self.angles;
+            const turn = @as(f32, @floatFromInt(na));
+            const raw: i32 = @intFromFloat(theta * turn * inv);
+            const widx: u32 = @intCast(@mod(raw, @as(i32, @intCast(na))));
+            // Distance from the light as a fraction of the SHADOW reach, which
+            // is the unit the map stores its interval in. Normalizing by the
+            // light's falloff radius instead is a shadow of invisibly the wrong
+            // length.
+            const r01 = rec01 / @max(li_.shadow_ratio, 1e-4);
+            const w = @max(li_.softness * r01, 1e-4);
+            vis = intervalVis(self.shadow, base, self.angles, widx, r01, w);
+            // A filter is an average of NEIGHBOURING intervals, not of one: that
+            // is what makes an edge soft rather than blocky, and averaging two
+            // intervals keeps both ends of the shadow.
+            switch (li_.filter()) {
+                .off => {},
+                .pcf1 => {
+                    const prev = intervalVis(self.shadow, base, self.angles, (widx + na - 1) % na, r01, w);
+                    const next = intervalVis(self.shadow, base, self.angles, (widx + 1) % na, r01, w);
+                    vis = prev * 0.25 + vis * 0.5 + next * 0.25;
+                },
+                .pcf3 => {
+                    const next = intervalVis(self.shadow, base, self.angles, (widx + 1) % na, r01, w);
+                    vis = vis * 0.5 + next * 0.5;
+                },
+                .pcf5 => {
+                    const prev2 = intervalVis(self.shadow, base, self.angles, (widx + na - 2) % na, r01, w);
+                    const prev = intervalVis(self.shadow, base, self.angles, (widx + na - 1) % na, r01, w);
+                    const next = intervalVis(self.shadow, base, self.angles, (widx + 1) % na, r01, w);
+                    vis = prev2 * 0.2 + prev * 0.3 + vis * 0.3 + next * 0.2;
+                },
             }
         }
         return falloff * vis * li_.energy * li_.color[3];
     }
 
-    /// The neighbourhood average for a filter tap.
-    fn averageMask(occ: f32, li: LightInstance, here: f32) f32 {
-        const w = @max(li.softness * here, 1e-4);
-        return smoothstep(occ - w, occ, here);
+    /// Visibility from one angular interval: lit before the shadow starts, dark
+    /// between start and end, lit again past its end. Both edges are smoothed
+    /// by `w`, which is why a lamp's shadow has a penumbra at the tip as well as
+    /// at the caster.
+    fn intervalVis(sh: []const u8, base: usize, angles: u16, idx: u32, r01: f32, w: f32) f32 {
+        const off = base + @as(usize, idx) * 4;
+        if (off + 4 > sh.len or angles == 0) return 1;
+        const start = readHalf(sh[off..][0..2]);
+        const end = readHalf(sh[off + 2 ..][0..2]);
+        const enter = smoothstep(start - w, start, r01);
+        const leave = smoothstep(end, end + w, r01);
+        return 1.0 - enter * (1.0 - leave);
     }
 
     /// The combined colour for a pixel, including the blend mode. This is what
@@ -2091,6 +2651,170 @@ pub const Lighting = struct {
 
 // ── free helpers ────────────────────────────────────────────────────────────
 
+/// World units to a `height_mask` byte, clamp-quantized exactly like
+/// `clampByte`. Height 0 and "no occluder" are both 0 on purpose: nothing
+/// projects a shadow above a zero-tall caster.
+fn heightByte(v: f32, scale: f32) u8 {
+    if (scale <= 0) return 0;
+    const q = v / scale;
+    return @intFromFloat(@min(@max(q, 0), 1) * 255.0 + 0.5);
+}
+
+/// World-space `[x0, y0, x1, y1]` bounds of an occluder's footprint.
+///
+/// Shared by the height field and the directional mask so both agree about
+/// which cells an occluder can touch.
+fn occluderBounds(oc: Occluder) [4]f32 {
+    if (oc.coverage) |cov| {
+        const hw = cov.cell.x * @as(f32, @floatFromInt(cov.w)) * 0.5;
+        const hh = cov.cell.y * @as(f32, @floatFromInt(cov.h)) * 0.5;
+        return .{ oc.pos.x - hw, oc.pos.y - hh, oc.pos.x + hw, oc.pos.y + hh };
+    }
+    if (oc.circle) {
+        return .{
+            oc.pos.x - oc.radius, oc.pos.y - oc.radius,
+            oc.pos.x + oc.radius, oc.pos.y + oc.radius,
+        };
+    }
+    if (oc.rect_half) |half| {
+        return .{
+            oc.pos.x - @abs(half.x), oc.pos.y - @abs(half.y),
+            oc.pos.x + @abs(half.x), oc.pos.y + @abs(half.y),
+        };
+    }
+    if (oc.polygon.vertexCount() >= 3) {
+        var pb: [4]f32 = undefined;
+        oc.polygon.bounds(&pb);
+        return .{
+            oc.pos.x + pb[0], oc.pos.y + pb[1],
+            oc.pos.x + pb[2], oc.pos.y + pb[3],
+        };
+    }
+    return .{ oc.pos.x, oc.pos.y, oc.pos.x, oc.pos.y };
+}
+
+/// Whether a cell lies in the region an occluder sweeps when the sun projects
+/// its `[k0, k1]` depth band along `dir`.
+///
+/// Solved, not sampled. The cell is covered when some `k` in `[k0, k1]` puts
+/// `q - dir*k` inside the footprint, which is a single interval per shape:
+/// a slab clip for a rectangle, a quadratic for a circle and a half-plane clip
+/// for a convex polygon. Sampling that interval instead cost `range/cell`
+/// containments per texel — 13.8 ms on a 200-wall level — and the answer is
+/// closed-form for every shape a 2D scene actually has.
+///
+/// A COVERAGE mask (a sprite's silhouette) is the one shape that cannot be
+/// clipped, so it marches; the step is capped so a sunset cannot turn one prop
+/// into a hundred thousand lookups.
+fn sweptContains(oc: Occluder, q: Vec2, dir: Vec2, k0: f32, k1: f32, cell: f32) bool {
+    if (oc.coverage != null) {
+        var samples: u32 = @intFromFloat(@ceil((k1 - k0) / @max(cell, 1e-6)) + 1);
+        samples = @min(@max(samples, 1), 24);
+        const ds = if (samples > 1) (k1 - k0) / @as(f32, @floatFromInt(samples - 1)) else 0;
+        var s: u32 = 0;
+        while (s < samples) : (s += 1) {
+            const k = k0 + ds * @as(f32, @floatFromInt(s));
+            if (occluderContains(oc, q.x - dir.x * k, q.y - dir.y * k)) return true;
+        }
+        return false;
+    }
+    if (oc.circle) {
+        const fx = q.x - oc.pos.x;
+        const fy = q.y - oc.pos.y;
+        const b = dir.x * fx + dir.y * fy;
+        const c = fx * fx + fy * fy - oc.radius * oc.radius;
+        const disc = b * b - c;
+        if (disc < 0) return false;
+        const s = @sqrt(disc);
+        return @max(k0, b - s) <= @min(k1, b + s);
+    }
+    if (oc.rect_half) |half| {
+        const hx = @abs(half.x);
+        const hy = @abs(half.y);
+        const xi = slabRange(q.x, dir.x, oc.pos.x - hx, oc.pos.x + hx) orelse return false;
+        const yi = slabRange(q.y, dir.y, oc.pos.y - hy, oc.pos.y + hy) orelse return false;
+        const lo = @max(@max(k0, xi[0]), yi[0]);
+        const hi = @min(@min(k1, xi[1]), yi[1]);
+        return lo <= hi;
+    }
+    const n = oc.polygon.vertexCount();
+    if (n < 3) return false;
+
+    const sgn: f32 = if (oc.polygon.signedArea() >= 0) 1 else -1;
+    const ql = Vec2{ .x = q.x - oc.pos.x, .y = q.y - oc.pos.y };
+    var lo = k0;
+    var hi = k1;
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const j = (i + 1) % n;
+        const ax = oc.polygon.points[i * 2];
+        const ay = oc.polygon.points[i * 2 + 1];
+        const ex = oc.polygon.points[j * 2] - ax;
+        const ey = oc.polygon.points[j * 2 + 1] - ay;
+        // Interior is left of a CCW edge; `sgn` makes a backwards polygon work
+        // too, the same way `contains` does.
+        const a = sgn * (ex * (ql.y - ay) - ey * (ql.x - ax));
+        const b = sgn * (ex * dir.y - ey * dir.x);
+        if (b == 0) {
+            if (a < 0) return false;
+            continue;
+        }
+        const k = a / b;
+        if (b > 0) {
+            hi = @min(hi, k);
+        } else {
+            lo = @max(lo, k);
+        }
+        if (lo > hi) return false;
+    }
+    return true;
+}
+
+/// One axis of the rectangle's slab clip: the `k` range for which
+/// `q - dir*k` lies inside `[min, max]`. Null when the axis can never be
+/// satisfied (the ray is parallel to the slab and outside it). Both axes are
+/// then intersected, which is what makes the test a rectangle rather than two
+/// unrelated ranges.
+fn slabRange(q: f32, dir: f32, min: f32, max: f32) ?[2]f32 {
+    if (@abs(dir) < 1e-9) {
+        return if (q >= min and q <= max) .{ -1e30, 1e30 } else null;
+    }
+    const a = (q - max) / dir;
+    const b = (q - min) / dir;
+    return .{ @min(a, b), @max(a, b) };
+}
+
+/// Whether an occluder covers a world point, whichever shape it has.
+///
+/// One predicate shared by the height rasterizer and the directional shadow
+/// rasterizer, so "where is this wall" cannot mean two things in two passes.
+fn occluderContains(oc: Occluder, wx: f32, wy: f32) bool {
+    if (oc.coverage) |cov| {
+        if (cov.w == 0 or cov.h == 0) return false;
+        const hw = cov.cell.x * @as(f32, @floatFromInt(cov.w)) * 0.5;
+        const hh = cov.cell.y * @as(f32, @floatFromInt(cov.h)) * 0.5;
+        const lx = wx - oc.pos.x + hw;
+        const ly = wy - oc.pos.y + hh;
+        if (lx < 0 or ly < 0 or lx >= hw * 2 or ly >= hh * 2) return false;
+        const tx: u32 = @min(@as(u32, @intFromFloat(@floor(lx / @max(cov.cell.x, 1e-6)))), cov.w - 1);
+        const ty: u32 = @min(@as(u32, @intFromFloat(@floor(ly / @max(cov.cell.y, 1e-6)))), cov.h - 1);
+        const cut: u8 = @intFromFloat(@min(@max(oc.alpha_threshold, 0), 1) * 255.0);
+        return cov.pixels[@as(usize, ty) * cov.w + tx] >= cut;
+    }
+    if (oc.circle) {
+        const dx = wx - oc.pos.x;
+        const dy = wy - oc.pos.y;
+        return dx * dx + dy * dy <= oc.radius * oc.radius;
+    }
+    if (oc.rect_half) |half| {
+        return @abs(wx - oc.pos.x) <= @abs(half.x) and @abs(wy - oc.pos.y) <= @abs(half.y);
+    }
+    if (oc.polygon.vertexCount() >= 3) {
+        return oc.polygon.contains(wx - oc.pos.x, wy - oc.pos.y);
+    }
+    return false;
+}
+
 fn clampI32(v: i32, lo: i32, hi: i32) i32 {
     return @min(@max(v, lo), hi);
 }
@@ -2104,6 +2828,35 @@ fn clampByte(v: f32) u8 {
 
 fn distance(a: Vec2, b: Vec2) f32 {
     return @sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y));
+}
+
+/// A tangent-space normal as a unit 3D vector. The z component is DERIVED, not
+/// stored: a tangent normal is unit length, so writing z as well is a second
+/// number that can disagree with the first two.
+fn normalVec3(n: [2]f32) [3]f32 {
+    const x = @min(@max(n[0], -1.0), 1.0);
+    const y = @min(@max(n[1], -1.0), 1.0);
+    const z = @sqrt(@max(1.0 - x * x - y * y, 0.0));
+    return .{ x, y, z };
+}
+
+fn dot3(a: [3]f32, b: [3]f32) f32 {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+/// Writes one 0..1 value as a little-endian half float. The GPU reads the same
+/// bytes through an `rg16float` texture, so the encoding is a wire format and
+/// not a convenience. Half and not normalized-16 because WebGPU core has no
+/// `rg16unorm`; half has the precision (10 mantissa bits around 1.0) and its
+/// range is never exercised past 0..1.
+fn writeHalf(dst: []u8, v: f32) void {
+    const h: f16 = @floatCast(@min(@max(v, 0), 1));
+    std.mem.writeInt(u16, dst[0..2], @bitCast(h), .little);
+}
+
+fn readHalf(src: []const u8) f32 {
+    const q = std.mem.readInt(u16, src[0..2], .little);
+    return @floatCast(@as(f16, @bitCast(q)));
 }
 
 fn smoothstep(e0: f32, e1: f32, x: f32) f32 {
@@ -2155,8 +2908,11 @@ pub const LightShape = struct {
     /// directional light and for a scene-wide ambient, and false for everything
     /// else: a point light is somewhere and its quad must be around THAT.
     view_centred: bool = false,
-    /// Directional only. See `shadowReachForHeight` for what this does.
+    /// Directional only: the 0..1 elevation dial, where 1 is overhead.
     height: f32 = 0.5,
+    /// Point/spot only: how high the lamp sits above the floor, in world
+    /// units. 0 is the legacy rule (a shadow that runs to the edge of reach).
+    z: f32 = 0,
     /// Whether this light can cast a shadow at all. An ambient light cannot: it
     /// has no position to trace from, and a shadow of nothing is not a soft
     /// shadow, it is an artifact.
@@ -2170,21 +2926,27 @@ pub const LightDesc = struct {
     kind: components.LightKind,
 };
 
-/// How far a sun's shadows reach, as a multiple of the view.
+/// A sun's elevation in radians, from `DirectionalLight2D.height`'s 0..1 dial.
 ///
-/// The dial is `height`, Godot's 0..1, and the mapping is `view / height`
-/// clamped: 1 is straight overhead (shadows hug their casters) and small values
-/// are a sun on the horizon (shadows many times the screen). It is inverse
-/// because that is what elevation does — the same logic as `tan`, and the same
-/// reason a real engine's shadows lengthen as the sun sets.
+/// 0 is the sun on the horizon and 1 is straight overhead, so the dial means
+/// exactly what "height" means to an author and exactly what `tan` needs: a
+/// caster `h` tall projects `h / tan(elevation)`. A minimum of 2° is applied to
+/// the ANGLE rather than to the dial, because `tan(0)` is infinite and an
+/// infinite shadow is not a look, it is a full-screen fill.
+pub fn elevationFromHeight(height: f32) f32 {
+    return @max(@min(height, 1), 0) * (std.math.pi * 0.5);
+}
+
+/// How long a caster's shadow is, in world units.
 ///
-/// The honest limitation, stated rather than hidden: 2D has no object height, so
-/// this scales the sweep's reach and not any individual cast shadow's length. It
-/// is a dial with the right direction and the right zero, which is what an author
-/// means by it, and it is NOT a substitute for a projected-height system.
-fn shadowReachForHeight(height: f32, view_diag: f32) f32 {
-    const h = @min(@max(height, 0.125), 1);
-    return @min(view_diag / h, view_diag * 8);
+/// `height / tan(elevation)`, clamped to `max_length` so a sunset cannot ask the
+/// rasterizer to fill the world. This is the one formula the whole 2.5D model
+/// rests on: 45° gives a shadow exactly as long as the caster is tall, 63.4°
+/// half, 26.6° twice.
+pub fn shadowLengthForHeight(height: f32, elevation: f32, max_length: f32) f32 {
+    const e = @max(elevation, std.math.degreesToRadians(2.0));
+    const len = @max(height, 0) / @tan(e);
+    return @min(len, @max(max_length, 0));
 }
 
 /// Flattens one of the four light components into a `LightDesc`.
@@ -2203,7 +2965,12 @@ pub fn descFor(comptime C: type, c: C, view_diag: f32) LightDesc {
         components.PointLight2D => .{
             .base = c.base,
             .kind = .point,
-            .shape = .{ .offset = c.offset, .radius = c.radius, .attenuation = c.attenuation },
+            .shape = .{
+                .offset = c.offset,
+                .radius = c.radius,
+                .attenuation = c.attenuation,
+                .z = c.height,
+            },
         },
         components.SpotLight2D => .{
             .base = c.base,
@@ -2214,6 +2981,7 @@ pub fn descFor(comptime C: type, c: C, view_diag: f32) LightDesc {
                 .attenuation = c.attenuation,
                 .cone = @abs(c.cone_angle),
                 .penumbra = @min(@max(c.penumbra, 0), 1),
+                .z = c.height,
             },
         },
         components.DirectionalLight2D => blk: {
@@ -2234,7 +3002,11 @@ pub fn descFor(comptime C: type, c: C, view_diag: f32) LightDesc {
                     // product and rejects nothing, which is the correct cost for
                     // "no cone".
                     .cone = null,
-                    .shadow_reach = shadowReachForHeight(c.height, view_diag),
+                    // A sun's shadow reach is its falloff reach: the shadow
+                    // itself comes from the projected mask, whose length is
+                    // decided by the caster's height and the elevation, not by
+                    // a sweep radius.
+                    .shadow_reach = reach,
                     .view_centred = true,
                     .height = c.height,
                 },
@@ -2382,7 +3154,18 @@ pub fn instanceFor(d: LightDesc, pos: Vec2, channel: i8) LightInstance {
     const half_cone = if (s.cone) |c| @min(@abs(c) * 0.5, std.math.pi) else 0;
     const reach = if (s.shadow_reach > 0) s.shadow_reach else s.radius;
 
-    return .{
+    // HEIGHT, packed into bits 12..19. The sun's dial is itself; a lamp's is
+    // its world height normalized by its reach, which is the only form that
+    // fits in a byte and is exactly what the shader needs to rebuild `z/d`
+    // from the pixel's normalized distance. It used to be computed here and
+    // then never written, so every directional light read the shader's 0.5
+    // fallback and no height dial did anything at all.
+    const height_dial = if (d.kind == .directional)
+        s.height
+    else
+        s.z / @max(s.radius, 1e-4);
+
+    var out = LightInstance{
         .pos = .{ pos.x, pos.y },
         .radius = s.radius,
         .shadow_ratio = reach / @max(s.radius, 1e-4),
@@ -2403,6 +3186,8 @@ pub fn instanceFor(d: LightDesc, pos: Vec2, channel: i8) LightInstance {
             (@as(u32, if (channel >= 0) 1 else 0) << 7) |
             (@as(u32, @intCast(channel & 0xf)) << 8),
     };
+    out = out.withHeight(height_dial);
+    return out;
 }
 
 
@@ -2486,7 +3271,7 @@ test "render light: a wall between a light and a point leaves that point dark" {
     try testing.expect(far[0] < 0.05);
 }
 
-test "render light: the shadow edge is soft and deepens into the shadow" {
+test "render light: the shadow's leading edge is soft, and its body is dark" {
     var l = try Lighting.init(testing.allocator, .high);
     defer l.deinit();
     try l.resize(64, 64);
@@ -2509,13 +3294,124 @@ test "render light: the shadow edge is soft and deepens into the shadow" {
     l.channel_radius[0] = 64;
     l.buildShadowMaps();
 
-    // Just past the blocker there is still light; deeper in there is less. A
-    // binary mask would give the same answer at both, so this is the assertion
-    // that separates a penumbra from a stencil.
-    const rim = l.sampleLight(0, 43, 32)[0];
+    // At the shadow's leading edge the pixel is part-lit, and inside the shadow
+    // it is not lit at all. The edge is where the penumbra lives now: a shadow
+    // has two ends, and this samples the one at the caster.
+    const rim = l.sampleLight(0, 39, 32)[0];
     const deep = l.sampleLight(0, 48, 32)[0];
     try testing.expect(rim > 0 and rim < 1);
     try testing.expect(deep < rim);
+    try testing.expectApproxEqAbs(@as(f32, 0), deep, 1e-6);
+}
+
+test "render light: two identical walls cast identical, parallel sun shadows" {
+    var l = try Lighting.init(testing.allocator, .high);
+    defer l.deinit();
+    try l.resize(256, 256);
+    try l.reserve(8, 8);
+    l.rect = .{ .min = .{ .x = 0, .y = 0 }, .max = .{ .x = 256, .y = 256 } };
+
+    // Two 4 x 20 walls with the same height, at opposite corners of the view.
+    l.occluders.appendAssumeCapacity(.{
+        .polygon = wallPoly(40, 40, 44, 60),
+        .pos = .{ .x = 0, .y = 0 },
+        .extent = 12,
+        .height = 50,
+    });
+    l.occluders.appendAssumeCapacity(.{
+        .polygon = wallPoly(40, 180, 44, 200),
+        .pos = .{ .x = 0, .y = 0 },
+        .extent = 12,
+        .height = 50,
+    });
+
+    // A sun at 45 degrees travelling along +x. A 50-tall caster therefore
+    // projects exactly 50 units of shadow.
+    l.lights.appendAssumeCapacity(instanceFor(
+        descFor(components.DirectionalLight2D, .{ .angle = 0, .height = 0.5 }, 256),
+        .{ .x = 128, .y = 128 },
+        0,
+    ));
+    l.reach_of.appendAssumeCapacity(256);
+    l.channel_kind[0] = .directional;
+    l.channel_angle[0] = 0;
+    l.channel_elevation[0] = std.math.degreesToRadians(45);
+    l.occluder_hash = 12345;
+
+    l.rasterize();
+    l.buildDirectionalShadows();
+    try testing.expectEqual(@as(u32, 1), l.stats.directional_masks);
+    // One unit per cell, two walls of 4 x 20.
+    try testing.expectEqual(@as(u64, 160), l.stats.height_cells);
+
+    // Behind each wall, at the same offset, exactly the same shadow. This is
+    // the assertion the radial sweep could never pass: it measured an ANGLE
+    // from the centre of the view, so two identical walls at two positions got
+    // two different shadows.
+    const a = l.directionalAt(0, 60, 50);
+    const b = l.directionalAt(0, 60, 190);
+    try testing.expectApproxEqAbs(@as(f32, 1), a, 1e-6);
+    try testing.expectEqual(a, b);
+
+    // It ENDS at 94 (44 + 50), not at the edge of the view.
+    try testing.expectEqual(@as(f32, 0), l.directionalAt(0, 100, 50));
+
+    // A second build with nothing changed builds nothing: the mask is a
+    // function of the occluders and the sun, and neither moved.
+    l.buildDirectionalShadows();
+    try testing.expectEqual(@as(u32, 0), l.stats.directional_masks);
+
+    // Raising the sun shortens it; overhead there is none at all.
+    l.channel_elevation[0] = std.math.degreesToRadians(90);
+    l.buildDirectionalShadows();
+    try testing.expectEqual(@as(u32, 1), l.stats.directional_masks);
+    try testing.expectEqual(@as(f32, 0), l.directionalAt(0, 60, 50));
+}
+
+test "render light: a lamp with height ends its shadows at t*zl/(zl-top)" {
+    var l = try Lighting.init(testing.allocator, .high);
+    defer l.deinit();
+    try l.resize(256, 256);
+    try l.reserve(8, 8);
+    l.rect = .{ .min = .{ .x = 0, .y = 0 }, .max = .{ .x = 256, .y = 256 } };
+
+    // A lamp at x = 10, 100 above the floor; a 50-tall wall at x = 40..42.
+    // The wall is hit at t = 30, so its shadow ends at 30 * 100 / 50 = 60.
+    l.occluders.appendAssumeCapacity(.{
+        .polygon = wallPoly(40, 0, 42, 256),
+        .pos = .{ .x = 0, .y = 0 },
+        .extent = 128,
+        .height = 50,
+    });
+    l.lights.appendAssumeCapacity(instanceFor(
+        descFor(components.PointLight2D, .{ .radius = 200, .height = 100 }, 256),
+        .{ .x = 10, .y = 64 },
+        0,
+    ));
+    l.reach_of.appendAssumeCapacity(200);
+    l.channel_pos[0] = .{ .x = 10, .y = 64 };
+    l.channel_radius[0] = 200;
+    l.channel_kind[0] = .point;
+    l.channel_z[0] = 100;
+
+    l.rasterize();
+    l.buildShadowMaps();
+
+    // Inside the projected shadow: dark. Past its end: lit again, which is the
+    // thing a one-byte "blocker proximity" map could not express.
+    try testing.expectEqual(@as(f32, 0), l.sampleLight(0, 50, 64)[0]);
+    try testing.expect(l.sampleLight(0, 80, 64)[0] > 0);
+
+    // A wall taller than the lamp blocks the rest of the ray: everything past
+    // it stays dark.
+    l.occluders.items[0].height = 150;
+    l.occluder_hash = 999;
+    l.mask_changed = true;
+    l.sweep_stale = true;
+    l.channel_built[0] = false;
+    l.rasterize();
+    l.buildShadowMaps();
+    try testing.expectEqual(@as(f32, 0), l.sampleLight(0, 120, 64)[0]);
 }
 
 test "render light: a spot light's cone falls off smoothly across its penumbra" {
@@ -2845,47 +3741,30 @@ test "render light: an ambient light is flat, which is what makes it ambient" {
     try testing.expectApproxEqAbs(@as(f32, 1), middle, 0.001);
 }
 
-test "render light: a directional light's height sets its shadow length, and only that" {
-    var high = try Lighting.init(testing.allocator, .high);
-    defer high.deinit();
-    var low = try Lighting.init(testing.allocator, .high);
-    defer low.deinit();
-    for ([_]*Lighting{ &high, &low }) |l| {
-        try l.resize(64, 64);
-        try l.reserve(4, 4);
-        l.rect = .{ .min = .{ .x = 0, .y = 0 }, .max = .{ .x = 64, .y = 64 } };
-    }
-    // Two worlds, not one with two lights in it: the point of the comparison is
-    // one variable, and a shared world would also let the second light be
-    // ranked, culled, or sorted into a different slot.
-    var world_h = World.init(testing.allocator);
-    defer world_h.deinit();
-    var world_l = World.init(testing.allocator);
-    defer world_l.deinit();
-    _ = try world_h.spawn(.{
-        components.Transform{ .position = .{ .x = 0, .y = 0 } },
-        components.DirectionalLight2D{ .height = 1.0 },
-    });
-    _ = try world_l.spawn(.{
-        components.Transform{ .position = .{ .x = 0, .y = 0 } },
-        components.DirectionalLight2D{ .height = 0.25 },
-    });
-    high.collect(&world_h, high.rect);
-    low.collect(&world_l, low.rect);
-    try testing.expectEqual(@as(u32, 1), high.stats.lights);
-    try testing.expectEqual(@as(u32, 1), low.stats.lights);
+test "render light: a sun's height is its elevation, and a caster's shadow is h/tan(e)" {
+    // The contract the dial now carries. 45 degrees is a shadow exactly as long
+    // as the caster is tall; 63.4 is half; 26.6 is twice.
+    try testing.expectApproxEqAbs(@as(f32, 1.0), elevationFromHeight(1.0) / (std.math.pi * 0.5), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), elevationFromHeight(0.5) / (std.math.pi * 0.5), 1e-6);
+    try testing.expectApproxEqAbs(@as(f32, 100), shadowLengthForHeight(100, std.math.degreesToRadians(45), 4096), 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 50), shadowLengthForHeight(100, std.math.degreesToRadians(63.4349), 4096), 0.05);
+    try testing.expectApproxEqAbs(@as(f32, 200), shadowLengthForHeight(100, std.math.degreesToRadians(26.565), 4096), 0.05);
+    // Overhead: no shadow, and a sunset is clamped rather than infinite.
+    try testing.expectApproxEqAbs(@as(f32, 0), shadowLengthForHeight(100, std.math.pi * 0.5, 4096), 0.01);
+    // At the horizon the angle is clamped to 2 degrees, so the shadow is long
+    // but finite: 100 / tan(2°) is about 2863.
+    try testing.expect(shadowLengthForHeight(100, 0, 4096) > 2000);
+    try testing.expect(shadowLengthForHeight(100, 0, 1000) == 1000);
 
-    const a = high.reach_of.items[0];
-    const b = low.reach_of.items[0];
-    // A sun near the horizon throws shadows several times longer. The direction
-    // is the assertion; the exact multiple is `view / height` clamped, which is
-    // stated in `shadowReachForHeight` and not re-derived here.
-    try testing.expect(b > a);
-    try testing.expectApproxEqAbs(@as(f32, 4), b / a, 0.001);
-
-    // And the falloff reach did NOT follow: that is the whole reason the two
-    // numbers are separate. A sun does not dim at the edge of the screen.
-    try testing.expectApproxEqAbs(high.lights.items[0].radius, low.lights.items[0].radius, 0.001);
+    // And the dial reaches the instance: the bug this phase exists to fix was
+    // that `descFor` stored the height and `instanceFor` never wrote it, so
+    // every sun read the shader's 0.5 fallback whatever the component said.
+    const d = descFor(components.DirectionalLight2D, .{ .height = 0.75 }, 512);
+    const inst = instanceFor(d, .{ .x = 0, .y = 0 }, -1);
+    try testing.expectApproxEqAbs(@as(f32, 0.75), inst.height(), 1.0 / 255.0);
+    // The falloff reach did not follow the elevation: a sun does not dim at the
+    // edge of the screen.
+    try testing.expectApproxEqAbs(@as(f32, 512), inst.radius, 0.001);
 }
 
 test "render light: an ambient light can never be given a shadow channel" {
@@ -2965,6 +3844,96 @@ test "render light: energy and the colour's alpha scale what arrives" {
 
     try testing.expectApproxEqAbs(at_center * 0.5, at_half_energy, 0.0001);
     try testing.expectApproxEqAbs(at_center * 0.5, at_half_alpha, 0.0001);
+}
+
+test "render light: a normal map tilts the shading toward the light" {
+    // Phase 2's normal half: the sprite pass writes a tangent normal and the
+    // light pass shades with it. The CPU reference has to agree, because the
+    // shader cannot be tested headless and this is what the shader is checked
+    // against.
+    var l = try Lighting.init(testing.allocator, .high);
+    defer l.deinit();
+    try l.resize(64, 64);
+    try l.reserve(4, 4);
+    l.rect = .{ .min = .{ .x = 0, .y = 0 }, .max = .{ .x = 512, .y = 512 } };
+
+    // A 45-degree sun travelling +x. Sampling away from the light's own centre
+    // because a directional light's cone test is degenerate at distance zero.
+    const d = descFor(components.DirectionalLight2D, .{
+        .base = .{ .color = .{ 1, 1, 1, 1 }, .energy = 1 },
+        .angle = 0,
+        .height = 0.5,
+    }, 512);
+    l.lights.appendAssumeCapacity(instanceFor(d, .{ .x = 32, .y = 32 }, -1));
+    l.channel_of.appendAssumeCapacity(-1);
+    l.reach_of.appendAssumeCapacity(512);
+
+    const flat = l.sampleSurface(0, 200, 32, .{}, 0)[0];
+    const toward = l.sampleSurface(0, 200, 32, .{ .normal = .{ 0.7, 0 } }, 0)[0];
+    const away = l.sampleSurface(0, 200, 32, .{ .normal = .{ -0.7, 0 } }, 0)[0];
+    try testing.expect(toward > flat);
+    try testing.expect(away < flat);
+
+    // Strength zero is the legacy flat sprite: the normal is ignored entirely,
+    // which is what makes authored normals opt-in rather than a scene break.
+    // The result is the UNNORMALED light (`sampleLight`), not the half-Lambert
+    // of a (0,0) normal — a flat sprite is one with no normal term at all.
+    const off = l.sampleSurface(0, 200, 32, .{ .normal = .{ 0.9, 0 }, .strength = 0 }, 0)[0];
+    try testing.expectApproxEqAbs(l.sampleLight(0, 200, 32)[0], off, 1e-6);
+}
+
+test "render light: specular is a lobe whose width is the roughness" {
+    var l = try Lighting.init(testing.allocator, .high);
+    defer l.deinit();
+    try l.resize(64, 64);
+    try l.reserve(4, 4);
+    l.rect = .{ .min = .{ .x = 0, .y = 0 }, .max = .{ .x = 512, .y = 512 } };
+
+    const d = descFor(components.DirectionalLight2D, .{
+        .base = .{ .color = .{ 1, 1, 1, 1 }, .energy = 1 },
+        .angle = 0,
+        .height = 0.5,
+    }, 512);
+    l.lights.appendAssumeCapacity(instanceFor(d, .{ .x = 32, .y = 32 }, -1));
+    l.channel_of.appendAssumeCapacity(-1);
+    l.reach_of.appendAssumeCapacity(512);
+
+    // The light vector, taken from the instance rather than assumed: the height
+    // dial is quantized to a byte, and a half vector built from the unquantized
+    // angle is off the peak by enough to matter at roughness 0.1.
+    const elev = l.lights.items[0].height() * std.math.pi * 0.5;
+    const lv = [3]f32{ @cos(elev), 0, @sin(elev) };
+    var h = [3]f32{ lv[0], lv[1], lv[2] + 1.0 };
+    const hl = @sqrt(h[2] * h[2] + h[0] * h[0]);
+    h = .{ h[0] / hl, 0, h[2] / hl };
+    const peak_normal = [_]f32{ h[0], h[1] };
+
+    const smooth_peak = l.sampleSurface(0, 200, 32, .{ .normal = peak_normal, .roughness = 0.1 }, 1)[0];
+    const rough_peak = l.sampleSurface(0, 200, 32, .{ .normal = peak_normal, .roughness = 0.9 }, 1)[0];
+    // Both peaked. The amplitudes are equal because the lobe is in 0..1; what
+    // roughness changes is how fast the highlight falls away from the peak.
+    try testing.expect(smooth_peak > 0);
+    try testing.expectApproxEqAbs(smooth_peak, rough_peak, 0.001);
+
+    // A normal ten degrees off the mirror direction: the smooth surface has
+    // already lost its highlight and the rough one has not. This is the
+    // statement "roughness sets the width" and it fails if the exponent is a
+    // constant or inverted.
+    const c = @cos(std.math.degreesToRadians(10));
+    const s = @sin(std.math.degreesToRadians(10));
+    const tilted = [_]f32{ peak_normal[0] * c - peak_normal[1] * s, peak_normal[0] * s + peak_normal[1] * c };
+    const smooth_off = l.sampleSurface(0, 200, 32, .{ .normal = tilted, .roughness = 0.1 }, 1)[0];
+    const rough_off = l.sampleSurface(0, 200, 32, .{ .normal = tilted, .roughness = 0.9 }, 1)[0];
+    try testing.expect(smooth_off < smooth_peak * 0.5);
+    try testing.expect(rough_off > smooth_off);
+
+    // The specular dial is the amplitude, and zero is off: a scene that never
+    // asked for specular must not get a highlight on every sprite. The lobe is
+    // ADDED to the diffuse, so half the dial is half the added part and the
+    // diffuse is untouched.
+    const base = l.sampleSurface(0, 200, 32, .{ .normal = peak_normal, .roughness = 0.9 }, 0)[0];
+    const half = l.sampleSurface(0, 200, 32, .{ .normal = peak_normal, .roughness = 0.9 }, 0.5)[0];
+    try testing.expectApproxEqAbs((rough_peak - base) * 0.5, half - base, 0.001);
 }
 
 test "render light: a still scene skips every channel, and a moved light rebuilds only its own" {
@@ -3901,4 +4870,43 @@ test "render light: sweep cost maps to a tier, and never to off" {
     // lighting system off behind the scene author's back.
     try testing.expect(qualityFromCost(0) != Quality.off);
     try testing.expect(qualityFromCost(std.math.maxInt(u64)) != Quality.off);
+}
+
+
+test "render light: a full coverage pool drops the next silhouette instead of writing past it" {
+    var l = try Lighting.init(testing.allocator, .high);
+    defer l.deinit();
+    try l.resize(32, 32);
+    // ONE coverage slot for TWO automatic occluders: the second must be counted
+    // as dropped, not indexed at pool[1].
+    try l.reserve(4, 1);
+    l.rect = .{ .min = .{ .x = 0, .y = 0 }, .max = .{ .x = 32, .y = 32 } };
+
+    var store = CoverageStore.init(testing.allocator);
+    defer store.deinit();
+    const idx = try store.add(&[_]u8{ 255, 255, 255, 255 }, 2, 2);
+    l.coverage_store = &store;
+
+    var world = World.init(testing.allocator);
+    defer world.deinit();
+    var i: usize = 0;
+    while (i < 2) : (i += 1) {
+        _ = try world.spawn(.{
+            components.Transform{ .position = .{ .x = 8 + @as(f32, @floatFromInt(i)) * 8, .y = 16 } },
+            components.Sprite{ .size = .{ .x = 8, .y = 8 }, .coverage_index = idx },
+            components.LightOccluder2D{ .mode = .auto_sdf },
+        });
+    }
+    l.collect(&world, l.rect);
+    try testing.expectEqual(@as(u32, 1), l.stats.coverage_used);
+    try testing.expectEqual(@as(u32, 1), l.stats.coverage_dropped);
+}
+
+test "render light: a malformed atlas page is refused before any crop" {
+    var store = CoverageStore.init(testing.allocator);
+    defer store.deinit();
+    var world = World.init(testing.allocator);
+    defer world.deinit();
+    const pixels = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }; // only 4x1 RGBA, but claim 4x4
+    try testing.expectError(error.InvalidAtlasPage, registerAtlasCoverage(&store, &world, &pixels, 4, 4, .{}));
 }

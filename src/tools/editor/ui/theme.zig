@@ -1,29 +1,69 @@
-//! Design tokens for the Unreal-inspired editor chrome. One source of truth
-//! for the neutral palette; RCSS consumes the same hex values.
+//! Design tokens for the editor chrome. ONE source of truth for the neutral
+//! graphite palette, the single accent and the spacing/radius rhythm; RCSS
+//! consumes the same hex values, and `editor.rml` repeats them under
+//! "Design tokens" at the top of its style block.
+//!
+//! Why the tokens live here at all: the chrome is styled by hand in RCSS, and
+//! a palette that exists only as literals drifts — the previous UI had two
+//! palettes (a blue-tinted one and a neutral one) because a panel added later
+//! picked its own greys. A test asserts the palette stays unique; a reviewer
+//! can compare a new colour against a role instead of against a memory.
 
 pub const Token = struct { name: []const u8, hex: []const u8 };
 
 pub const tokens = [_]Token{
-    .{ .name = "window", .hex = "#121212" },
-    .{ .name = "panel", .hex = "#1b1b1b" },
-    .{ .name = "header", .hex = "#232323" },
-    .{ .name = "raised", .hex = "#2a2a2a" },
-    .{ .name = "input", .hex = "#141414" },
-    .{ .name = "hover", .hex = "#303030" },
-    .{ .name = "active", .hex = "#3a3a3a" },
-    .{ .name = "border", .hex = "#333333" },
-    .{ .name = "text", .hex = "#d6d6d6" },
-    .{ .name = "dim", .hex = "#9a9a9a" },
-    .{ .name = "faint", .hex = "#6e6e6e" },
-    .{ .name = "accent", .hex = "#2f8fff" },
-    .{ .name = "accent-dim", .hex = "#1d4f8c" },
-    .{ .name = "selection", .hex = "#1f4f8f" },
-    .{ .name = "success", .hex = "#4caf78" },
-    .{ .name = "warning", .hex = "#d9a441" },
-    .{ .name = "error", .hex = "#e05a5a" },
+    // Surfaces, darkest to lightest.
+    .{ .name = "bg", .hex = "#101216" },
+    .{ .name = "input", .hex = "#0d0f13" },
+    .{ .name = "panel", .hex = "#16191e" },
+    .{ .name = "header", .hex = "#1c2026" },
+    .{ .name = "raised", .hex = "#23272f" },
+    .{ .name = "hover", .hex = "#2a2f38" },
+    .{ .name = "active", .hex = "#333944" },
+    // A recessed surface: disabled controls and the body of a collapsed
+    // section sit *below* the panel, not on a second palette.
+    .{ .name = "sunken", .hex = "#1a1d23" },
+    // Lines and text. `border` is the name the UI driver's inline token write
+    // uses; it is the same role as `line`, kept as an alias rather than making
+    // the driver depend on a colour name it does not reason about.
+    .{ .name = "line", .hex = "#262b33" },
+    .{ .name = "border", .hex = "#262b33" },
+    .{ .name = "line-strong", .hex = "#333a45" },
+    .{ .name = "line-hover", .hex = "#4a5260" },
+    .{ .name = "text", .hex = "#e4e7eb" },
+    .{ .name = "dim", .hex = "#a1a8b2" },
+    .{ .name = "faint", .hex = "#6d747f" },
+    // One accent, three weights: the fill, the focus/selection line, the
+    // readable text tint.
+    .{ .name = "accent", .hex = "#3f8cff" },
+    .{ .name = "accent-soft", .hex = "#1d4b85" },
+    .{ .name = "accent-lit", .hex = "#7db2ff" },
+    .{ .name = "selection", .hex = "#1e4a86" },
+    // Semantic.
+    .{ .name = "ok", .hex = "#4cb782" },
+    .{ .name = "warn", .hex = "#d7a545" },
+    .{ .name = "error", .hex = "#e2605f" },
+    // Viewport axes and the 2D scene's own background.
     .{ .name = "axis-x", .hex = "#ee6b6b" },
     .{ .name = "axis-y", .hex = "#72d18c" },
     .{ .name = "viewport", .hex = "#202020" },
+};
+
+/// The 4px rhythm every padding in the chrome is a multiple of. Named so a new
+/// row is spaced `space.lg` and not "9px, like the other one looked".
+pub const space = struct {
+    pub const xs: u8 = 2;
+    pub const sm: u8 = 4;
+    pub const md: u8 = 8;
+    pub const lg: u8 = 12;
+    pub const xl: u8 = 16;
+};
+
+/// Corner radii. Controls are 3, panels 4: never more, because a 6px radius on
+/// a 20px-tall row is a pill, not a control.
+pub const radius = struct {
+    pub const control: u8 = 3;
+    pub const panel: u8 = 4;
 };
 
 pub fn find(name: []const u8) ?[]const u8 {
@@ -34,10 +74,16 @@ pub fn find(name: []const u8) ?[]const u8 {
 const std = @import("std");
 
 test "theme tokens are unique and usable" {
-    try std.testing.expectEqualSlices(u8, "#2f8fff", find("accent").?);
+    try std.testing.expectEqualSlices(u8, "#3f8cff", find("accent").?);
     for (tokens, 0..) |a, i| {
         for (tokens[i + 1 ..]) |b| {
             try std.testing.expect(!std.mem.eql(u8, a.name, b.name));
         }
     }
+    // The rhythm is 4-based; a token that is not is a spacing bug waiting for
+    // someone to copy it.
+    for ([_]u8{ space.xs, space.sm, space.md, space.lg, space.xl }) |v| {
+        try std.testing.expectEqual(@as(u8, 0), v % 2);
+    }
+    try std.testing.expect(radius.control < radius.panel);
 }

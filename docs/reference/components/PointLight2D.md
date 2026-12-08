@@ -11,6 +11,7 @@
 | `offset` | `Vec2` | `{0,0}` | Hotspot offset |
 | `radius` | `f32` | `192` | How far it reaches. The falloff reaches exactly zero at `r` |
 | `attenuation` | `f32` | `1` | Falloff exponent. Higher concentrates the light |
+| `height` | `f32` | `0` | Height of the lamp above the floor, in world units. 0 = legacy: shadows run to the edge of reach. Above 0 a blocker of top `z` at distance `t` ends its shadow at `t·height/(height-z)` |
 
 **Driven by:** `render/light.zig` — gathered per frame, flattened into a `LightDesc`.
 

@@ -27,6 +27,7 @@ const image_mod = @import("image.zig");
 const import = @import("import.zig");
 const Image = @import("asset_types.zig").Image;
 const AssetGUID = registry.AssetGUID;
+const VFS = @import("vfs.zig").VFS;
 
 /// One asset that changed, as handed to the callback. The `image`, when
 /// present, is borrowed and only valid for the duration of the call — and so is
@@ -67,6 +68,8 @@ const Watched = struct {
 pub const HotReload = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
+    /// The VFS every stat/read goes through: the single file access point.
+    vfs: *VFS,
     /// The registry to keep in step; may be a live pointer or a detached one.
     registry: *registry.AssetRegistry,
     callback: ?Callback = null,
@@ -76,9 +79,10 @@ pub const HotReload = struct {
     pub fn init(
         allocator: std.mem.Allocator,
         io: std.Io,
+        vfs: *VFS,
         reg: *registry.AssetRegistry,
     ) HotReload {
-        return .{ .allocator = allocator, .io = io, .registry = reg };
+        return .{ .allocator = allocator, .io = io, .vfs = vfs, .registry = reg };
     }
 
     pub fn deinit(self: *HotReload) void {
@@ -98,7 +102,7 @@ pub const HotReload = struct {
         for (self.watched.items) |w| {
             if (std.mem.eql(u8, w.path, path)) return;
         }
-        const stat = try self.statOf(path);
+        const stat = (try self.statOf(path)) orelse return error.FileNotFound;
 
         // Trust the FILE, never the registry's memory of it. The registry can
         // be populated by an importer from a different revision of the file;
@@ -113,7 +117,7 @@ pub const HotReload = struct {
         errdefer self.allocator.free(path_copy);
         try self.watched.append(self.allocator, .{
             .path = path_copy,
-            .mtime_ns = stat.mtime.nanoseconds,
+            .mtime_ns = stat.mtime_ns,
             .size = stat.size,
             .content_hash = seeded_hash,
         });
@@ -138,7 +142,7 @@ pub const HotReload = struct {
     pub fn verify(self: *HotReload, path: []const u8) !?Outcome {
         for (self.watched.items) |*w| {
             if (!std.mem.eql(u8, w.path, path)) continue;
-            const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, w.path, self.allocator, .limited(1 << 31)) catch |err| switch (err) {
+            const bytes = self.vfs.readFileAlloc(self.allocator, w.path) catch |err| switch (err) {
                 error.FileNotFound => return null,
                 else => return err,
             };
@@ -164,13 +168,12 @@ pub const HotReload = struct {
     }
 
     fn checkOne(self: *HotReload, w: *Watched) !?Outcome {
-        const stat = self.statOf(w.path) catch |err| switch (err) {
-            error.FileNotFound => return null, // deleted out from under us: not a reload
-            else => return err,
-        };
-        if (stat.mtime.nanoseconds == w.mtime_ns and stat.size == w.size) return null;
+        // One stat through the VFS: a missing path is "deleted out from under
+        // us", not a reload.
+        const stat = (try self.statOf(w.path)) orelse return null;
+        if (stat.mtime_ns == w.mtime_ns and stat.size == w.size) return null;
 
-        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, w.path, self.allocator, .limited(1 << 31)) catch |err| switch (err) {
+        const bytes = self.vfs.readFileAlloc(self.allocator, w.path) catch |err| switch (err) {
             error.FileNotFound => return null,
             else => return err,
         };
@@ -181,9 +184,9 @@ pub const HotReload = struct {
 
     /// The one place a changed file becomes an observable change: hash, update
     /// the watch record, refresh the registry and notify the consumer.
-    fn publish(self: *HotReload, w: *Watched, bytes: []const u8, stat: ?std.Io.File.Stat) !?Outcome {
+    fn publish(self: *HotReload, w: *Watched, bytes: []const u8, stat: ?@import("vfs.zig").FileStat) !?Outcome {
         if (stat) |now| {
-            w.mtime_ns = now.mtime.nanoseconds;
+            w.mtime_ns = now.mtime_ns;
             w.size = now.size;
         }
 
@@ -235,12 +238,13 @@ pub const HotReload = struct {
         return outcome;
     }
 
-    fn statOf(self: *HotReload, path: []const u8) !std.Io.File.Stat {
-        return std.Io.Dir.cwd().statFile(self.io, path, .{});
+    /// One stat through the VFS, or null when the path does not exist.
+    fn statOf(self: *HotReload, path: []const u8) !?@import("vfs.zig").FileStat {
+        return self.vfs.stat(path);
     }
 
     fn readHash(self: *HotReload, path: []const u8) !u64 {
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(self.io, path, self.allocator, .limited(1 << 31));
+        const bytes = try self.vfs.readFileAlloc(self.allocator, path);
         defer self.allocator.free(bytes);
         return registry.hashBytes(bytes);
     }
@@ -292,7 +296,9 @@ test "a touch with no byte change does not fire; an edit does" {
     var reg = registry.AssetRegistry.init(testing.allocator);
     defer reg.deinit();
 
-    var hr = HotReload.init(testing.allocator, io, &reg);
+    var vfs = try VFS.init(testing.allocator, io, ".", 4096);
+    defer vfs.deinit();
+    var hr = HotReload.init(testing.allocator, io, &vfs, &reg);
     defer hr.deinit();
     var rec = Recorder{};
     hr.callback = Recorder.onChange;
@@ -336,7 +342,9 @@ test "scanAll reports every changed path and skips un-watched ones" {
 
     var reg = registry.AssetRegistry.init(testing.allocator);
     defer reg.deinit();
-    var hr = HotReload.init(testing.allocator, io, &reg);
+    var vfs = try VFS.init(testing.allocator, io, ".", 4096);
+    defer vfs.deinit();
+    var hr = HotReload.init(testing.allocator, io, &vfs, &reg);
     defer hr.deinit();
 
     try hr.watch(a);
@@ -361,7 +369,9 @@ test "watching the same path twice keeps one entry, and still reloads" {
 
     var reg = registry.AssetRegistry.init(testing.allocator);
     defer reg.deinit();
-    var hr = HotReload.init(testing.allocator, io, &reg);
+    var vfs = try VFS.init(testing.allocator, io, ".", 4096);
+    defer vfs.deinit();
+    var hr = HotReload.init(testing.allocator, io, &vfs, &reg);
     defer hr.deinit();
 
     // Two sprites drawing the same image both register it. The second is a no-op
@@ -396,7 +406,9 @@ test "verify catches a same-size rewrite that the mtime prefilter misses" {
 
     var reg = registry.AssetRegistry.init(testing.allocator);
     defer reg.deinit();
-    var hr = HotReload.init(testing.allocator, io, &reg);
+    var vfs = try VFS.init(testing.allocator, io, ".", 4096);
+    defer vfs.deinit();
+    var hr = HotReload.init(testing.allocator, io, &vfs, &reg);
     defer hr.deinit();
     var rec = Recorder{};
     hr.callback = Recorder.onChange;
@@ -407,8 +419,8 @@ test "verify catches a same-size rewrite that the mtime prefilter misses" {
 
     // Simulate a filesystem whose mtime granularity is coarser than the edit:
     // the stat fields say "unchanged", so the event-driven fast path is blind.
-    const stat = try hr.statOf(path);
-    hr.watched.items[0].mtime_ns = stat.mtime.nanoseconds;
+    const stat = (try hr.statOf(path)).?;
+    hr.watched.items[0].mtime_ns = stat.mtime_ns;
     hr.watched.items[0].size = stat.size;
     try testing.expect((try hr.reloadPath(path)) == null);
     try testing.expectEqual(@as(usize, 0), rec.calls);
@@ -439,7 +451,9 @@ test "watch seeds from the file, not a stale registry hash" {
     // (or an importer pointed at an older revision) leaves behind.
     const stale_guid = try reg.register(.script, path, 7, registry.hashBytes(new_bytes));
 
-    var hr = HotReload.init(testing.allocator, io, &reg);
+    var vfs = try VFS.init(testing.allocator, io, ".", 4096);
+    defer vfs.deinit();
+    var hr = HotReload.init(testing.allocator, io, &vfs, &reg);
     defer hr.deinit();
     var rec = Recorder{};
     hr.callback = Recorder.onChange;

@@ -6,6 +6,8 @@
 pub const log = @import("log.zig");
 pub const time = @import("time.zig");
 pub const arena = @import("arena.zig");
+/// Persistent real-thread job pool, boot-created and frame-fenced.
+pub const jobs = @import("jobs.zig");
 pub const tracker = @import("tracker.zig");
 pub const profiler = @import("profiler.zig");
 pub const sampler = @import("sampler.zig");

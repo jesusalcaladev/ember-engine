@@ -73,7 +73,27 @@ struct Globals {
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(0) @binding(1) var atlas_tex: texture_2d<f32>;
 @group(0) @binding(2) var atlas_smp: sampler;
+// Authored normal page for this slot: rg = tangent xy, b = roughness,
+// a = 1 where authored. A 1x1 flat texel (128,128,255,0) when the atlas has
+// no normal map, so the shader's fallback path is also the unauthored path.
+@group(0) @binding(3) var atlas_normal_tex: texture_2d<f32>;
 ```
+
+### Normal / material attachment
+
+The fragment stage writes three targets: albedo, the light layer (R8) and the
+normal G-buffer. The third holds
+
+| Channel | Meaning |
+|---|---|
+| R, G | tangent normal xy, encoded `n * 0.5 + 0.5` |
+| B | roughness, from the atlas normal page (1.0 = the flat filler = matte) |
+| A | normal strength, 0 meaning "flat sprite, skip the term" |
+
+Where the normal page's alpha is set, RG come from it; otherwise the shader
+derives the normal from four alpha taps one texel apart, clamped to the sprite's
+atlas rect. The light pass reads the same texel with `textureLoad` and uses B as
+the specular exponent — see `docs/reference/render-lighting.md`.
 
 ### Instance layout
 
@@ -436,15 +456,3 @@ const GPU_TIMESTAMP_PERIOD_NS: f64 = 1.0;
 Instrumented passes: scene, smaa_edge, smaa_weights, smaa_blend, present-composite.
 
 
-## Mesh shader (`mesh3d.wgsl`)
-
-The 3D-ready instanced mesh pass. One 80-byte instance carries a column-major
-model matrix (`Transform3D.toMat4()`) plus a packed RGBA tint; the 36 cube
-corners come from `@builtin(vertex_index)`, so the CPU uploads matrices only.
-It reuses the scene camera uniform's first 64 bytes and writes three colour
-attachments: the scene colour (alpha-blended), the wildcard light layer, and a
-flat normal placeholder. Pipeline: `TriangleList`, one instance draw per batch,
-boot-created instance buffer (up to 8192 meshes).
-
-Source: `src/engine/render/shaders/mesh3d.wgsl`, resources in
-`src/engine/render/backend_dawn.zig`.

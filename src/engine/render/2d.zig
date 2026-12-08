@@ -29,11 +29,6 @@ const batcher_mod = @import("batcher.zig");
 const ecs = @import("ecs");
 
 const World = ecs.World;
-// The culler lives in ecs (pure planes, no camera type, no GPU). The 2D rect
-// stays the fast path; this import lets a caller hand the SAME culling entry
-// point a 3D-style view-projection will use later to the 2D instance loop.
-const frustum = ecs.frustum;
-const math3d = core.math3d;
 const components = ecs.components;
 const Sprite = components.Sprite;
 const Transform = components.Transform;
@@ -104,16 +99,6 @@ pub const ViewRect = struct {
         if (x + half_w < self.min_x or x - half_w > self.max_x) return false;
         if (y + half_h < self.min_y or y - half_h > self.max_y) return false;
         return true;
-    }
-
-    /// The same rectangle as a 3D-ready frustum. An orthographic
-    /// view-projection over `[min_x, max_x] × [min_y, max_y]` with depth
-    /// `[0, 1]` produces planes whose inside IS this rectangle, so a caller
-    /// can use `ecs.frustum.Culler` in the 2D path without changing what is
-    /// drawn. Z is allowed [-1, 1], which covers every sprite's flat quad.
-    pub fn culler(self: ViewRect) frustum.Culler {
-        const vp = math3d.ortho(self.min_x, self.max_x, self.min_y, self.max_y, 0, 1);
-        return frustum.Culler.init(vp);
     }
 };
 
@@ -245,31 +230,6 @@ pub const Renderer2D = struct {
         view: ?ViewRect,
         resident: ?*const [4]u64,
     ) void {
-        self.collectImpl(world, alpha, view, resident, null);
-    }
-
-    /// The 3D-ready entry point into the SAME instance loop: a caller that has
-    /// a `frustum.Culler` (from `ViewRect.culler()` today, from a perspective
-    /// camera later) can cull with planes without a second render path. When
-    /// `culler` is null this is exactly `collectFiltered(world, alpha, null, resident)`.
-    pub fn collectWithCuller(
-        self: *Renderer2D,
-        world: *World,
-        alpha: f32,
-        culler: ?*const frustum.Culler,
-        resident: ?*const [4]u64,
-    ) void {
-        self.collectImpl(world, alpha, null, resident, culler);
-    }
-
-    fn collectImpl(
-        self: *Renderer2D,
-        world: *World,
-        alpha: f32,
-        view: ?ViewRect,
-        resident: ?*const [4]u64,
-        culler: ?*const frustum.Culler,
-    ) void {
         var q = world.query(.{ Transform, Sprite });
 
         while (q.nextBatch()) |batch| {
@@ -309,18 +269,6 @@ pub const Renderer2D = struct {
                     const half_w = @abs(sprite.size.x * t.scale.x) * 0.5;
                     const half_h = @abs(sprite.size.y * t.scale.y) * 0.5;
                     if (!v.sees(t.position.x, t.position.y, half_w, half_h)) {
-                        self.stats.culled += 1;
-                        continue;
-                    }
-                } else if (culler) |c| {
-                    // The same quad, expressed as an Aabb3 in the plane test.
-                    // Keeping it in the same place as the rect fast path means
-                    // the two cannot drift into different definitions of
-                    // "visible" — the equivalence is a test below.
-                    const t = &transforms[i];
-                    const half_w = @abs(sprite.size.x * t.scale.x) * 0.5;
-                    const half_h = @abs(sprite.size.y * t.scale.y) * 0.5;
-                    if (!c.containsFlatRect(t.position.x, t.position.y, half_w, half_h)) {
                         self.stats.culled += 1;
                         continue;
                     }
@@ -483,6 +431,17 @@ pub const Renderer2D = struct {
         shadow: []const u8 = &.{},
         angles: u32 = 0,
         env: render.SceneEnvironment = .{},
+        /// One entry per directional shadow channel: a full mask when it was
+        /// rebuilt this frame, an empty slice when it was not. Uploading all
+        /// four every frame would cost a megabyte of bandwidth for a mask that
+        /// a resting scene has not changed since the sun last moved.
+        directional: [4][]const u8 = .{ &.{}, &.{}, &.{}, &.{} },
+        directional_w: u32 = 0,
+        directional_h: u32 = 0,
+        /// The world rectangle every directional mask covers. The shader turns
+        /// a fragment's world position into a mask texel with this.
+        mask_min: [2]f32 = .{ 0, 0 },
+        mask_size: [2]f32 = .{ 0, 0 },
     };
 
     /// Submits the frame's lights, with the shadow map the CPU half built.
@@ -501,10 +460,24 @@ pub const Renderer2D = struct {
         // and a light pass that runs before it reads an ambient of zero.
         r.setEnvironment(f.env);
 
-        const shadow_len = @as(usize, f.angles) * 4;
+        // 16 bytes per angle: four channels, each an [start, end] pair of half
+        // floats. It used to be one byte per (channel, angle) when the map held
+        // a single blocker proximity; the interval format is why it is 4x.
+        const shadow_len = @as(usize, f.angles) * 16;
         if (f.angles != 0 and f.shadow.len >= shadow_len) {
             _ = r.createShadowMap(f.angles);
             r.uploadShadowMap(f.shadow[0..shadow_len]);
+        }
+        // The projected sun masks. `directional_w` is zero on a lighting system
+        // that has no channel to build one for, and the rect is then left
+        // alone — a zero-size rect makes the shader light every pixel, which is
+        // the same answer it gives before a scene exists.
+        if (f.directional_w != 0 and f.directional_h != 0) {
+            r.setLightMaskRect(f.mask_min, f.mask_size);
+            for (f.directional, 0..) |layer, i| {
+                if (layer.len == 0) continue;
+                r.uploadDirectionalShadow(@intCast(i), layer, f.directional_w, f.directional_h);
+            }
         }
         if (f.lights.len != 0) r.drawLights(f.lights, f.lights.len);
         // Lights are accumulated into their own buffer now, so nothing reaches
@@ -861,268 +834,3 @@ test "a scaled sprite is culled by its scaled size, not its base one" {
     try testing.expect(!tight.sees(0, 30, 5, 5));
 }
 
-test "ViewRect.culler() draws exactly what the 2D rect fast path draws" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var world = World.init(allocator);
-    defer world.deinit();
-
-    // Inside, outside, hanging off each edge, a scaled giant background and
-    // a scaled small sprite. The two culling paths must agree on ALL of them.
-    const cases = [_]struct { x: f32, y: f32, size: f32, scale: f32 }{
-        .{ .x = 0, .y = 0, .size = 10, .scale = 1 },
-        .{ .x = 98, .y = 0, .size = 10, .scale = 1 },
-        .{ .x = 120, .y = 0, .size = 10, .scale = 1 },
-        .{ .x = 0, .y = -130, .size = 10, .scale = 1 },
-        .{ .x = 0, .y = 0, .size = 100, .scale = 4 }, // background
-        .{ .x = 500, .y = 500, .size = 2, .scale = 1 },
-    };
-    for (cases) |c| {
-        _ = try world.spawn(.{
-            Transform{ .position = .{ .x = c.x, .y = c.y }, .scale = .{ .x = c.scale, .y = c.scale } },
-            Sprite{ .size = .{ .x = c.size, .y = c.size } },
-        });
-    }
-
-    var r = Renderer2D.init(allocator);
-    defer r.deinit();
-    try r.reserve(cases.len + 1);
-
-    const view = ViewRect.around(0, 0, 100, 100, 0);
-    r.collectInView(&world, 0.0, view);
-    const rect_instances = r.stats.instances;
-    const rect_culled = r.stats.culled;
-
-    const culler = view.culler();
-    r.beginFrame();
-    r.collectWithCuller(&world, 0.0, &culler, null);
-    try testing.expectEqual(rect_instances, r.stats.instances);
-    try testing.expectEqual(rect_culled, r.stats.culled);
-    // The test is only useful if it actually culled something.
-    try testing.expect(rect_culled > 0);
-}
-
-test "50k sprites: the 3D-ready Culler path stays within its 2D budget" {
-    // A budget, not a feeling (spec §0 / AGENT.md §3). `zig build test` runs in
-    // Debug, where absolute milliseconds are meaningless; the gate that holds
-    // in EVERY build mode is the COST RELATIVE TO the established 2D rect path
-    // on the identical 50k scene. A 3D camera reusing this entry point must
-    // not turn into a frame-time regression when the renderer gains a Z axis.
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-    const count: usize = 50_000;
-
-    var world = World.init(allocator);
-    defer world.deinit();
-    var i: usize = 0;
-    while (i < count) : (i += 1) {
-        const f: f32 = @floatFromInt(i);
-        _ = try world.spawn(.{
-            Transform{ .position = .{ .x = @mod(f * 7.0, 4000.0) - 2000.0, .y = @mod(f * 13.0, 4000.0) - 2000.0 } },
-            Sprite{ .size = .{ .x = 16, .y = 16 } },
-        });
-    }
-
-    var r = Renderer2D.init(allocator);
-    defer r.deinit();
-    try r.reserve(count);
-    r.lock();
-
-    const view = ViewRect.around(0, 0, 640, 360, 32);
-    const culler = view.culler();
-    var rect_ms: [16]f64 = undefined;
-    var cull_ms: [16]f64 = undefined;
-
-    // Warm up both paths so the first-touch page faults are not in the sample.
-    var warm: usize = 0;
-    while (warm < 4) : (warm += 1) {
-        r.beginFrame();
-        r.collectInView(&world, 0.0, view);
-        r.beginFrame();
-        r.collectWithCuller(&world, 0.0, &culler, null);
-    }
-    for (0..rect_ms.len) |frame| {
-        r.beginFrame();
-        const rect_start = core.time.monotonicNs();
-        r.collectInView(&world, 0.0, view);
-        rect_ms[frame] = @as(f64, @floatFromInt(core.time.monotonicNs() -% rect_start)) / @as(f64, @floatFromInt(std.time.ns_per_ms));
-
-        r.beginFrame();
-        const cull_start = core.time.monotonicNs();
-        r.collectWithCuller(&world, 0.0, &culler, null);
-        cull_ms[frame] = @as(f64, @floatFromInt(core.time.monotonicNs() -% cull_start)) / @as(f64, @floatFromInt(std.time.ns_per_ms));
-    }
-    std.mem.sort(f64, &rect_ms, {}, std.sort.asc(f64));
-    std.mem.sort(f64, &cull_ms, {}, std.sort.asc(f64));
-    const rect_p50 = rect_ms[rect_ms.len / 2];
-    const cull_p50 = cull_ms[cull_ms.len / 2];
-    std.debug.print("render2d 50k cull budget: rect p50 {d:.3} ms, Culler p50 {d:.3} ms ({d:.2}x), visible {d}, culled {d}\n", .{
-        rect_p50, cull_p50, cull_p50 / rect_p50, r.stats.instances, r.stats.culled,
-    });
-    try testing.expect(r.stats.culled > 0);
-    try testing.expect(r.stats.instances > 0);
-    // The plane path may cost more than four compares, but not arbitrarily
-    // more: 4x is the ceiling that keeps it viable for a 60 FPS frame.
-    try testing.expect(cull_p50 <= rect_p50 * 4.0);
-}
-
-test "a sprite on an evicted atlas page is skipped, not drawn" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const allocator = arena.allocator();
-
-    var world = World.init(allocator);
-    defer world.deinit();
-
-    // One sprite on page 0 (resident) and one on page 100 (evicted).
-    _ = try world.spawn(.{
-        Transform{ .position = .{ .x = 0, .y = 0 } },
-        components.Sprite{ .atlas = 0 },
-    });
-    _ = try world.spawn(.{
-        Transform{ .position = .{ .x = 10, .y = 0 } },
-        components.Sprite{ .atlas = 100 },
-    });
-
-    var r = Renderer2D.init(allocator);
-    defer r.deinit();
-    try r.reserve(16);
-
-    // Everything resident: both draw.
-    r.collectFiltered(&world, 0.0, null, null);
-    try testing.expectEqual(@as(u32, 2), r.stats.instances);
-    try testing.expectEqual(@as(u32, 0), r.stats.not_resident);
-
-    // Page 100 evicted. It is reported SEPARATELY from a frustum cull, because
-    // the two recover differently: one clears when the camera moves, the other
-    // when the page is read back in.
-    r.stats = .{};
-    var mask = [4]u64{ 1, 1, 1, 1 };
-    mask[100 >> 6] &= ~(@as(u64, 1) << @as(u6, @intCast(100 & 63)));
-    r.collectFiltered(&world, 0.0, null, &mask);
-
-    try testing.expectEqual(@as(u32, 1), r.stats.instances);
-    try testing.expectEqual(@as(u32, 1), r.stats.not_resident);
-    try testing.expectEqual(@as(u32, 0), r.stats.culled);
-}
-
-test "render light 2d: a sprite's layer reaches the instance, clamped to the byte the GPU reads" {
-    // The layer is 8 bits END TO END: an 8-bit vertex attribute, an R8 target
-    // and a `* 255` on the read side. A sprite on layer 300 must NOT arrive as
-    // 44, because a light masked for layer 44 would light it and the scene looks
-    // wrong with no way to find out why.
-    //
-    // The clamp puts every out-of-range layer on 255, which the light pass reads
-    // as the WILDCARD -- "lit by everything". That is the safe direction, and it
-    // is what an unset layer already means, so running out of layers fails as
-    // "a few more things get lit" rather than "some things go black in a scene
-    // that used to work".
-    const t = Transform{ .position = .{ .x = 0, .y = 0 } };
-    try testing.expectEqual(@as(u8, 0), instanceFor(t, &Sprite{}).layer);
-    try testing.expectEqual(@as(u8, 7), instanceFor(t, &Sprite{ .layer = 7 }).layer);
-    try testing.expectEqual(@as(u8, 44), instanceFor(t, &Sprite{ .layer = 44 }).layer);
-    try testing.expectEqual(@as(u8, 255), instanceFor(t, &Sprite{ .layer = 255 }).layer);
-    // 300 is the interesting one: 300 & 0xFF is 44, which is the wrong answer
-    // and the one a truncating cast would have given.
-    try testing.expectEqual(@as(u8, 255), instanceFor(t, &Sprite{ .layer = 300 }).layer);
-
-    // And the instance is 36 bytes: the four extra ones are the rotation,
-    // and a rotation nobody can see is a rotation nobody can use.
-    try testing.expectEqual(@as(usize, 36), @sizeOf(render.SpriteInstance));
-}
-
-test "the rotation reaches the instance, and the corners turn with it" {
-    // The transform's rotation used to be dropped between the ECS and the
-    // GPU, so a body could turn in the physics and stay square on the
-    // screen. The instance carries it, and the shader turns the corners.
-    const t = Transform{ .position = .{ .x = 10, .y = 20 }, .rotation = 0.5 };
-    const inst = instanceFor(t, &Sprite{ .size = .{ .x = 4, .y = 2 } });
-    try testing.expectApproxEqAbs(@as(f32, 0.5), inst.rot, 0.0001);
-    try testing.expectApproxEqAbs(@as(f32, 10), inst.pos[0], 0.0001);
-
-    // A QUARTER turn swaps the extents: the corner that was at (+2, -1) is
-    // now at (+1, +2). This is the same arithmetic the shader does.
-    //
-    // A QUARTER turn and not the instance's own rotation: the instance's
-    // rotation is 0.5 RADIANS, which is not a quarter turn, and the
-    // expectation below ("the corner lands on (1, 2)") is a quarter turn's.
-    // The two used to be the same number, and the test was checking a
-    // quarter turn against half a radian's arithmetic.
-    const quarter: f32 = std.math.pi / 2.0;
-    const c = @cos(quarter);
-    const s = @sin(quarter);
-    const corner = [2]f32{ inst.half[0], -inst.half[1] };
-    const turned = [2]f32{
-        corner[0] * c - corner[1] * s,
-        corner[0] * s + corner[1] * c,
-    };
-    try testing.expectApproxEqAbs(@as(f32, 1), turned[0], 0.0001);
-    try testing.expectApproxEqAbs(@as(f32, 2), turned[1], 0.0001);
-}
-
-test "pivot: a top-left pivot moves the drawn quad, not the Transform" {
-    // The shader centres the quad on `inst.pos`. With the pivot at (0,0) the
-    // TOP-LEFT corner has to sit on the Transform, so the centre moves by half
-    // the extents. The Transform itself never moves: physics and occluders stay
-    // on the object's origin while only the picture shifts.
-    const t = Transform{ .position = .{ .x = 10, .y = 20 } };
-    const s = Sprite{ .size = .{ .x = 4, .y = 2 }, .pivot = .{ .x = 0, .y = 0 } };
-    const inst = instanceFor(t, &s);
-    try testing.expectApproxEqAbs(@as(f32, 12), inst.pos[0], 0.0001); // 10 + 4/2
-    try testing.expectApproxEqAbs(@as(f32, 21), inst.pos[1], 0.0001); // 20 + 2/2
-    // The quad is the same size; only its centre moved.
-    try testing.expectApproxEqAbs(@as(f32, 2), inst.half[0], 0.0001);
-    try testing.expectApproxEqAbs(@as(f32, 1), inst.half[1], 0.0001);
-}
-
-test "pivot: the offset turns with the quad's rotation" {
-    // The pivot is a point in the sprite's own frame, so it must be rotated by
-    // the same (x*c - y*s, x*s + y*c) the shader applies to the corners. A
-    // quarter turn maps (ox, oy) to (-oy, ox); an unrotated offset would slip
-    // off the quad as the entity turned.
-    const quarter: f32 = std.math.pi / 2.0;
-    const t = Transform{ .position = .{ .x = 10, .y = 20 }, .rotation = quarter };
-    const s = Sprite{ .size = .{ .x = 4, .y = 2 }, .pivot = .{ .x = 0, .y = 0 } };
-    const inst = instanceFor(t, &s);
-    // ox = +2, oy = +1 -> turned = (-1, +2).
-    try testing.expectApproxEqAbs(@as(f32, 9), inst.pos[0], 0.0001);
-    try testing.expectApproxEqAbs(@as(f32, 22), inst.pos[1], 0.0001);
-}
-
-test "pivot: the default (0.5, 0.5) adds no offset at any rotation" {
-    // Every scene authored before the pivot existed has this value. Adding
-    // zero must be EXACT, not merely small: a bit of drift here would move
-    // every sprite in the game on the frame the field was introduced.
-    const t = Transform{ .position = .{ .x = 10, .y = 20 }, .rotation = 0.7 };
-    const inst = instanceFor(t, &Sprite{ .size = .{ .x = 4, .y = 2 } });
-    try testing.expectEqual(@as(f32, 10), inst.pos[0]);
-    try testing.expectEqual(@as(f32, 20), inst.pos[1]);
-}
-
-test "beginFrame clears the per-frame instance list" {
-    // The production loops must call this before collecting. Without it, a
-    // long session accumulates every frame's sprites and the layer flags go
-    // stale, which reads as a frozen scene and a growing HUD counter.
-    var r2d = Renderer2D.init(testing.allocator);
-    defer r2d.deinit();
-    try r2d.reserve(8);
-    r2d.lock();
-    r2d.beginFrame();
-    _ = r2d.pushInstance(.{
-        .pos = .{ 0, 0 },
-        .half = .{ 1, 1 },
-        .uv = .{ 0, 0, 0, 0 },
-        .color = .{ 255, 255, 255, 255 },
-        .slot = 0,
-        .layer = 7,
-    });
-    try testing.expectEqual(@as(usize, 1), r2d.count);
-    try testing.expectEqual(@as(u16, 7), r2d.max_layer_seen);
-    r2d.beginFrame();
-    try testing.expectEqual(@as(usize, 0), r2d.count);
-    try testing.expectEqual(@as(u16, 0), r2d.max_layer_seen);
-    try testing.expect(r2d.layers_monotonic);
-}

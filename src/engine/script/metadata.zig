@@ -39,8 +39,6 @@ pub const Kind = enum {
     string,
     boolean,
     vec2,
-    /// A three-component vector table (`x`, `y`, `z`) from the parked 3D math layer.
-    vec3,
     rect2,
     /// A Lua table. Present because `physics.stats()` returns one, and a stub
     /// that said `any` for it would tell an editor nothing about the shape it
@@ -56,7 +54,6 @@ pub const Kind = enum {
             .string => "string",
             .boolean => "boolean",
             .vec2 => "Vec2",
-            .vec3 => "Vec3",
             .rect2 => "Rect2",
             .table => "table",
             .actor => "Actor",
@@ -172,6 +169,36 @@ pub const bindings = [_]Binding{
         .example =
         \\-- move right by 5 units this frame
         \\actor.translate(self, 5, 0)
+        ,
+    },
+    .{
+        .name = "actor.get_velocity",
+        .module = "actor",
+        .signature = "actor.get_velocity(self) -> number, number",
+        .summary = "Linear velocity from the Velocity component (vx, vy). Not the physics body velocity.",
+        .params = &.{.{ .name = "self", .kind = .actor }},
+        .returns = &.{
+            .{ .kind = .number, .doc = "vx in world units per second" },
+            .{ .kind = .number, .doc = "vy in world units per second" },
+        },
+        .example =
+        \\local vx, vy = actor.get_velocity(self)
+        \\if vx > 0 then log.info("moving right") end
+        ,
+    },
+    .{
+        .name = "actor.set_velocity",
+        .module = "actor",
+        .signature = "actor.set_velocity(self, vx, vy)",
+        .summary = "Sets the Velocity component linear velocity (vx, vy). Safe in parallel Lua workers (command-buffered).",
+        .params = &.{
+            .{ .name = "self", .kind = .actor },
+            .{ .name = "vx", .kind = .number },
+            .{ .name = "vy", .kind = .number },
+        },
+        .returns = &.{},
+        .example =
+        \\actor.set_velocity(self, 120, 0)
         ,
     },
     .{
@@ -3065,11 +3092,12 @@ pub const bindings = [_]Binding{
     .{
         .name = "sprite.set_image",
         .module = "sprite",
-        .signature = "sprite.set_image(self, path)",
-        .summary = "Loads an image, packs it into the shared atlas, and sets the sprite's texture slot and UV. The path is relative to the project root. It is a LOAD-TIME call: it reads a file and packs pixels, so it does not belong in a frame loop.",
+        .signature = "sprite.set_image(self, path, roughness?)",
+        .summary = "Loads an image, packs it into the shared atlas, and sets the sprite's texture slot and UV. If an image named `<path>.normal` exists beside it (hero.png -> hero.normal.png) it is packed as the atlas page's normal map, giving every sprite drawn from that page relief and, with lighting.specular on, a highlight. The path is relative to the project root. It is a LOAD-TIME call: it reads a file and packs pixels, so it does not belong in a frame loop.",
         .params = &.{
             .{ .name = "self", .kind = .actor },
             .{ .name = "path", .kind = .string, .doc = "the image path, relative to the project root" },
+            .{ .name = "roughness", .kind = .number, .default = "0.4", .doc = "the atlas page's material roughness, 0 (mirror) to 1 (matte). Width of the specular highlight, not its strength." },
         },
         .returns = &.{},
         .example =
@@ -3113,6 +3141,27 @@ pub const bindings = [_]Binding{
         ,
     },
     .{
+        .name = "ember.batch_move",
+        .module = "ember",
+        .signature = "ember.batch_move(bits, xs, ys) -> integer",
+        .summary = "Native fast path: writes N actor positions in ONE engine call. `bits` comes from `actor.entity_bits`; xs/ys are parallel number arrays. Non-finite values and dead handles are skipped. Capped at 4096 entries per call. Returns how many were written.",
+        .params = &.{
+            .{ .name = "bits", .kind = .table, .doc = "array of entity handles (actor.entity_bits)" },
+            .{ .name = "xs", .kind = .table, .doc = "array of world x positions" },
+            .{ .name = "ys", .kind = .table, .doc = "array of world y positions" },
+        },
+        .returns = &.{.{ .kind = .integer, .doc = "actors written" }},
+        .example =
+        \\local bits, xs, ys = {}, {}, {}
+        \\for actors do |a|
+        \\  bits[#bits + 1] = actor.entity_bits(a)
+        \\  xs[#xs + 1] = a.x
+        \\  ys[#ys + 1] = a.y
+        \\end
+        \\local n = ember.batch_move(bits, xs, ys)
+        ,
+    },
+    .{
         .name = "actor.spawn",
         .module = "actor",
         .signature = "actor.spawn(x, y, opts?) -> actor",
@@ -3127,49 +3176,6 @@ pub const bindings = [_]Binding{
         },
         .example =
         \\local coin = actor.spawn(100, 200, { name = "coin", script = 2 })
-        ,
-    },
-    .{
-        .name = "actor.spawn3d",
-        .module = "actor",
-        .signature = "actor.spawn3d(x, y, z, opts?) -> actor",
-        .summary = "Creates an actor with a registered Transform3D at (x, y, z). `opts.camera` also attaches a Camera3D; `opts.name` and `opts.script` work as in `actor.spawn`. The component sets are reserved at boot so the frame never allocates.",
-        .params = &.{
-            .{ .name = "x", .kind = .number, .doc = "world x" },
-            .{ .name = "y", .kind = .number, .doc = "world y" },
-            .{ .name = "z", .kind = .number, .doc = "world z" },
-            .{ .name = "opts", .kind = .table, .doc = "optional: name, camera, script" },
-        },
-        .returns = &.{.{ .kind = .actor, .doc = "the new actor" }},
-        .example =
-        \\local node = actor.spawn3d(10, 20, 30, { name = "camera3d", camera = true })
-        \\local x, y, z = actor.get_position3d(node)
-        ,
-    },
-    .{
-        .name = "actor.set_velocity3d",
-        .module = "actor",
-        .signature = "actor.set_velocity3d(self, x, y, z)",
-        .summary = "Sets the linear velocity of an actor with a registered Motion3D. The 3D physics system integrates it each fixed tick and resolves collisions.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "x", .kind = .number }, .{ .name = "y", .kind = .number }, .{ .name = "z", .kind = .number },
-        },
-        .example =
-        \\self:set_velocity3d(3, 0, 0)
-        ,
-    },
-    .{
-        .name = "actor.get_velocity3d",
-        .module = "actor",
-        .signature = "actor.get_velocity3d(self) -> number, number, number",
-        .summary = "Reads the live linear velocity of a Motion3D actor (after gravity and collision response).",
-        .params = &.{.{ .name = "self", .kind = .actor }},
-        .returns = &.{
-            .{ .kind = .number, .doc = "x" }, .{ .kind = .number, .doc = "y" }, .{ .kind = .number, .doc = "z" },
-        },
-        .example =
-        \\local vx, vy, vz = self:get_velocity3d()
         ,
     },
     .{
@@ -4533,61 +4539,6 @@ pub const bindings = [_]Binding{
     },
 
     // ── actor: the registered 3D components ────────────────────────────────
-    .{
-        .name = "actor.get_position3d",
-        .module = "actor",
-        .signature = "actor.get_position3d(self) -> number, number, number",
-        .summary = "World-space x, y, z of this actor's registered Transform3D; zero triple when it has none.",
-        .params = &.{.{ .name = "self", .kind = .actor }},
-        .returns = &.{
-            .{ .kind = .number, .doc = "x" }, .{ .kind = .number, .doc = "y" }, .{ .kind = .number, .doc = "z" },
-        },
-        .example =
-        \\local x, y, z = self:get_position3d()
-        ,
-    },
-    .{
-        .name = "actor.set_position3d",
-        .module = "actor",
-        .signature = "actor.set_position3d(self, x, y, z)",
-        .summary = "Writes x, y, z into this actor's Transform3D. No-op when the component is absent.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "x", .kind = .number }, .{ .name = "y", .kind = .number }, .{ .name = "z", .kind = .number },
-        },
-        .example =
-        \\self:set_position3d(10, 20, 30)
-        ,
-    },
-    .{
-        .name = "actor.get_camera3d",
-        .module = "actor",
-        .signature = "actor.get_camera3d(self) -> number, number, number, number",
-        .summary = "Reads fov, aspect, near and far from this actor's registered Camera3D.",
-        .params = &.{.{ .name = "self", .kind = .actor }},
-        .returns = &.{
-            .{ .kind = .number, .doc = "fov_y" }, .{ .kind = .number, .doc = "aspect" },
-            .{ .kind = .number, .doc = "near" }, .{ .kind = .number, .doc = "far" },
-        },
-        .example =
-        \\local fov, aspect, near, far = self:get_camera3d()
-        ,
-    },
-    .{
-        .name = "actor.set_camera3d",
-        .module = "actor",
-        .signature = "actor.set_camera3d(self, fov_y, aspect, near, far)",
-        .summary = "Configures this actor's Camera3D as a perspective lens. No-op when the component is absent.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "fov_y", .kind = .number }, .{ .name = "aspect", .kind = .number },
-            .{ .name = "near", .kind = .number }, .{ .name = "far", .kind = .number },
-        },
-        .example =
-        \\self:set_camera3d(1.2, 16 / 9, 0.1, 500)
-        ,
-    },
-
     // ── vec2: the spatial set ──────────────────────────────────────────────
     .{
         .name = "vec2.new",
@@ -4933,143 +4884,6 @@ pub const bindings = [_]Binding{
         .returns = &.{.{ .kind = .vec2, .doc = "the closest point on the segment" }},
         .example =
         \\local foot = vec2.closest_point_on_segment(player, ledge_a, ledge_b)
-        ,
-    },
-
-    // ── vec3: the 3D-ready spatial set (core.math3d, no engine 3D yet) ──────
-    // Numeric arguments, not tables, in the hot path: the same zero-allocation
-    // contract `vec2.*` has, with a third component for future 3D gameplay.
-    .{
-        .name = "vec3.new",
-        .module = "vec3",
-        .signature = "vec3.new(x, y, z) -> Vec3",
-        .summary = "Builds a vector table with x, y and z. Allocates: keep it in state, not in a hot loop.",
-        .params = &.{
-            .{ .name = "x", .kind = .number, .default = "0" },
-            .{ .name = "y", .kind = .number, .default = "0" },
-            .{ .name = "z", .kind = .number, .default = "0" },
-        },
-        .returns = &.{.{ .kind = .vec3, .doc = "a table with `x`, `y` and `z` fields" }},
-        .example =
-        \\local offset = vec3.new(0, 1, -2)
-        \\self.spawn_offset = offset
-        ,
-    },
-    .{
-        .name = "vec3.length",
-        .module = "vec3",
-        .signature = "vec3.length(x, y, z) -> number",
-        .summary = "Euclidean length of a 3D vector; the zero vector has length 0.",
-        .params = &.{
-            .{ .name = "x", .kind = .number },
-            .{ .name = "y", .kind = .number },
-            .{ .name = "z", .kind = .number },
-        },
-        .returns = &.{.{ .kind = .number, .doc = "length in world units" }},
-        .example =
-        \\local speed = vec3.length(vx, vy, vz)
-        ,
-    },
-    .{
-        .name = "vec3.normalized",
-        .module = "vec3",
-        .signature = "vec3.normalized(x, y, z) -> number, number, number",
-        .summary = "Unit vector. A zero vector maps to zero, never to NaN.",
-        .params = &.{
-            .{ .name = "x", .kind = .number },
-            .{ .name = "y", .kind = .number },
-            .{ .name = "z", .kind = .number },
-        },
-        .returns = &.{
-            .{ .kind = .number, .doc = "x" },
-            .{ .kind = .number, .doc = "y" },
-            .{ .kind = .number, .doc = "z" },
-        },
-        .example =
-        \\local nx, ny, nz = vec3.normalized(vx, vy, vz)
-        ,
-    },
-    .{
-        .name = "vec3.dot",
-        .module = "vec3",
-        .signature = "vec3.dot(ax, ay, az, bx, by, bz) -> number",
-        .summary = "Dot product of two 3D vectors.",
-        .params = &.{
-            .{ .name = "ax", .kind = .number }, .{ .name = "ay", .kind = .number }, .{ .name = "az", .kind = .number },
-            .{ .name = "bx", .kind = .number }, .{ .name = "by", .kind = .number }, .{ .name = "bz", .kind = .number },
-        },
-        .returns = &.{.{ .kind = .number, .doc = "the scalar dot product" }},
-        .example =
-        \\local facing = vec3.dot(fx, fy, fz, tx, ty, tz)
-        ,
-    },
-    .{
-        .name = "vec3.cross",
-        .module = "vec3",
-        .signature = "vec3.cross(ax, ay, az, bx, by, bz) -> number, number, number",
-        .summary = "Right-handed 3D cross product (perpendicular to both inputs).",
-        .params = &.{
-            .{ .name = "ax", .kind = .number }, .{ .name = "ay", .kind = .number }, .{ .name = "az", .kind = .number },
-            .{ .name = "bx", .kind = .number }, .{ .name = "by", .kind = .number }, .{ .name = "bz", .kind = .number },
-        },
-        .returns = &.{
-            .{ .kind = .number, .doc = "x" },
-            .{ .kind = .number, .doc = "y" },
-            .{ .kind = .number, .doc = "z" },
-        },
-        .example =
-        \\local nx, ny, nz = vec3.cross(1, 0, 0, 0, 1, 0)
-        ,
-    },
-    .{
-        .name = "vec3.distance",
-        .module = "vec3",
-        .signature = "vec3.distance(ax, ay, az, bx, by, bz) -> number",
-        .summary = "Distance between two 3D points.",
-        .params = &.{
-            .{ .name = "ax", .kind = .number }, .{ .name = "ay", .kind = .number }, .{ .name = "az", .kind = .number },
-            .{ .name = "bx", .kind = .number }, .{ .name = "by", .kind = .number }, .{ .name = "bz", .kind = .number },
-        },
-        .returns = &.{.{ .kind = .number, .doc = "distance" }},
-        .example =
-        \\if vec3.distance(px, py, pz, tx, ty, tz) < 2 then self.alive = false end
-        ,
-    },
-    .{
-        .name = "vec3.direction",
-        .module = "vec3",
-        .signature = "vec3.direction(ax, ay, az, bx, by, bz) -> number, number, number",
-        .summary = "Unit vector from point a to point b; coincident points give zero.",
-        .params = &.{
-            .{ .name = "ax", .kind = .number }, .{ .name = "ay", .kind = .number }, .{ .name = "az", .kind = .number },
-            .{ .name = "bx", .kind = .number }, .{ .name = "by", .kind = .number }, .{ .name = "bz", .kind = .number },
-        },
-        .returns = &.{
-            .{ .kind = .number, .doc = "x" },
-            .{ .kind = .number, .doc = "y" },
-            .{ .kind = .number, .doc = "z" },
-        },
-        .example =
-        \\local dx, dy, dz = vec3.direction(self.x, self.y, self.z, tx, ty, tz)
-        ,
-    },
-    .{
-        .name = "vec3.lerp",
-        .module = "vec3",
-        .signature = "vec3.lerp(ax, ay, az, bx, by, bz, t) -> number, number, number",
-        .summary = "Linear interpolation between two 3D points.",
-        .params = &.{
-            .{ .name = "ax", .kind = .number }, .{ .name = "ay", .kind = .number }, .{ .name = "az", .kind = .number },
-            .{ .name = "bx", .kind = .number }, .{ .name = "by", .kind = .number }, .{ .name = "bz", .kind = .number },
-            .{ .name = "t", .kind = .number, .doc = "0 = a, 1 = b" },
-        },
-        .returns = &.{
-            .{ .kind = .number, .doc = "x" },
-            .{ .kind = .number, .doc = "y" },
-            .{ .kind = .number, .doc = "z" },
-        },
-        .example =
-        \\local x, y, z = vec3.lerp(from.x, from.y, from.z, to.x, to.y, to.z, self.t)
         ,
     },
 

@@ -114,6 +114,13 @@ fn streamOpen(path: []const u8, out: *audio.StreamInfo) audio.StreamError!?*anyo
     return c;
 }
 
+fn streamOpenMemory(bytes: []const u8, out: *audio.StreamInfo) audio.StreamError!?*anyopaque {
+    const c = std.heap.c_allocator.create(StreamCtx) catch return error.OutOfMemory;
+    c.* = .{ .frames = @intCast(@min(bytes.len, std.math.maxInt(u32))), .channels = 1, .rate = tone_rate };
+    out.* = .{ .frames = c.frames, .channels = c.channels, .sample_rate = c.rate };
+    return c;
+}
+
 fn streamRead(handle: ?*anyopaque, out: [*]f32, frames: u32) u32 {
     const c: *StreamCtx = @ptrCast(@alignCast(handle.?));
     if (c.cursor >= c.frames) return 0;
@@ -157,6 +164,28 @@ fn decode(allocator: std.mem.Allocator, path: []const u8, out: *audio.Pcm) audio
     };
 }
 
+/// The memory twin: the null backend has no real format, so the tone's length
+/// is the bytes it was handed (capped). A test can tell which path ran by the
+/// frame count.
+fn decodeMemory(allocator: std.mem.Allocator, bytes: []const u8, out: *audio.Pcm) audio.DecodeError!void {
+    const frames: u32 = @intCast(@min(bytes.len, 64));
+    if (frames == 0) {
+        out.* = .{};
+        return;
+    }
+    const samples = allocator.alloc(f32, frames) catch return error.OutOfMemory;
+    const step = 2.0 * std.math.pi * tone_hz / @as(f32, @floatFromInt(tone_rate));
+    for (samples, 0..) |*sample, i| {
+        sample.* = 0.5 * @sin(step * @as(f32, @floatFromInt(i)));
+    }
+    out.* = .{
+        .frames = frames,
+        .channels = 1,
+        .sample_rate = tone_rate,
+        .samples = samples,
+    };
+}
+
 pub const vtable = audio.VTable{
     .createDevice = createDevice,
     .destroyDevice = destroyDevice,
@@ -164,7 +193,9 @@ pub const vtable = audio.VTable{
     .stopDevice = stopDevice,
     .stats = stats,
     .decode = decode,
+    .decodeMemory = decodeMemory,
     .streamOpen = streamOpen,
+    .streamOpenMemory = streamOpenMemory,
     .streamRead = streamRead,
     .streamSeek = streamSeek,
     .streamClose = streamClose,

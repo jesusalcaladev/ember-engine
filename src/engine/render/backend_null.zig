@@ -28,6 +28,12 @@ pub const Backend = struct {
     /// cache Dawn does, so a headless run can prove "created once" without a GPU.
     shadow_map_creations: u64 = 0,
     shadow_map_angles: u32 = 0,
+    /// M7: projected sun-mask layers uploaded, and the world rectangle last
+    /// published to the light shader. Counted so a headless test can prove the
+    /// parallel shadow mask reached the backend rather than only that the CPU
+    /// built it.
+    directional_uploads: u64 = 0,
+    light_mask_rect: [4]f32 = .{ 0, 0, 0, 0 },
     /// M7: the environment the scene published, and the last GI cascade it sent.
     /// Kept so a headless test can assert the scene asked for bounce rather than
     /// only that it drew some lights.
@@ -66,12 +72,13 @@ pub const Backend = struct {
         .setClearColor = setClearColor,
         .endScene = endScene,
         .drawSprites = drawSprites,
-        .drawMeshes3D = drawMeshes3D,
         .gpuParticlesSimulate = gpuParticlesSimulate,
         .gpuParticlesDraw = gpuParticlesDraw,
         .drawLights = drawLights,
         .createShadowMap = createShadowMap,
         .uploadShadowMap = uploadShadowMap,
+        .uploadDirectionalShadow = uploadDirectionalShadow,
+        .setLightMaskRect = setLightMaskRect,
         .setEnvironment = setEnvironment,
         .resolveLighting = resolveLighting,
         .createTexture = createTexture,
@@ -79,6 +86,8 @@ pub const Backend = struct {
         .createAtlasManager = createAtlasManager,
         .addImageToAtlas = addImageToAtlas,
         .uploadAtlas = uploadAtlas,
+        .setAtlasNormal = setAtlasNormal,
+        .setNormalInAtlas = setNormalInAtlas,
         .updateImageInAtlas = updateImageInAtlas,
         .refreshAtlas = refreshAtlas,
         .overlay = drawOverlay,
@@ -191,6 +200,23 @@ fn uploadShadowMap(ptr: *anyopaque, data: []const u8) void {
     self.shadow_upload_bytes += data.len;
 }
 
+/// M7: one projected sun-mask layer. Counted, so a headless run can tell a
+/// parallel shadow that reached the backend from one that only reached the CPU.
+fn uploadDirectionalShadow(ptr: *anyopaque, layer: u32, data: []const u8, w: u32, h: u32) void {
+    _ = layer;
+    _ = w;
+    _ = h;
+    const self: *Backend = @ptrCast(@alignCast(ptr));
+    if (data.len == 0) return;
+    self.directional_uploads += 1;
+    self.stats_data.upload_bytes += data.len;
+}
+
+fn setLightMaskRect(ptr: *anyopaque, min: [2]f32, size: [2]f32) void {
+    const self: *Backend = @ptrCast(@alignCast(ptr));
+    self.light_mask_rect = .{ min[0], min[1], size[0], size[1] };
+}
+
 /// Counts the upload instead of doing it. The null backend's whole job is to be
 /// measurable without a GPU, and "how many bytes of GI did the scene decide to
 /// send" is one of the numbers a frame budget is argued with — so it records it
@@ -279,25 +305,6 @@ fn drawSprites(ptr: *anyopaque, instances: []const render.SpriteInstance, count:
     /// account for the uploads a Dawn instanced draw would perform. One draw
     /// per batch, 36 vertices per box — the same accounting discipline as the
     /// sprite path, so the budget gate means the same thing here.
-    fn drawMeshes3D(ptr: *anyopaque, instances: []const render.Mesh3DInstance, count: usize) void {
-        const self: *Backend = @ptrCast(@alignCast(ptr));
-        const n = @min(count, instances.len);
-        if (n == 0) return;
-        for (instances[0..n]) |inst| {
-            for (inst.model) |v| {
-                if (!std.math.isFinite(v)) {
-                    self.mesh_nan_models += 1;
-                    break;
-                }
-            }
-        }
-        self.meshes_drawn += @intCast(n);
-        self.stats_data.draw_calls += 1;
-        self.stats_data.render_passes += 1;
-        self.stats_data.vertex_count += @intCast(n * 36);
-        self.stats_data.upload_bytes += n * @sizeOf(render.Mesh3DInstance);
-    }
-
     fn gpuParticlesSimulate(ptr: *anyopaque, dt: f32, params: []const u8, emitter_count: u32) void {
         _ = dt;
         _ = params;
@@ -358,6 +365,29 @@ fn drawSprites(ptr: *anyopaque, instances: []const render.SpriteInstance, count:
         _ = ptr;
         _ = atlas;
         return null;
+    }
+
+    /// Phase 2: nothing to bind on a backend with no textures. Answers false,
+    /// which is the same contract as the rest of this section: "a caller that
+    /// forgets to handle null fails here rather than only on a GPU machine".
+    fn setAtlasNormal(ptr: *anyopaque, texture: ?*anyopaque, width: u32, height: u32, pixels: []const u8) bool {
+        _ = ptr;
+        _ = texture;
+        _ = width;
+        _ = height;
+        _ = pixels;
+        return false;
+    }
+
+    fn setNormalInAtlas(ptr: *anyopaque, atlas: ?*anyopaque, path: []const u8, width: u32, height: u32, pixels: []const u8, roughness: f32) bool {
+        _ = ptr;
+        _ = atlas;
+        _ = path;
+        _ = width;
+        _ = height;
+        _ = pixels;
+        _ = roughness;
+        return false;
     }
 
     // ── M6: asset hot reload ────────────────────────────────────────────────

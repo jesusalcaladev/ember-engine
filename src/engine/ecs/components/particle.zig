@@ -77,6 +77,10 @@ pub const Space = enum(u8) {
 /// component over `max_stride`. Gradients are interpolated per channel in
 /// `render/particles.zig`, so the quantisation is the same one the output has.
 pub fn packColor(c: [4]f32) u32 {
+    // `clamp` on NaN returns NaN and `@intFromFloat(NaN)` is undefined. A
+    // script that computed a gradient from a NaN must get a colour, not UB.
+    if (!std.math.isFinite(c[0]) or !std.math.isFinite(c[1]) or
+        !std.math.isFinite(c[2]) or !std.math.isFinite(c[3])) return 0;
     const r: u32 = @intFromFloat(@min(255.0, @max(0.0, c[0] * 255.0 + 0.5)));
     const g: u32 = @intFromFloat(@min(255.0, @max(0.0, c[1] * 255.0 + 0.5)));
     const b: u32 = @intFromFloat(@min(255.0, @max(0.0, c[2] * 255.0 + 0.5)));
@@ -238,4 +242,11 @@ test "packed colours round-trip within the resolution the GPU reads" {
     // white at zero. A colour FADE, not a colour change.
     try testing.expectEqual([4]f32{ 1, 1, 1, 1 }, unpackColor((ParticleEmitter2D{}).color_start));
     try testing.expectEqual([4]f32{ 1, 1, 1, 0 }, unpackColor((ParticleEmitter2D{}) .color_end));
+}
+
+
+test "packing a non-finite colour is finite and deterministic" {
+    const raw = packColor(.{ std.math.nan(f32), 1, 0, 1 });
+    try std.testing.expectEqual(@as(u32, 0), raw);
+    try std.testing.expectEqual(@as(u32, 0xFF0000FF), packColor(.{ 1, 0, 0, 1 }));
 }

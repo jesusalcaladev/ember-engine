@@ -3,204 +3,424 @@
     <style>
 
       /* ── Ember editor chrome: one dark, measured theme ───────────────── */
+      /* ── Design tokens ───────────────────────────────────────────────────
+         One graphite palette, one accent, one radius. Every colour below is
+         one of these roles; a panel that needs a new shade adds it here first.
+
+         bg        #101216   input      #0d0f13   text       #e4e7eb
+         panel     #16191e   hover      #2a2f38   dim        #a1a8b2
+         header    #1c2026   active     #333944   faint      #6d747f
+         raised    #23272f   line       #262b33   accent     #3f8cff
+         sunken    #1a1d23   line-hover #4a5260   accent-lit #7db2ff
+         accent-soft #1d4b85  line-strong #333a45
+         selection #1e4a86   ok #4cb782  warn #d7a545  error #e2605f   */
       * { box-sizing: border-box; }
       body { width: 100vw; height: 100vh; margin: 0; padding: 0;
-             font-family: Inter; font-size: 14px; color: #d6d6d6;
+             font-family: Inter; font-size: 12px; color: #e4e7eb;
              background-color: transparent; pointer-events: none; }
       button { display: inline-block; font-family: Inter; font-size: 11px;
-               color: #d6d6d6; background-color: #212936; border-radius: 4px;
-               border-width: 1px; border-color: #454545;
-               padding: 4px 7px; margin: 0; }
-      button:hover { background-color: #454545; color: #ffffff; }
-      button.active { background-color: #2f8fff; color: #ffffff;
-                      border-color: #4aa3ff; }
-      button.icon { padding: 4px 8px; background-color: #1a202b; }
-      input { background-color: #101824; color: #d6d6d6; border-radius: 3px;
-              border-width: 1px; border-color: #3a3a3a;
-              padding: 1px 5px; font-family: Inter; font-size: 11px; width: 82px; }
-      input:focus { background-color: #17253a; border-color: #2f8fff; }
-      .muted { color: #8c9aad; }
-      .accent { color: #4aa3ff; }
+               color: #e4e7eb; background-color: #23272f; border-radius: 3px;
+               border-width: 1px; border-color: #333a45;
+               padding: 3px 8px; margin: 0; }
+      button:hover { background-color: #2a2f38; border-color: #4a5260;
+                     color: #ffffff; }
+      button:active { background-color: #333944; }
+      button:disabled { color: #6d747f; background-color: #1a1d23;
+                        border-color: #262b33; }
+      button:focus { border-color: #3f8cff; }
+      button.active { background-color: #1d4b85; color: #ffffff;
+                      border-color: #3f8cff; }
+      button.icon { padding: 3px 7px; background-color: transparent;
+                    border-color: transparent; }
+      button.icon:hover { background-color: #2a2f38; border-color: #333a45; }
+      input { background-color: #0d0f13; color: #e4e7eb; border-radius: 3px;
+              border-width: 1px; border-color: #333a45;
+              padding: 1px 6px; font-family: Inter; font-size: 11px; width: 82px; }
+      input:hover { border-color: #4a5260; }
+      input:focus { background-color: #12151a; border-color: #3f8cff; }
+      .muted { color: #a1a8b2; }
+      .accent { color: #7db2ff; }
 
       .menu-bar { display: block; position: absolute; left: 0; top: 0;
-                  width: 100%; height: 32px; background-color: #121212;
-                  border-bottom-width: 1px; border-bottom-color: #333333;
-                  padding: 6px 10px; pointer-events: auto; }
-      .brand { display: inline-block; color: #4aa3ff; font-size: 13px;
-               font-weight: bold; padding: 0 16px 0 4px; letter-spacing: 1.5px; }
-      .menu-button { background-color: transparent; padding: 3px 9px; }
-      .menu-button:hover { background-color: #2b3443; }
+                  width: 100%; height: 32px; background-color: #14171b;
+                  border-bottom-width: 1px; border-bottom-color: #262b33;
+                  padding: 5px 10px; pointer-events: auto; }
+      .brand { display: inline-block; color: #7db2ff; font-size: 12px;
+               font-weight: bold; padding: 0 16px 0 4px; letter-spacing: 2px; }
+      .menu-button { background-color: transparent; border-color: transparent;
+                     color: #a1a8b2; padding: 3px 9px; }
+      .menu-button:hover { background-color: #2a2f38; color: #ffffff; }
       .menu-spacer { display: inline-block; width: 12px; }
       .menu-fill { display: inline-block; }
       .dropdown { display: none; position: absolute; top: 29px; left: 60px;
-                  width: 208px; padding: 5px; background-color: #1b1b1b;
-                  border-radius: 5px; z-index: 20; pointer-events: auto; }
+                  width: 208px; padding: 4px; background-color: #1b1e24;
+                  border-width: 1px; border-color: #333a45;
+                  border-radius: 4px; z-index: 20; pointer-events: auto; }
       .dropdown-item { display: block; width: 100%; text-align: left;
-                       background-color: transparent; padding: 6px 10px;
-                       border-radius: 3px; color: #d6d6d6; }
-      .dropdown-item:hover { background-color: #454545; color: #ffffff; }
-      .dropdown-sep { display: block; height: 1px; background-color: #303a4b;
+                       background-color: transparent; border-color: transparent;
+                       padding: 4px 8px; border-radius: 3px; color: #e4e7eb; }
+      .dropdown-item:hover { background-color: #2a2f38; color: #ffffff; }
+      .dropdown-sep { display: block; height: 1px; background-color: #262b33;
                       margin: 4px 6px; }
 
       .toolbar { display: block; position: absolute; left: 0; top: 32px;
-                 width: 100%; height: 36px; background-color: #1b1b1b;
-                 border-bottom-width: 1px; border-bottom-color: #333333;
+                 width: 100%; height: 36px; background-color: #171a1f;
+                 border-bottom-width: 1px; border-bottom-color: #262b33;
                  padding: 5px 8px; pointer-events: auto; }
       .tool-group { display: inline-block; margin-right: 8px; }
-      .tool { background-color: #2a2a2a; padding: 4px 7px; margin-right: 2px; }
-      .tool.active { background-color: #1d4f8c; color: #ffffff; }
-      .play { background-color: #24543a; color: #d8f5e4; border-color: #2f704e; }
-      .play.active { background-color: #3f9c68; color: #ffffff; border-color: #64c88d; }
-      .stop { background-color: #6a3031; color: #ffeaea; border-color: #8f4142; }
+      .tool { background-color: transparent; border-color: transparent;
+              padding: 4px 7px; margin-right: 1px; color: #a1a8b2; }
+      .tool:hover { background-color: #2a2f38; border-color: transparent;
+                    color: #ffffff; }
+      .tool.active { background-color: #1d4b85; border-color: #3f8cff;
+                     color: #ffffff; }
+      .play { background-color: #1f3d2e; color: #bfe9d3; border-color: #2e5c44; }
+      .play:hover { background-color: #27503a; border-color: #3b7558; }
+      .play.active { background-color: #2f7a54; color: #ffffff; border-color: #4cb782; }
+      .stop { background-color: #4a2a2b; color: #f2c9c9; border-color: #6b3a3b; }
+      .stop:hover { background-color: #5b3334; border-color: #834547; }
       .toolbar-sep { display: inline-block; width: 1px; height: 20px;
-                     background-color: #2c3544; margin: 0 5px -4px 1px; }
+                     background-color: #262b33; margin: 0 6px -4px 2px; }
 
       .main-tabs { display: block; position: absolute; left: 264px; top: 68px;
                    width: 700px; height: 30px; padding: 2px 8px;
-                   background-color: #121212; border-bottom-width: 1px;
-                   border-bottom-color: #333333; pointer-events: auto; }
+                   background-color: #101216; border-bottom-width: 1px;
+                   border-bottom-color: #262b33; pointer-events: auto; }
       .view-tab { background-color: transparent; border-radius: 0;
-                  border-width: 0; padding: 6px 16px; color: #9a9a9a; }
-      .view-tab:hover { color: #ffffff; }
-      .view-tab.active { background-color: #2a2a2a; color: #ffffff;
-                         border-bottom-width: 2px; border-bottom-color: #2f8fff; }
-      .tab-label { display: inline-block; color: #8a8a8a; font-size: 12px;
-                   padding: 6px 12px; }
+                  border-width: 0; padding: 5px 16px; color: #a1a8b2; }
+      .view-tab:hover { background-color: #1c2026; color: #ffffff; }
+      .view-tab.active { background-color: #23272f; color: #ffffff;
+                         border-bottom-width: 2px; border-bottom-color: #3f8cff; }
+      .tab-label { display: inline-block; color: #6d747f; font-size: 11px;
+                   letter-spacing: 0.4px; padding: 6px 12px; }
 
-      .panel { display: block; position: absolute; background-color: #1b1b1b;
-               border-width: 1px; border-color: #333333; border-radius: 6px;
+      .panel { display: block; position: absolute; background-color: #16191e;
+               border-width: 1px; border-color: #262b33; border-radius: 4px;
                pointer-events: auto; overflow: hidden; }
-      .panel-title { display: block; height: 30px; background-color: #232323;
-                     border-bottom-width: 1px; border-bottom-color: #3a3a3a;
-                     border-left-width: 3px; border-left-color: #2f8fff;
-                     padding: 7px 12px; color: #d6d6d6; font-size: 12px;
-                     letter-spacing: 0.6px; }
+      .panel-title { display: block; height: 30px; background-color: #1c2026;
+                     border-bottom-width: 1px; border-bottom-color: #262b33;
+                     border-left-width: 2px; border-left-color: #333a45;
+                     padding: 7px 10px; color: #e4e7eb; font-size: 11px;
+                     letter-spacing: 1px; }
       .panel-tools { display: inline-block; float: right; }
-      .panel-tools button { padding: 0 6px; background-color: transparent; }
-      .panel-body { display: block; padding: 9px; }
+      .panel-tools button { padding: 0 5px; background-color: transparent;
+                            border-color: transparent; }
+      .panel-tools button:hover { background-color: #2a2f38;
+                                  border-color: #333a45; }
+      .panel-body { display: block; padding: 8px; }
       .hierarchy { left: 4px; top: 96px; width: 256px; bottom: 328px; }
       .inspector { right: 4px; top: 96px; width: 360px; bottom: 328px;
                    overflow: visible; }
       .bottom { left: 4px; right: 4px; bottom: 26px; height: 200px; }
       .status { display: block; position: absolute; left: 0; bottom: 0;
-                width: 100%; height: 24px; background-color: #121212;
-                border-top-width: 1px; border-top-color: #333333;
-                color: #9a9a9a; padding: 6px 14px; font-size: 11px;
+                width: 100%; height: 24px; background-color: #14171b;
+                border-top-width: 1px; border-top-color: #262b33;
+                color: #a1a8b2; padding: 6px 14px; font-size: 11px;
                 pointer-events: auto; }
 
       .search { width: 100%; margin-bottom: 6px; }
       .tree-row { display: flex; flex-direction: row; align-items: center;
-                  height: 24px; padding: 0 8px; color: #d6d6d6; font-size: 12px;
-                  border-bottom-width: 1px; border-bottom-color: #202734; }
-      .tree-row:hover { background-color: #263040; }
-      .tree-row.selected { background-color: #1d4f8c; color: #ffffff; }
-      .tree-toggle { display: inline-block; width: 18px; height: 18px; padding: 0;
-                     background-color: #1b1b1b; color: #8a8a8a;
-                     pointer-events: auto; z-index: 1; }
-      .tree-icon { display: inline-block; width: 15px; margin-left: 18px;
-                   color: #dbe7f6;
-                   font-size: 10px; text-align: center; background-color: #242424;
-                   border-radius: 2px; padding: 1px 0; }
+                  height: 24px; padding: 0 8px; color: #e4e7eb; font-size: 12px;
+                  border-bottom-width: 0; }
+      .tree-row:hover { background-color: #2a2f38; }
+      .tree-row.selected { background-color: #1e4a86; color: #ffffff; }
+      /* Unreal does not stripe the Outliner; `.alt` stays in the markup for the
+         row pool but must not paint anything. */
+      .tree-row.alt { background-color: transparent; }
+      .tree-row.selected:hover { background-color: #245494; }
+      .tree-toggle { display: inline-block; width: 16px; height: 18px; padding: 0;
+                     background-color: transparent; border-color: transparent;
+                     color: #6d747f; pointer-events: auto; z-index: 1; }
+      .tree-toggle:hover { color: #ffffff; background-color: transparent; }
+      .tree-icon { display: inline-block; width: 15px; height: 15px; margin-left: 18px;
+                   color: #dbe7f6; font-size: 10px; line-height: 13px;
+                   text-align: center; background-color: #262b33;
+                   border-radius: 3px; padding: 1px 0; }
       .tree-name { display: inline-block; flex: 1; }
-      .tree-row.alt { background-color: #202020; }
       .tree-eye { display: inline-block; width: 14px; height: 14px;
                   background-color: transparent; }
-      .tree-icon.cam { background-color: #28415f; color: #8ec5ff; }
-      .tree-icon.phy { background-color: #48382a; color: #e8b46a; }
-      .tree-icon.sprite { background-color: #284336; color: #4caf78; }
+      .tree-icon.cam { background-color: #22384f; color: #8ec5ff; }
+      .tree-icon.phy { background-color: #403325; color: #e8b46a; }
+      .tree-icon.sprite { background-color: #22392c; color: #63c893; }
 
       .inspector-head { display: flex; flex-direction: row; align-items: center;
-                        padding: 8px; background-color: #202020; }
-      .inspector-title { display: inline-block; flex: 1; color: #d6d6d6; font-size: 13px; }
-      .section { display: block; margin: 4px 0; background-color: #1b1b1b;
-                 border-width: 1px; border-color: #333333;
-                 border-radius: 4px; padding-bottom: 5px; overflow: hidden; }
-      .section-head { display: block; padding: 3px 10px; background-color: #232323;
-                      border-left-width: 3px; border-left-color: #2f8fff;
-                      color: #d6d6d6; font-size: 12px; }
-      .section-head .chev { display: inline-block; color: #8a8a8a; width: 14px; }
+                        padding: 8px; background-color: #1b1f25;
+                        border-bottom-width: 1px; border-bottom-color: #262b33; }
+      .inspector-title { display: inline-block; flex: 1; color: #e4e7eb; font-size: 13px; }
+      .section { display: block; margin: 6px 0; background-color: #1a1d23;
+                 border-width: 1px; border-color: #262b33;
+                 border-radius: 4px; padding-bottom: 4px; overflow: hidden; }
+      .section-head { display: block; height: 28px; padding: 6px 9px;
+                      background-color: #1f242b;
+                      border-bottom-width: 1px; border-bottom-color: #262b33;
+                      border-left-width: 2px; border-left-color: #333a45;
+                      color: #e4e7eb; font-size: 11px; letter-spacing: 0.5px; }
+      .section-head img { image-color: #aab6c4; }
+      .section-head .chev { display: inline-block; color: #6d747f; width: 14px; }
       .prop-row { display: flex; flex-direction: row; align-items: center;
-                  padding: 0 8px; height: 18px; }
-      .prop-row.alt { background-color: #202020; }
-      .prop-row .prop-name { display: inline-block; width: 44%; color: #9a9a9a;
+                  padding: 0 8px; height: 24px; }
+      .prop-row.alt { background-color: #1c2026; }
+      .prop-row .prop-name { display: inline-block; width: 44%; color: #a1a8b2;
                              font-size: 11px; white-space: nowrap; }
+      .prop-row:hover { background-color: #23272f; }
       .prop-row.indented .prop-name { padding-left: 12px; }
       .prop-row input { width: 72px; height: 20px; }
-      .inspector-actions { display: block; padding: 6px 9px; }
-      .inspector-actions button { margin-right: 4px; font-size: 11px; padding: 4px 7px; }
+      .inspector-actions { display: block; padding: 6px 8px; }
+      .inspector-actions button { margin-right: 4px; font-size: 11px; padding: 3px 8px; }
       .inspector-actions .ico-sm { margin-right: 4px; }
 
       .viewport-hole { display: block; position: absolute; left: 264px; top: 96px;
                        right: 364px; bottom: 328px; background-color: transparent;
                        pointer-events: none; }
+      /* One floating strip instead of four independent buttons lost over the
+         viewport: reads as a toolbar, not as debris. */
       .view-tools { display: block; position: absolute; right: 8px; top: 6px;
-                    pointer-events: auto; }
-      .view-tools button { background-color: #1e2632; padding: 3px 7px; font-size: 11px; }
-      .view-tools button.active { background-color: #1d4f8c; color: #ffffff; }
-      .code-pane { display: none; position: absolute; left: 264px; top: 96px;
-                   right: 364px; bottom: 328px; background-color: #0e131b;
-                   color: #d6d6d6; padding: 12px; overflow: visible;
-                   font-size: 12px; pointer-events: auto; }
-      .dock-tabs { display: block; height: 30px; background-color: #232323;
-                   border-bottom-width: 1px; border-bottom-color: #3a3a3a;
+                    pointer-events: auto; padding: 2px;
+                    background-color: rgba(20,23,27,0.90);
+                    border-width: 1px; border-color: #262b33;
+                    border-radius: 4px; }
+      .view-tools button { background-color: transparent; padding: 3px 8px;
+                           font-size: 11px; border-color: transparent;
+                           color: #a1a8b2; }
+      .view-tools button:hover { background-color: #2a2f38; color: #ffffff;
+                                 border-color: #333a45; }
+      .view-tools button.active { background-color: #1d4b85; color: #ffffff;
+                                  border-color: #3f8cff; }
+      /* The code area is a real pane: header bar, code, then footer and
+         diagnostics stacked above the dock. Previously the toolbar floated
+         over the first lines and the two bars overlapped each other. */
+      .code-pane { display: none; position: absolute; left: 264px; top: 132px;
+                   right: 364px; bottom: 372px; background-color: #0b0e13;
+                   color: #e4e7eb; padding: 10px 12px; overflow: hidden;
+                   font-size: 12px; pointer-events: auto;
+                   border-width: 1px; border-color: #1c2128; }
+      .dock-tabs { display: block; height: 30px; background-color: #1c2026;
+                   border-bottom-width: 1px; border-bottom-color: #262b33;
                    padding: 4px 10px; }
       .dock-tab { background-color: transparent; border-width: 0;
-                  padding: 5px 14px; color: #9a9a9a; }
-      .dock-tab:hover { color: #ffffff; }
-      .dock-tab.active { background-color: #303030; color: #ffffff;
-                         border-bottom-width: 2px; border-bottom-color: #2f8fff; }
-      .folder-row { display: block; padding: 4px 9px; color: #9cacbf; font-size: 12px;
-                    border-left-width: 3px; border-left-color: transparent; }
-      .folder-row.selected { background-color: #2b3950; color: #ffffff;
-                             border-left-color: #2f8fff; }
-      .file-tile { display: flex; flex-direction: column; width: 110px; padding: 8px;
-                   margin: 5px; background-color: #1d2533; border-radius: 4px;
-                   border-width: 1px; border-color: #333333; }
-      .file-tile:hover { background-color: #293547; }
-      .file-tile.selected { background-color: #1d4f8c; }
-      .file-icon { display: block; color: #4aa3ff; font-size: 16px; padding-bottom: 5px; }
-      .file-name { display: block; font-size: 9px; color: #d6d6d6; }
-      .console { display: block; padding: 5px 10px; }
-      .console-row { display: block; font-size: 11px; color: #a8b6c8; padding: 2px 0; }
-      .console-row.warn { color: #d9a441; }
-      .console-row.err { color: #e05a5a; }
-      .console-row.success { color: #4caf78; }
+                  padding: 5px 14px; color: #a1a8b2; }
+      .dock-tab:hover { background-color: #2a2f38; color: #ffffff; }
+      .dock-tab.active { background-color: #23272f; color: #ffffff;
+                         border-bottom-width: 2px; border-bottom-color: #3f8cff; }
+      .folder-row { display: block; padding: 4px 9px; color: #a1a8b2; font-size: 12px;
+                    border-left-width: 2px; border-left-color: transparent; }
+      .folder-row:hover { background-color: #2a2f38; color: #ffffff; }
+      .folder-row.cursor { background-color: #20262e; color: #ffffff; }
+      .folder-row.selected { background-color: #232d3b; color: #ffffff;
+                             border-left-color: #3f8cff; }
+      .folder-row.drop-target { background-color: #1d4b85; color: #ffffff;
+                                border-left-color: #7db2ff; }
+      .file-tile { display: flex; flex-direction: column; width: 104px; height: 86px;
+                   padding: 8px; margin: 4px; background-color: #1a1e24;
+                   border-radius: 4px; border-width: 1px; border-color: #262b33;
+                   align-items: center; justify-content: center; }
+      .file-tile:hover { background-color: #2a2f38; border-color: #333a45; }
+      .file-tile.selected { background-color: #1e4a86; border-color: #3f8cff; }
+      .file-icon { display: block; color: #7db2ff; font-size: 16px;
+                   padding-bottom: 6px; image-color: #7db2ff; }
+      .file-icon img { width: 26px; height: 26px; image-color: #7db2ff; }
+      .file-name { display: block; font-size: 10px; color: #a1a8b2;
+                   text-align: center; }
+      .file-tile.selected .file-name { color: #ffffff; }
+      .project-empty { display: block; padding: 22px 12px; color: #6d747f;
+                       font-size: 11px; }
+      #project_view .project-empty { position: absolute; left: 220px; top: 30px;
+                                     right: 0; }
+      .folder-row.head { color: #6d747f; font-size: 10px; letter-spacing: 0.8px;
+                         padding-top: 8px; padding-bottom: 3px; }
+      .folder-row.head:hover { background-color: transparent; color: #6d747f; }
+      .folder-label { display: inline; }
+      /* Inline rename of a tree row: the same preallocated-input pattern. */
+      .folder-edit { display: none; width: 150px; height: 17px; font-size: 11px;
+                     padding: 0 3px; }
+
+      /* Content browser: breadcrumb, toolbar and details footer. The grid is
+         the same fixed rows, one per asset; the chrome above and below it is
+         what makes the dock read like a real asset browser. */
+      .dock-path { white-space: nowrap; }
+      .path-up { display: inline-block; width: 18px; height: 16px; padding: 0;
+                 margin-right: 6px; font-size: 11px; line-height: 14px;
+                 text-align: center; background-color: transparent;
+                 border-color: transparent; color: #a1a8b2; }
+      .path-up:hover { background-color: #2a2f38; color: #ffffff; }
+      .crumb { display: inline-block; padding: 0 3px; color: #a1a8b2; font-size: 11px; }
+      .crumb:hover { color: #ffffff; background-color: #2a2f38; border-radius: 2px; }
+      .crumb.here { color: #7db2ff; }
+      .crumb-sep { display: inline-block; color: #4b535f; font-size: 11px; }
+      .project-toolbar { display: flex; flex-direction: row; align-items: center;
+                         position: absolute; left: 0; right: 0; top: 0; height: 26px;
+                         padding: 0 2px; border-bottom-width: 1px;
+                         border-bottom-color: #262b33; }
+      .browser-search { width: 150px; height: 19px; margin-right: 8px;
+                         font-size: 11px; }
+      .filter-chip { padding: 1px 7px; margin-right: 3px; font-size: 10px;
+                     background-color: transparent; color: #a1a8b2;
+                     border-color: #2a2f38; }
+      .filter-chip:hover { background-color: #2a2f38; color: #ffffff; }
+      .filter-chip.active { background-color: #1d4b85; color: #ffffff;
+                            border-color: #3f8cff; }
+      .browser-tool { padding: 1px 7px; margin-left: 4px; font-size: 10px;
+                      background-color: transparent; color: #a1a8b2;
+                      border-color: #2a2f38; }
+      .browser-tool:hover { background-color: #2a2f38; color: #ffffff; }
+      /* The rubber band: never eats a pointer event, drawn over the tiles. */
+      .marquee-box { display: none; position: absolute; border-width: 1px;
+                     border-color: #3f8cff; background-color: rgba(63,140,255,0.12);
+                     pointer-events: none; z-index: 43; }
+      .project-details { display: flex; flex-direction: row; align-items: center;
+                         position: absolute; left: 0; right: 0; bottom: 0;
+                         height: 22px; padding: 0 6px; background-color: #14171b;
+                         border-top-width: 1px; border-top-color: #262b33; }
+      .details-name { color: #e4e7eb; font-size: 11px; margin-right: 10px;
+                      white-space: nowrap; }
+      .details-meta { color: #6d747f; font-size: 10px; white-space: nowrap; }
+      /* Kind tints: one glance tells a script from a scene from a sound. */
+      .file-tile.kind-code .file-icon img { image-color: #7db2ff; }
+      .file-tile.kind-image .file-icon img { image-color: #e0af68; }
+      .file-tile.kind-audio .file-icon img { image-color: #9ece6a; }
+      .file-tile.kind-folder .file-icon img { image-color: #dcb67a; }
+      /* Tile density: the same fixed rows, three RCSS sizes. */
+      #project_view .tile-grid.zoom-small .file-tile { width: 72px; height: 64px;
+                                                       padding: 4px; margin: 3px; }
+      #project_view .tile-grid.zoom-small .file-icon img { width: 18px; height: 18px; }
+      #project_view .tile-grid.zoom-small .file-name { font-size: 9px; }
+      #project_view .tile-grid.zoom-large .file-tile { width: 140px; height: 112px;
+                                                       padding: 10px; margin: 6px; }
+      #project_view .tile-grid.zoom-large .file-icon img { width: 40px; height: 40px; }
+      #project_view .tile-grid.zoom-large .file-name { font-size: 12px; }
+      .file-tile.drop-target { background-color: #1d4b85; border-color: #7db2ff; }
+      /* List view: the same fixed rows, laid out one file per line with a
+         metadata column instead of a tile grid. */
+      .file-meta { display: none; }
+      /* Inline rename: the name cell becomes a preallocated text input. */
+      .file-edit { display: none; width: 90px; height: 17px; font-size: 10px;
+                   padding: 0 3px; margin-top: 2px; }
+      .file-tile.list .file-edit { width: 220px; height: 18px; margin: 0 0 0 8px; }
+      #project_view .tile-grid.list { flex-direction: column; flex-wrap: nowrap; }
+      .file-tile.list { width: auto; height: 22px; flex-direction: row;
+                        justify-content: flex-start; align-items: center;
+                        padding: 1px 8px; margin: 1px 0; }
+      .file-tile.list .file-icon { padding-bottom: 0; margin-right: 8px; }
+      .file-tile.list .file-icon img { width: 15px; height: 15px; }
+      .file-tile.list .file-name { width: 240px; text-align: left; font-size: 11px; }
+      .file-tile.list .file-meta { display: block; text-align: left;
+                                   color: #6d747f; font-size: 10px; }
+      .file-tile.list.selected .file-meta { color: #dbe4f0; }
+      .file-tile.kind-image .file-icon img.tile-thumb,
+      .file-icon img.tile-thumb { width: 42px; height: 42px; image-color: #ffffff; }
+
+      /* Console: one row = severity rail + icon + message, fixed 20px rows so
+         a burst of logs cannot reflow the dock. */
+      .console { display: block; padding: 0 8px 8px 8px; }
+      .console-row { display: flex; flex-direction: row; align-items: center;
+                     height: 20px; font-size: 11px; color: #a1a8b2;
+                     padding: 0 6px; border-left-width: 2px;
+                     border-left-color: transparent; border-radius: 2px;
+                     white-space: nowrap; }
+      .console-row:hover { background-color: #1c2026; }
+      .console-row.warn { color: #d7a545; border-left-color: #d7a545;
+                          background-color: rgba(215,165,69,0.07); }
+      .console-row.err { color: #e2605f; border-left-color: #e2605f;
+                         background-color: rgba(226,96,95,0.08); }
+      .console-row.success { color: #4cb782; border-left-color: #4cb782; }
+      .console-row .lvl { width: 12px; height: 12px; margin-right: 8px;
+                          image-color: #6d747f; }
+      .console-row.warn .lvl { image-color: #d7a545; }
+      .console-row.err .lvl { image-color: #e2605f; }
+      .console-row.success .lvl { image-color: #4cb782; }
+      .console-empty { display: block; padding: 20px 10px; color: #6d747f;
+                       font-size: 11px; }
+      .outliner-empty { display: none; padding: 18px 10px; color: #6d747f;
+                        font-size: 11px; }
 
 
       /* ── Docks, resizing and the two extra workspaces ─────────────────── */
-      .splitter { display: block; position: absolute; background-color: #2a3444;
+      .splitter { display: block; position: absolute; background-color: #262b33;
                   pointer-events: auto; }
-      .splitter:hover { background-color: #1d4f8c; }
+      .splitter:hover { background-color: #3f8cff; }
       .splitter.v { width: 4px; }
       .splitter.h { height: 4px; }
       .game-view { display: none; position: absolute; left: 0; top: 0;
                    width: 100%; height: 100%; pointer-events: none; }
       .game-head { display: block; position: absolute; left: 8px; top: 6px;
-                   background-color: #141414; color: #4caf78; font-size: 12px;
-                   padding: 4px 10px; border-radius: 3px; }
+                   background-color: rgba(13,17,23,0.92); color: #e4e7eb;
+                   font-size: 11px; letter-spacing: 0.4px; padding: 4px 10px;
+                   border-radius: 4px; border-width: 1px; border-color: #262b33;
+                   border-left-width: 2px; border-left-color: #333a45; }
+      /* The rail is the state: graphite stopped, green playing, amber paused. */
+      .game-head.playing { border-left-color: #63c893; }
+      .game-head.halted { border-left-color: #e0b463; }
       .game-info { display: block; position: absolute; right: 8px; bottom: 8px;
-                   background-color: #141414; color: #d6d6d6; font-size: 11px;
-                   padding: 6px 10px; border-radius: 3px; }
-      .code-line { display: block; height: 17px; }
-      .code-line .ln { display: inline-block; width: 34px; color: #56647a;
-                       font-size: 11px; }
-      .code-line .code { display: inline-block; color: #d6d6d6; font-size: 12px; }
+                   background-color: rgba(13,17,23,0.92); color: #a1a8b2;
+                   font-size: 10px; letter-spacing: 0.2px; padding: 4px 9px;
+                   border-radius: 4px; border-width: 1px; border-color: #262b33; }
+      /* Scroll rail: the pane owns its scroll, so the position has to be drawn
+         by the driver. Two flat siblings keep the thumb off absolute-inside-
+         absolute positioning, which RmlUI resolves inconsistently. */
+      .code-scroll-track { display: none; position: absolute; width: 6px;
+                           background-color: rgba(255,255,255,0.035);
+                           border-radius: 3px; pointer-events: none; }
+      .code-scroll-thumb { display: none; position: absolute; width: 6px;
+                           background-color: #34404e; border-radius: 3px;
+                           pointer-events: none; }
+      .code-line { display: block; height: 19px; border-left-width: 2px;
+                   border-left-color: transparent; }
+      .code-line .ln { display: inline-block; width: 40px; color: #4a525e;
+                       font-family: JetBrains Mono; font-size: 11px;
+                       text-align: right; padding-right: 10px;
+                       margin-right: 10px; border-right-width: 1px;
+                       border-right-color: #1c2128; }
+      .code-line .code { display: inline-block; color: #dbe2ea;
+                         font-family: JetBrains Mono; font-size: 12px;
+                         white-space: pre; }
+      /* Indentation guides are box-drawing stems in the same monospace cell as
+         a space, so nesting stays column-exact without extra layout boxes. */
+      .code-line .ind { color: #2b323c; }
       .code-line .kw { color: #c792ea; }
       .code-line .num { color: #f7b267; }
       .code-line .str { color: #9ad4a0; }
-      .code-line .com { color: #6b7b91; }
-      .outline-row { display: block; padding: 2px 9px; color: #9a9a9a;
-                     font-size: 11px; }
-      .debug { display: block; padding: 6px 10px; }
-      .debug-row { display: block; padding: 2px 0; font-size: 11px; color: #d6d6d6; }
-      .debug-row .key { display: inline-block; width: 180px; color: #8a8a8a; }
-
-
-      .code-editor { display: none; position: absolute; left: 264px; top: 96px;
-                     width: 430px; height: 600px; background-color: #0b1018;
-                     color: #d6d6d6; font-size: 12px; padding: 8px;
+      .code-line .com { color: #5f6874; }
+      /* Calls, library names and fields read as three depths, so a call chain
+         like `table.insert(self.items, i)` separates at a glance. */
+      .code-line .fn { color: #82aaff; }
+      .code-line .bui { color: #56b6c2; }
+      .code-line .field { color: #8fb8de; }
+      /* Current line: accent rail + faint wash, the way an editor marks the
+         caret line. The error line owns red even when it is also current. */
+      .code-line.hl { background-color: rgba(63,140,255,0.09);
+                      border-left-color: #3f8cff; }
+      .code-line.hl .ln { color: #c7d0dc; }
+      .code-line.hl .code { color: #ffffff; }
+      .code-line.err { background-color: rgba(226,96,95,0.10);
+                       border-left-color: #e2605f; }
+      .code-line.err .ln { color: #e2605f; }
+      .outline-row { display: block; height: 22px; padding: 0 10px;
+                     line-height: 22px; color: #a1a8b2; font-size: 11px;
+                     border-left-width: 2px; border-left-color: transparent;
                      pointer-events: auto; }
-      .edit-button { background-color: #3a465a; padding: 4px 9px; margin-left: 14px; }
+      #outline_count { display: inline-block; color: #6d747f; font-size: 10px;
+                       margin-left: 6px; }
+      .outline-row:hover { background-color: #23272f; color: #ffffff;
+                           border-left-color: #3f8cff; }
+      /* The function that owns the current source line. */
+      .outline-row.active { background-color: #1c222c; color: #ffffff;
+                            border-left-color: #3f8cff; }
+      .outline-row .ol-dot { display: inline-block; width: 5px; height: 5px;
+                             border-radius: 3px; background-color: #c792ea;
+                             margin-right: 8px; }
+      .outline-empty { display: none; padding: 12px 10px; color: #6d747f;
+                       font-size: 11px; }
+      .debug { display: block; padding: 0; }
+
+
+      .code-editor { display: none; position: absolute; left: 264px; top: 132px;
+                     right: 364px; bottom: 372px; background-color: #0b0e13;
+                     color: #e4e7eb; font-family: JetBrains Mono;
+                     font-size: 12px; padding: 10px 12px;
+                     border-width: 1px; border-color: #2f6fd0;
+                     pointer-events: auto; }
+      .edit-button { background-color: #2c3340; padding: 3px 9px; margin-left: 14px; }
+      .edit-button:hover { background-color: #37404f; }
 
 
       .panel.floating { position: absolute; z-index: 30; }
@@ -209,16 +429,17 @@
       .inspector.floating { left: 380px; right: auto;
                             top: 180px; width: 420px;
                             height: 520px; }
-      .debug-controls { display: block; padding: 6px 10px 2px 10px; }
-      .debug-controls button { margin-right: 6px; padding: 4px 9px; font-size: 11px; }
-      .debug-controls input { width: 110px; }
 
 
       .left-tabbar { display: block; position: absolute; left: 4px; top: 66px;
-                     width: 256px; height: 26px; background-color: #10141c;
+                     width: 256px; height: 26px; background-color: #14171b;
+                     border-bottom-width: 1px; border-bottom-color: #262b33;
                      padding: 3px 5px; pointer-events: auto; }
-      .left-tab { background-color: transparent; padding: 3px 8px; font-size: 11px; }
-      .left-tab.active { background-color: #303030; color: #ffffff; }
+      .left-tab { background-color: transparent; border-color: transparent;
+                  padding: 3px 8px; font-size: 11px; color: #a1a8b2; }
+      .left-tab:hover { background-color: #2a2f38; color: #ffffff; }
+      .left-tab.active { background-color: #23272f; color: #ffffff;
+                         border-color: #333a45; }
 
 
       .axis-gizmo { display: block; position: absolute; left: 14px; bottom: 14px;
@@ -237,31 +458,35 @@
 
 
       .node-icon { display: inline-block; width: 16px; height: 16px;
-                   background-color: #2f8fff; border-radius: 3px;
+                   background-color: #3f8cff; border-radius: 3px;
                    margin-right: 8px; }
       .type-badge { display: inline-block; font-size: 10px;
-                    color: #8ec5ff; background-color: #242424;
+                    color: #9cc4ff; background-color: #23272f;
                     border-radius: 3px; padding: 2px 6px; }
-      .inspector-search { display: block; padding: 5px 9px 2px 9px; }
+      .inspector-search { display: block; padding: 6px 8px 2px 8px; }
       .inspector-search input { width: 100%; }
-      .section.transform .section-head { background-color: #232323; border-left-color: #2f8fff; }
-      .section.sprite .section-head { background-color: #232323; border-left-color: #4caf78; }
-      .section.physics .section-head { background-color: #232323; border-left-color: #e0a458; }
-      .section.script .section-head { background-color: #232323; border-left-color: #c792ea; }
-      .section.light .section-head { background-color: #232323; border-left-color: #ffd166; }
+      /* No rainbow section headers: the colour is the ICON, the header stays
+         graphite so a scene with every component kind still reads as one tool.
+         `.section.<kind> .section-head` only tints its icon and its dot. */
+      .section.transform .section-head img { image-color: #7db2ff; }
+      .section.sprite .section-head img { image-color: #63c893; }
+      .section.physics .section-head img { image-color: #e0b463; }
+      .section.script .section-head img { image-color: #c792ea; }
+      .section.light .section-head img { image-color: #e6c35c; }
       .sec-dot { display: inline-block; width: 6px; height: 6px; border-radius: 3px;
-                 background-color: #8a8a8a; margin-right: 8px; }
+                 background-color: #6d747f; margin-right: 8px; }
       .component-head { display: flex; flex-direction: row; align-items: center;
-                        padding: 2px 10px; height: 20px; color: #d6d6d6;
-                        font-size: 11px; background-color: #202a38; }
+                        padding: 2px 10px; height: 24px; color: #e4e7eb;
+                        font-size: 11px; background-color: #1e232a;
+                        border-bottom-width: 1px; border-bottom-color: #262b33; }
       .comp-name { display: inline-block; flex: 1; }
       .badge { display: inline-block; font-size: 10px; border-radius: 3px;
-               padding: 1px 6px; background-color: #242c39; color: #8a8a8a; }
-      .badge.on { background-color: #232323; color: #4caf78; }
+               padding: 1px 6px; background-color: #23272f; color: #a1a8b2; }
+      .badge.on { background-color: #203027; color: #4cb782; }
       .comp-dot { display: inline-block; width: 7px; height: 7px; border-radius: 3px;
                   margin-right: 6px; }
-      .comp-dot.rb { background-color: #e0a458; }
-      .comp-dot.col { background-color: #4caf78; }
+      .comp-dot.rb { background-color: #d7a545; }
+      .comp-dot.col { background-color: #4cb782; }
       .prop-row.vector .prop-name { width: 76px; }
       .prop-row.vector input { width: 56px; }
       .axis { display: inline-block; width: 12px; font-size: 10px; }
@@ -271,21 +496,24 @@
 
       .top-status { display: block; position: absolute; right: 10px; top: 6px;
                     pointer-events: none; }
-      .top-status span { display: inline-block; color: #9a9a9a; font-size: 11px;
+      .top-status span { display: inline-block; color: #a1a8b2; font-size: 11px;
                          padding: 0 9px; }
       .top-layout { padding: 2px 7px; font-size: 10px; }
-      .cloud { display: inline-block; width: 9px; height: 9px;
-               border-radius: 5px; background-color: #4caf78; margin-right: 5px; }
-      .account-dot { display: inline-block; width: 12px; height: 12px;
-                     border-radius: 6px; background-color: #1d4f8c;
-                     color: #ffffff; font-size: 9px; text-align: center; }
+      .cloud { display: inline-block; width: 8px; height: 8px;
+               border-radius: 4px; background-color: #4cb782; margin-right: 5px; }
+      .account-dot { display: inline-block; width: 14px; height: 14px;
+                     border-radius: 7px; background-color: #1d4b85;
+                     border-width: 1px; border-color: #3f8cff;
+                     color: #ffffff; font-size: 9px; text-align: center;
+                     line-height: 12px; }
       .layers-bars { display: inline-block; width: 12px; height: 9px;
-                     border-top-width: 2px; border-top-color: #8a8a8a;
-                     border-bottom-width: 2px; border-bottom-color: #8a8a8a; }
+                     border-top-width: 2px; border-top-color: #6d747f;
+                     border-bottom-width: 2px; border-bottom-color: #6d747f; }
       .viewport-crumb { display: block; position: absolute; left: 10px; top: 8px;
-                        color: #9a9a9a; font-size: 11px; pointer-events: none; }
+                        color: #a1a8b2; font-size: 11px; pointer-events: none; }
       .viewport-shading { display: block; position: absolute; left: 10px; top: 28px;
-                          background-color: #202020; color: #a9bdd6; font-size: 10px;
+                          background-color: rgba(22,25,30,0.92); color: #b9c6d8;
+                          border-width: 1px; border-color: #262b33;
                           border-radius: 3px; padding: 3px 8px; pointer-events: none; }
       .color-swatch { display: inline-block; width: 16px; height: 16px;
                       border-width: 1px; border-color: #0b0f14; border-radius: 3px;
@@ -293,13 +521,13 @@
 
 
       .dock-path { display: block; position: absolute; left: 10px; top: 34px;
-                   right: 10px; height: 18px; color: #8a8a8a; font-size: 11px;
-                   border-bottom-width: 1px; border-bottom-color: #28313f;
+                   right: 10px; height: 18px; color: #a1a8b2; font-size: 11px;
+                   border-bottom-width: 1px; border-bottom-color: #262b33;
                    padding-bottom: 3px; }
-      .dock-path .here { color: #4aa3ff; }
+      .dock-path .here { color: #7db2ff; }
       .content { display: flex; flex-direction: row; padding: 12px 8px 6px 8px; }
       .folder-tree { display: block; width: 200px; padding-right: 10px;
-                     border-right-width: 1px; border-right-color: #333333; }
+                     border-right-width: 1px; border-right-color: #262b33; }
       .tile-grid { display: flex; flex-direction: row; flex-wrap: wrap;
                    align-content: flex-start; padding-left: 12px; }
 
@@ -426,11 +654,11 @@
       .gizmo-hint { display: none; position: absolute; width: 112px; height: 20px;
                     line-height: 19px; text-align: center; font-size: 10px;
                     color: #e6edf3; background-color: rgba(13,17,23,0.96);
-                    border-width: 1px; border-color: #30363d;
+                    border-width: 1px; border-color: #333a45;
                     border-radius: 4px; pointer-events: none; }
       .vp-hud { display: block; position: absolute; padding: 3px 8px;
                 background-color: rgba(13,17,23,0.90); border-width: 1px;
-                border-color: #21262d; border-radius: 4px; color: #8b97a8;
+                border-color: #23272f; border-radius: 4px; color: #a1a8b2;
                 font-size: 10px; pointer-events: none; }
       .vp-hud-mode { right: 8px; top: 32px; }
       .vp-hud-cam { right: 8px; bottom: 8px; }
@@ -442,7 +670,6 @@
 
 
       .tile-ico { display: inline-block; width: 18px; height: 18px; margin-bottom: 4px; }
-      .console-row .lvl { display: inline-block; width: 11px; height: 11px; margin-right: 6px; }
 
 
       .section-head .ico-sm, .component-head .ico-sm { width: 13px; height: 13px;
@@ -451,40 +678,83 @@
 
 
       .section-head:hover { filter: brightness(1.15); }
-      .chev { display: inline-block; width: 11px; color: #8a8a8a; font-size: 10px; }
-      .code-footer { display: none; position: absolute; left: 264px; right: 320px;
-                     bottom: 342px; height: 18px; background-color: #17202d;
-                     color: #9a9a9a; font-size: 10px; padding: 3px 10px;
-                     border-top-width: 1px; border-top-color: #333333;
+      .chev { display: inline-block; width: 11px; color: #6d747f; font-size: 10px; }
+      .code-footer { display: none; position: absolute; left: 264px; right: 364px;
+                     bottom: 350px; height: 22px; background-color: #14171b;
+                     color: #8b95a3; font-size: 10px; letter-spacing: 0.2px;
+                     line-height: 22px; padding: 0 12px;
+                     border-top-width: 1px; border-top-color: #1c2128;
                      pointer-events: none; }
 
 
-      .inspector-empty { display: none; padding: 18px 10px; color: #8a8a8a; font-size: 11px; }
+      .inspector-empty { display: none; padding: 18px 10px; color: #6d747f; font-size: 11px; }
 
 
-      .code-actions { display: flex; flex-direction: row; align-items: center;
-                      position: absolute; left: 450px; top: 100px; z-index: 25;
-                      width: 390px; height: 30px; padding: 2px; pointer-events: auto; }
-      .code-actions button { padding: 3px 5px; margin-right: 2px; width: 26px; }
-      .code-actions input { width: 72px; margin-right: 3px; }
+      /* Same floating-strip treatment as the viewport tools: one card, not a
+         row of icons loose over the code. */
+      /* Header bar of the code pane, not a floating pill over the source.
+         Shown by the driver only in the Script workspace. */
+      /* The driver owns left/width/top of everything below: this file only
+         supplies the look, so the Script chrome follows the same rectangle as
+         the source at any window size. */
+      .code-actions { display: none; position: absolute; left: 264px; top: 96px;
+                      right: 364px; height: 24px; padding: 3px 8px; z-index: 25;
+                      background-color: #14171b; white-space: nowrap;
+                      border-bottom-width: 1px; border-bottom-color: #1c2128;
+                      pointer-events: auto; }
+      /* Open scripts, one row above the source. Slots are preallocated and
+         shown by the driver; there is no dynamic markup per frame. */
+      .code-tabs { display: none; position: absolute; left: 264px; top: 126px;
+                   right: 364px; height: 21px; padding: 0 6px;
+                   background-color: #0f1216; white-space: nowrap;
+                   overflow: hidden;
+                   border-bottom-width: 1px; border-bottom-color: #1c2128;
+                   pointer-events: auto; }
+      .code-tab { display: none; vertical-align: middle; height: 21px;
+                  line-height: 21px; padding: 0 10px; margin-right: 2px;
+                  color: #8b95a3; font-size: 11px;
+                  border-bottom-width: 2px; border-bottom-color: transparent;
+                  pointer-events: auto; }
+      .code-tab:hover { background-color: #171b21; color: #e4e7eb; }
+      .code-tab.active { background-color: #14171b; color: #e4e7eb;
+                         border-bottom-color: #3f8cff; }
+      .code-tab .tab-x { display: inline-block; margin-left: 8px;
+                         color: #4a525e; }
+      .code-tab:hover .tab-x { color: #c7d0dc; }
+      .code-actions button { display: inline-block; vertical-align: middle;
+                             padding: 0; margin-right: 3px; width: 24px;
+                             height: 24px; background-color: transparent;
+                             border-color: transparent; }
+      .code-actions button:hover { background-color: #2a2f38;
+                                   border-color: #333a45; }
+      .code-actions input { display: inline-block; vertical-align: middle;
+                            width: 68px; height: 24px; margin-right: 3px; }
+      .code-sep { display: inline-block; vertical-align: middle; width: 1px;
+                  height: 16px; margin: 0 7px; background-color: #262b33; }
 
 
       .code-diag { display: none; position: absolute; left: 264px; right: 364px;
-                   bottom: 360px; height: 18px; background-color: #1b2a22;
-                   color: #4caf78; font-size: 10px; padding: 3px 10px;
-                   border-top-width: 1px; border-top-color: #2f4a38;
+                   bottom: 328px; height: 22px; background-color: #16251e;
+                   color: #63c893; font-size: 10px; letter-spacing: 0.2px;
+                   line-height: 22px; padding: 0 12px;
+                   border-top-width: 1px; border-top-color: #24402f;
                    pointer-events: none; }
-      .code-diag.error { background-color: #3a2426; color: #e05a5a;
-                         border-top-color: #6b3538; }
-      .code-line.hl { background-color: #2c3d56; }
+      .code-diag.error { background-color: #2a1a1c; color: #e2605f;
+                         border-top-color: #463033; }
+      .code-diag img { display: inline-block; vertical-align: middle;
+                       width: 11px; height: 11px; margin-right: 7px;
+                       image-color: #63c893; }
+      .code-diag.error img { image-color: #e2605f; }
 
 
       .component-strip { display: flex; flex-direction: row; flex-wrap: wrap; align-items: center;
-                         padding: 2px 9px 4px 9px; }
-      .comp-badge { display: inline-block; font-size: 9px; color: #8a8a8a;
-                    background-color: #202836; border-radius: 3px;
-                    padding: 2px 5px; margin-right: 4px; }
-      .comp-badge.on { color: #bfe0f5; background-color: #2a4260; }
+                         padding: 2px 8px 4px 8px; }
+      .comp-badge { display: inline-block; font-size: 9px; color: #a1a8b2;
+                    background-color: #23272f; border-radius: 3px;
+                    border-width: 1px; border-color: #262b33;
+                    padding: 1px 5px; margin-right: 4px; }
+      .comp-badge.on { color: #bcd8f5; background-color: #1e3147;
+                       border-color: #2f4d6e; }
       .comp-badge .ico-sm { width: 10px; height: 10px; margin-right: 3px; }
 
 
@@ -504,7 +774,7 @@
         image-color: #ffffff;
       }
       button:disabled .ico { image-color: #5c6675; }
-      .top-status img { image-color: #9a9a9a; }
+      .top-status img { image-color: #a1a8b2; }
 
 
       /* Content Browser: absolute columns instead of flex, so the asset grid
@@ -513,11 +783,17 @@
       #project_view { display: block; position: absolute; left: 8px; right: 8px;
                       top: 58px; bottom: 8px; padding: 0; }
       #project_view .folder-tree { display: block; position: absolute;
-                      left: 0; top: 0; bottom: 0; width: 200px; }
+                      left: 0; top: 30px; height: 78px; width: 200px;
+                      overflow: hidden; }
       #project_view .tile-grid { display: flex; position: absolute;
-                      left: 210px; right: 0; top: 0; bottom: 0;
+                      left: 210px; right: 0; top: 30px; height: 78px;
                       flex-direction: row; flex-wrap: wrap;
-                      align-content: flex-start; padding: 0 4px; }
+                      align-content: flex-start; padding: 0 4px;
+                      overflow: hidden; }
+      /* A tree row is a navigation target, so it reads as a link: one line,
+         tight vertical rhythm, and the selected row carries the accent rail. */
+      #project_view .folder-row { padding-top: 3px; padding-bottom: 3px;
+                                  font-size: 11px; white-space: nowrap; }
 
 
 
@@ -525,59 +801,94 @@
       .hidden-value { display: none; }
       .prop-row .toggle { display: inline-block; width: 72px; height: 20px;
                           padding: 1px 7px; font-size: 11px; text-align: left; }
-      .prop-row .toggle.on { border-color: #2f8fff; color: #4caf78; }
-      .row-reset { padding: 1px 3px; background-color: transparent; }
+      .prop-row .toggle.on { border-color: #3f8cff; color: #4cb782;
+                             background-color: #18251f; }
+      .row-reset { padding: 1px 3px; background-color: transparent;
+                   border-color: transparent; color: #6d747f; }
+      .row-reset:hover { background-color: #2a2f38; color: #ffffff; }
       .row-reset img { width: 10px; height: 10px; }
       .type-badge.multi { margin-left: 6px; }
 
 
       /* Outliner columns + type filters (Unreal-style). */
       .tree-head { display: flex; flex-direction: row; align-items: center;
-                   height: 20px; padding: 0 8px; background-color: #232323;
-                   border-bottom-width: 1px; border-bottom-color: #333333;
-                   color: #8a8a8a; font-size: 10px; }
+                   height: 20px; padding: 0 8px; background-color: #1b1f25;
+                   border-bottom-width: 1px; border-bottom-color: #262b33;
+                   color: #6d747f; font-size: 10px; letter-spacing: 0.5px; }
       .th-name { display: inline-block; width: 62%; }
       .th-type { display: inline-block; width: 30%; }
       .tree-filters { display: flex; flex-direction: row; padding: 3px 4px;
-                      border-bottom-width: 1px; border-bottom-color: #2a2a2a; }
+                      border-bottom-width: 1px; border-bottom-color: #262b33; }
       .tree-filters button { padding: 2px 6px; margin-right: 3px; font-size: 10px; }
-      .tree-filters button.active { background-color: #1d4f8c; color: #ffffff; }
+      .tree-filters button.active { background-color: #1d4b85; color: #ffffff;
+                                    border-color: #3f8cff; }
       /* Console severity filters + count. */
       .console-toolbar { display: flex; flex-direction: row; align-items: center;
-                         height: 26px; padding: 0 8px; background-color: #1b1b1b;
-                         border-bottom-width: 1px; border-bottom-color: #2a2a2a; }
-      .console-toolbar input { width: 180px; margin-right: 8px; }
-      .console-toolbar button { padding: 2px 6px; margin-right: 3px; font-size: 10px; }
-      .console-toolbar button.active { background-color: #1d4f8c; color: #ffffff; }
-      .console-count { display: inline-block; color: #9a9a9a; font-size: 10px; }
-      /* Debug panel headers. */
+                         height: 30px; padding: 0 8px; background-color: #14171b;
+                         border-bottom-width: 1px; border-bottom-color: #262b33; }
+      .console-toolbar input { width: 200px; height: 20px; margin-right: 8px; }
+      .console-toolbar button { padding: 2px 8px; margin-right: 4px; font-size: 10px; }
+      .console-toolbar button.active { background-color: #1d4b85; color: #ffffff;
+                                       border-color: #3f8cff; }
+      #console_warn.active { color: #d7a545; border-color: #d7a545;
+                             background-color: #2a2418; }
+      #console_err.active { color: #e2605f; border-color: #e2605f;
+                            background-color: #2a1a1c; }
+      #console_info.active { color: #7db2ff; border-color: #3f8cff;
+                             background-color: #16233a; }
+      #console_clear { margin-left: 8px; }
+      .console-count { display: inline-block; color: #6d747f; font-size: 10px;
+                       margin-left: 8px; }
+      /* Debug: the same chrome as Console and Details, so the dock reads as one
+         tool. Rows are two-tone (muted key, bright value) and 22px tall, the
+         same rhythm as the property rows, instead of the old 11px text dump. */
       .debug-head { display: flex; flex-direction: row; align-items: center;
-                    height: 24px; padding: 0 9px; background-color: #232323;
-                    border-bottom-width: 1px; border-bottom-color: #333333;
-                    color: #d6d6d6; font-size: 11px; }
-      .debug-state { display: inline-block; font-size: 10px; color: #4caf78; }
-      .debug-state.halted { color: #d9a441; }
-      .debug-section { display: block; padding: 3px 9px; background-color: #202020;
-                       color: #8a8a8a; font-size: 10px; letter-spacing: 0.6px; }
+                    height: 32px; padding: 0 9px; background-color: #161a20;
+                    border-bottom-width: 1px; border-bottom-color: #262b33;
+                    color: #e4e7eb; font-size: 12px; }
+      .debug-title { display: inline-block; flex: 1; }
+      .debug-state { display: inline-block; font-size: 9px; letter-spacing: 0.6px;
+                     padding: 2px 8px; border-radius: 9px; color: #63c893;
+                     background-color: #16251e; border-width: 1px;
+                     border-color: #24402f; }
+      .debug-state.halted { color: #e0b463; background-color: #2a2418;
+                            border-color: #463a1e; }
+      .debug-controls { display: flex; flex-direction: row; align-items: center;
+                        height: 30px; padding: 0 8px; background-color: #14171b;
+                        border-bottom-width: 1px; border-bottom-color: #262b33; }
+      .debug-controls button { height: 20px; padding: 1px 8px; margin-right: 4px;
+                               font-size: 10px; }
+      .debug-sep { display: inline-block; width: 1px; height: 16px;
+                   margin: 0 8px; background-color: #262b33; }
+      .debug-field { display: inline-block; margin-right: 10px; }
+      .debug-label { display: inline-block; margin-right: 5px; color: #6d747f;
+                     font-size: 10px; letter-spacing: 0.4px; }
+      .debug-controls input { width: 96px; height: 20px; }
+      .debug-section { display: block; padding: 4px 10px; background-color: #1a1d23;
+                       color: #6d747f; font-size: 9px; letter-spacing: 0.8px;
+                       border-top-width: 1px; border-top-color: #22262d; }
+      /* 18px rows: the default 312px dock holds all 13 entries plus the two
+         headers and the toolbar. A taller row would silently clip the watches. */
+      .debug-row { display: flex; flex-direction: row; align-items: center;
+                   height: 18px; padding: 0 10px; font-size: 11px;
+                   color: #e4e7eb; }
+      .debug-row:hover { background-color: #1f242b; }
+      .debug-row .k { display: inline-block; width: 148px; color: #8b95a3;
+                      white-space: nowrap; }
+      .debug-row .v { display: inline-block; flex: 1; color: #e4e7eb;
+                      white-space: nowrap; }
 
 
-      /* Code editor: gutter, current/error line, find/replace, dirty dot. */
-      .code-line .ln { display: inline-block; width: 34px; text-align: right;
-                       padding-right: 8px; margin-right: 8px; color: #6e6e6e;
-                       border-right-width: 1px; border-right-color: #2a2a2a; }
-      .code-line.hl { background-color: #2c3d56; }
-      .code-line.err { background-color: #3a2426; }
-      .code-line.err .ln { color: #e05a5a; }
-      .code-dirty { display: inline-block; color: #d9a441; font-size: 12px;
-                    margin-left: 4px; }
+      .code-dirty { display: inline-block; vertical-align: middle;
+                    color: #e0b463; font-size: 12px; margin-left: 4px; }
 
 
       .viewport-stats { display: block; position: absolute; left: 10px; top: 50px;
-                        width: 340px; height: 18px; white-space: nowrap;
-                        background-color: rgba(18,18,18,0.82); color: #9a9a9a;
-                        font-size: 10px; padding: 3px 8px;
-                        border-left-width: 2px; border-left-color: #2f8fff;
-                        pointer-events: none; }
+                        height: 20px; white-space: nowrap;
+                        background-color: rgba(16,18,22,0.82); color: #a1a8b2;
+                        font-size: 10px; padding: 4px 9px; border-radius: 3px;
+                        border-width: 1px; border-color: #262b33;
+                        letter-spacing: 0.2px; pointer-events: none; }
 
 
       .generated-rows { display: block; }
@@ -586,13 +897,126 @@
 
       .context-menu { display: none; position: absolute; left: 20px; top: 180px;
                       width: 150px; z-index: 40; }
+      /* The tile menu names its target, so right-clicking the wrong tile is
+         visible before any file is touched. */
+      .file-menu { width: 170px; }
+      .dropdown-title { display: block; padding: 5px 9px 3px 9px;
+                        color: #6d747f; font-size: 10px; letter-spacing: 0.3px;
+                        white-space: nowrap; }
+      /* Rename / import prompt: one input and two buttons, anchored inside the
+         content browser. Fixed layout, no auto height (RmlUI has no box-shadow
+         and the dock clips overflow). */
+      .file-prompt { display: none; position: absolute; left: 220px; top: 8px;
+                     width: 360px; padding: 9px 10px;
+                     background-color: #14171b; border-width: 1px;
+                     border-color: #333a45; border-radius: 4px;
+                     z-index: 45; pointer-events: auto; }
+      .file-prompt-title { display: block; color: #e4e7eb; font-size: 11px;
+                           padding-bottom: 6px; white-space: nowrap; }
+      .file-prompt input { width: 336px; height: 24px; }
+      .file-prompt-actions { display: block; padding-top: 6px; }
+      .file-prompt-actions button { margin-right: 6px; padding: 3px 10px; }
+      /* Asset preview: fixed markup filled from memory, floating over the grid
+         below the toolbar. */
+      .asset-preview { display: none; position: absolute; right: 6px; top: 32px;
+                       width: 340px; height: 92px; padding: 8px 10px;
+                       background-color: #14171b; border-width: 1px;
+                       border-color: #333a45; border-radius: 4px;
+                       z-index: 44; pointer-events: auto; }
+      .asset-preview-title { display: block; color: #e4e7eb; font-size: 12px;
+                             padding-bottom: 4px; white-space: nowrap; }
+      /* The details panel: a bigger thumbnail on the left, the four facts on
+         the right. Absolute children keep it a fixed layout. */
+      .asset-preview-img { position: absolute; left: 10px; top: 28px;
+                           width: 64px; height: 64px; }
+      .asset-preview-meta { position: absolute; left: 86px; top: 30px;
+                            right: 10px; color: #a1a8b2; font-size: 10px;
+                            white-space: nowrap; }
+      .asset-preview-path { position: absolute; left: 86px; top: 46px;
+                            right: 10px; color: #6d747f; font-size: 10px;
+                            white-space: nowrap; }
+      .asset-preview-guid { position: absolute; left: 86px; top: 62px;
+                            right: 10px; color: #4b535f; font-size: 9px;
+                            white-space: nowrap; }
+      .asset-preview-close { position: absolute; right: 6px; top: 6px;
+                             padding: 1px 7px; font-size: 10px; }
+      /* Import picker: a modal at the app root (not clipped by the dock). */
+      .import-backdrop { display: none; position: absolute; left: 0; top: 0;
+                         right: 0; bottom: 0; background-color: rgba(8,10,13,0.55);
+                         z-index: 80; pointer-events: auto; }
+      .import-picker { display: none; position: absolute; width: 560px;
+                       height: 400px; padding: 10px 12px; background-color: #14171b;
+                       border-width: 1px; border-color: #333a45; border-radius: 4px;
+                       z-index: 81; pointer-events: auto; }
+      .import-head { display: flex; flex-direction: row; align-items: center;
+                     height: 26px; }
+      .import-title { color: #e4e7eb; font-size: 12px; margin-right: 10px;
+                      white-space: nowrap; }
+      .import-head input { width: 330px; height: 20px; margin-right: 6px; }
+      .import-btn { padding: 2px 10px; margin-left: 4px; font-size: 10px; }
+      .import-dir { display: block; color: #6d747f; font-size: 10px;
+                    padding: 6px 0 4px 0; white-space: nowrap; }
+      .import-list { display: block; position: absolute; left: 12px; right: 12px;
+                     top: 66px; bottom: 44px; border-width: 1px;
+                     border-color: #262b33; background-color: #101317;
+                     padding: 2px; }
+      .import-row { display: block; height: 19px; line-height: 19px;
+                    padding: 0 6px; color: #c7d0dc; font-size: 11px;
+                    white-space: nowrap; }
+      .import-row:hover { background-color: #1c2026; }
+      .import-row.selected { background-color: #1e3147; color: #ffffff; }
+      .import-foot { display: flex; flex-direction: row; align-items: center;
+                     position: absolute; left: 12px; right: 12px; bottom: 8px;
+                     height: 26px; }
+      .import-status { color: #d7a545; font-size: 10px; width: 360px;
+                       white-space: nowrap; }
+      /* List view: a column header that sorts, aligned with the row columns
+         (tile padding 8 + icon 23 + name 240 = 263). */
+      .list-header { display: none; position: absolute; left: 210px; right: 0;
+                     top: 30px; height: 20px; padding-left: 8px;
+                     border-bottom-width: 1px; border-bottom-color: #262b33;
+                     white-space: nowrap; }
+      .col-head { background-color: transparent; border-width: 0; padding: 0;
+                  color: #6d747f; font-size: 10px; text-align: left; }
+      .col-head:hover { color: #ffffff; background-color: #2a2f38; }
+      .col-head.active { color: #7db2ff; }
+      .file-meta span { display: inline-block; }
+      .col-name { width: 263px; }
+      .col-type { width: 90px; }
+      .col-size { width: 80px; }
+      .col-date { width: 130px; }
 
 
       .float-tip { display: none; position: absolute; left: 0; top: 0;
-                   width: 190px; padding: 6px 8px; background-color: #202020;
-                   color: #d6d6d6; font-size: 11px; border-width: 1px;
-                   border-color: #454545; z-index: 60; pointer-events: none; }
-      .dock-tab.drag-source { background-color: #1d4f8c; color: #ffffff; }
+                   width: 190px; padding: 6px 8px; background-color: #1b1e24;
+                   color: #e4e7eb; font-size: 11px; border-width: 1px;
+                   border-color: #333a45; border-radius: 3px;
+                   z-index: 60; pointer-events: none; }
+      .dock-tab.drag-source { background-color: #1d4b85; color: #ffffff; }
+
+      /* Ctrl+P. The backdrop dims the editor and swallows the click that
+         dismisses the palette; the panel sits above every dock. */
+      .pal-backdrop { display: none; position: absolute; left: 0; top: 0; right: 0;
+                      bottom: 0; background-color: rgba(8,10,13,0.45);
+                      z-index: 70; pointer-events: auto; }
+      .pal-panel { display: none; position: absolute; width: 520px; height: 236px;
+                   background-color: #14171b; border-width: 1px;
+                   border-color: #333a45; border-radius: 4px;
+                   z-index: 71; pointer-events: auto; }
+      .pal-head { display: block; padding: 8px; border-bottom-width: 1px;
+                  border-bottom-color: #262b33; }
+      .pal-head input { width: 400px; height: 26px; }
+      .pal-count { display: inline-block; margin-left: 8px; color: #6d747f;
+                   font-size: 10px; }
+      .pal-row { display: none; height: 23px; line-height: 23px; padding: 0 10px;
+                 color: #c7d0dc; font-size: 11px; pointer-events: auto;
+                 border-left-width: 2px; border-left-color: transparent; }
+      .pal-row:hover { background-color: #1c2026; }
+      .pal-row.selected { background-color: #1e3147; color: #ffffff;
+                          border-left-color: #3f8cff; }
+      .pal-name { display: inline-block; }
+      .pal-hint { display: inline-block; margin-left: 10px; color: #6d747f;
+                  font-size: 10px; }
 
     </style>
   </head>
@@ -603,7 +1027,7 @@
         <button id="menu_file" class="menu-button">File</button>
         <button id="menu_edit" class="menu-button">Edit</button>
         <button id="menu_asset" class="menu-button">Assets</button>
-        <button id="menu_object" class="menu-button">GameObject</button>
+        <button id="menu_object" class="menu-button">Actor</button>
         <button id="menu_component" class="menu-button">Component</button>
         <button id="menu_view" class="menu-button">View</button>
         <button id="menu_help" class="menu-button">Help</button>
@@ -623,6 +1047,10 @@
         <button id="act_save_as" class="dropdown-item">Save Scene As...</button>
         <div class="dropdown-sep"></div>
         <button id="act_new_project" class="dropdown-item">New Project...</button>
+        <div class="dropdown-sep"></div>
+        <button id="act_recover_autosave" class="dropdown-item">Recover Autosave</button>
+        <button id="act_discard_autosave" class="dropdown-item">Discard Autosave</button>
+        <div class="dropdown-sep"></div>
         <button id="act_quit" class="dropdown-item">Quit</button>
       </div>
       <div id="dropdown_edit" class="dropdown" style="left: 108px;">
@@ -641,7 +1069,7 @@
         <button id="act_import" class="dropdown-item">Refresh Assets</button>
       </div>
       <div id="dropdown_object" class="dropdown" style="left: 220px;">
-        <button id="act_create" class="dropdown-item">Create Object</button>
+        <button id="act_create" class="dropdown-item">Create Actor</button>
         <button id="act_spawn_sprite" class="dropdown-item">Create Sprite</button>
         <div class="dropdown-sep"></div>
         <button id="act_attach_script" class="dropdown-item">Attach Script</button>
@@ -659,8 +1087,8 @@
         <button id="act_remove_rb" class="dropdown-item">- RigidBody2D</button>
       </div>
       <div id="dropdown_view" class="dropdown" style="left: 400px;">
-        <button id="act_toggle_hierarchy" class="dropdown-item">Toggle Hierarchy</button>
-        <button id="act_toggle_inspector" class="dropdown-item">Toggle Inspector</button>
+        <button id="act_toggle_hierarchy" class="dropdown-item">Toggle Outliner</button>
+        <button id="act_toggle_inspector" class="dropdown-item">Toggle Details</button>
         <button id="act_toggle_project" class="dropdown-item">Toggle Project</button>
         <button id="act_toggle_console" class="dropdown-item">Toggle Console</button>
         <div class="dropdown-sep"></div>
@@ -716,11 +1144,11 @@
       </div>
 
       <div id="left_tabbar" class="left-tabbar">
-        <button id="left_tab_hierarchy" class="left-tab active">Hierarchy</button>
-        <button id="left_tab_inspector" class="left-tab">Inspector</button>
+        <button id="left_tab_hierarchy" class="left-tab active">Outliner</button>
+        <button id="left_tab_inspector" class="left-tab">Details</button>
       </div>
       <div id="panel_hierarchy" class="panel hierarchy">
-        <div class="panel-title"><img src="assets/icons/hierarchy.png" class="title-ico"/>Hierarchy
+        <div class="panel-title"><img src="assets/icons/hierarchy.png" class="title-ico"/>Outliner
           <span class="panel-tools">
             <button id="hierarchy_add">+</button><button id="hierarchy_collapse">-</button><button id="hierarchy_float">Float</button>
           </span>
@@ -741,6 +1169,7 @@
             <button id="outliner_camera">Camera</button>
           </div>
           <div id="hierarchy_list">
+          <div id="outliner_empty" class="outliner-empty">Scene is empty. Use Create Actor.</div>
 
         <div id="hierarchy_row_0" class="tree-row">
           <button id="tree_toggle_0" class="tree-toggle">&gt;</button>
@@ -1131,7 +1560,7 @@
       </div>
 
       <div id="viewport_hole" class="viewport-hole">
-        <span class="viewport-crumb">SampleScene / Main Camera</span>
+        <span id="viewport_crumb" class="viewport-crumb">Scene / Main Camera</span>
         <span class="viewport-shading">Shaded</span>
         <span id="viewport_stats" class="viewport-stats"></span>
         <span id="vp_mode_hud" class="vp-hud vp-hud-mode">Move · Local</span>
@@ -1231,31 +1660,44 @@
       <div id="split_right" class="splitter v"></div>
       <div id="split_bottom" class="splitter h"></div>
 
+      <div id="code_tabs" class="code-tabs">
+        <div id="code_tab_0" class="code-tab"><span id="code_tab_name_0"></span><span class="tab-x">×</span></div>
+        <div id="code_tab_1" class="code-tab"><span id="code_tab_name_1"></span><span class="tab-x">×</span></div>
+        <div id="code_tab_2" class="code-tab"><span id="code_tab_name_2"></span><span class="tab-x">×</span></div>
+        <div id="code_tab_3" class="code-tab"><span id="code_tab_name_3"></span><span class="tab-x">×</span></div>
+        <div id="code_tab_4" class="code-tab"><span id="code_tab_name_4"></span><span class="tab-x">×</span></div>
+        <div id="code_tab_5" class="code-tab"><span id="code_tab_name_5"></span><span class="tab-x">×</span></div>
+        <div id="code_tab_6" class="code-tab"><span id="code_tab_name_6"></span><span class="tab-x">×</span></div>
+        <div id="code_tab_7" class="code-tab"><span id="code_tab_name_7"></span><span class="tab-x">×</span></div>
+      </div>
       <div id="code_actions" class="code-actions">
         <button id="code_edit"><img src="assets/icons/pointer.png" class="ico-sm"/></button>
         <button id="code_save"><img src="assets/icons/device-floppy.png" class="ico-sm"/></button>
         <button id="code_reload"><img src="assets/icons/refresh.png" class="ico-sm"/></button>
-        <input type="text" id="goto_line" value="1" />
+        <span class="code-sep"></span>
+        <input type="text" id="goto_line" value="1" placeholder="line" />
         <button id="code_goto"><img src="assets/icons/focus.png" class="ico-sm"/></button>
-        <input type="text" id="code_find" value="" />
+        <span class="code-sep"></span>
+        <input type="text" id="code_find" value="" placeholder="find" />
         <button id="code_find_next"><img src="assets/icons/search.png" class="ico-sm"/></button>
-        <input type="text" id="code_replace" value="" />
+        <input type="text" id="code_replace" value="" placeholder="replace" />
         <button id="code_replace_one"><img src="assets/icons/refresh.png" class="ico-sm"/></button>
         <span id="code_dirty" class="code-dirty"></span>
       </div>
       <div id="code_pane" class="code-pane"></div>
+      <div id="code_scroll_track" class="code-scroll-track"></div>
+      <div id="code_scroll_thumb" class="code-scroll-thumb"></div>
       <textarea id="code_editor" class="code-editor" rows="20" cols="60"></textarea>
       <div id="code_footer" class="code-footer"></div>
-      <div id="code_diag" class="code-diag"></div>
+      <div id="code_diag" class="code-diag"><img src="assets/icons/circle-dot.png"/><span id="code_diag_text"></span></div>
 
       <div id="panel_inspector" class="panel inspector">
-        <div class="panel-title"><img src="assets/icons/cube.png" class="title-ico"/>Inspector
+        <div class="panel-title"><img src="assets/icons/cube.png" class="title-ico"/>Details
           <span class="panel-tools"><button id="inspector_float">Float</button><button id="inspector_lock">Unlock</button></span>
         </div>
         <div class="inspector-head">
-          <img src="assets/icons/cube.png" class="title-ico"/>
           <span id="inspector_name" class="inspector-title">No selection</span>
-          <span id="inspector_type" class="type-badge">Node2D</span>
+          <span id="inspector_type" class="type-badge">Actor</span>
           <span id="inspector_multi" class="type-badge multi">1 object</span>
         </div>
         <div class="inspector-search"><input type="text" id="inspector_search" value="" /></div>
@@ -1266,7 +1708,7 @@
           <span id="cb_col" class="comp-badge"><img src="assets/icons/circle-dot.png" class="ico-sm"/>Collider</span>
           <span id="cb_script" class="comp-badge"><img src="assets/icons/file.png" class="ico-sm"/>Script</span>
         </div>
-        <div id="inspector_empty" class="inspector-empty"><img src="assets/icons/cube.png" class="title-ico"/>Select an object in the scene</div>
+        <div id="inspector_empty" class="inspector-empty"><img src="assets/icons/cube.png" class="title-ico"/>Select an actor in the scene</div>
         <div class="panel-body">
           <div id="transform_section" class="section transform">
             <div id="head_transform" class="section-head"><span id="chev_transform" class="chev">v</span><img src="assets/icons/arrows-move.png" class="ico-sm"/>Transform</div>
@@ -1324,10 +1766,13 @@
             <div id="row_light_radius" class="prop-row"><span class="prop-name">Radius</span><input type="text" id="light_reach" value="128" /></div>
             <div id="row_light_cone" class="prop-row"><span class="prop-name">Cone</span><input type="text" id="light_cone" value="45" /></div>
             <div id="row_light_dir" class="prop-row"><span class="prop-name">Direction</span><input type="text" id="light_dir_deg" value="0" /></div>
+            <div id="row_light_elevation" class="prop-row"><span class="prop-name">Elevation</span><input type="text" id="light_elevation" value="45" /></div>
+            <div id="row_light_height" class="prop-row"><span class="prop-name">Height</span><input type="text" id="light_height" value="0" /></div>
             <div class="prop-row"><span class="prop-name">Shadows</span><button id="light_shadows" class="toggle">on</button></div>
           </div>
           <div id="outline_section" class="section script">
-            <div id="head_outline" class="section-head"><span id="chev_outline" class="chev">v</span><img src="assets/icons/file-code.png" class="ico-sm"/>Script Outline</div>
+            <div id="head_outline" class="section-head"><span id="chev_outline" class="chev">v</span><img src="assets/icons/file-code.png" class="ico-sm"/>Script Outline <span id="outline_count" class="muted"></span></div>
+            <div id="outline_empty" class="outline-empty">No functions in this script yet.</div>
             <div id="outline_row_0" class="outline-row"></div>
             <div id="outline_row_1" class="outline-row"></div>
             <div id="outline_row_2" class="outline-row"></div>
@@ -1354,117 +1799,902 @@
           <button id="dock_project" class="dock-tab active">Project</button>
           <button id="dock_console" class="dock-tab"><img src="assets/icons/panel-console.png" class="ico"/>Console</button>
           <button id="dock_debug" class="dock-tab"><img src="assets/icons/bug.png" class="ico"/>Debug</button>
-          <button id="console_clear" class="dock-tab">Clear</button>
           <button id="dock_reorder" class="hidden-value">Reorder</button>
         </div>
-        <div id="dock_path" class="dock-path">Assets / <span id="dock_folder" class="here">scripts</span></div>
+        <div id="dock_path" class="dock-path"><button id="path_up" class="path-up"><img src="assets/icons/chevron-left.png" class="ico-sm"/></button><span id="crumb_0" class="crumb here">Assets</span><span id="crumb_sep_1" class="crumb-sep"> / </span><span id="crumb_1" class="crumb"></span><span id="crumb_sep_2" class="crumb-sep"></span><span id="crumb_2" class="crumb"></span><span id="crumb_sep_3" class="crumb-sep"></span><span id="crumb_3" class="crumb"></span><span id="crumb_sep_4" class="crumb-sep"></span><span id="crumb_4" class="crumb"></span><span id="crumb_sep_5" class="crumb-sep"></span><span id="crumb_5" class="crumb"></span></div>
         <div id="project_view" class="content">
-          <div class="folder-tree">
-            <div class="folder-row">Favorites</div>
-            <div class="folder-row selected">Assets</div>
-            <div id="folder_scripts" class="folder-row">  scripts</div>
-            <div id="folder_scenes" class="folder-row">  scenes</div>
-            <div id="folder_prefabs" class="folder-row">  prefabs</div>
-            <div class="folder-row">Packages</div>
+          <div id="list_header" class="list-header">
+            <button id="col_name" class="col-head col-name">Name</button>
+            <button id="col_type" class="col-head col-type">Type</button>
+            <button id="col_size" class="col-head col-size">Size</button>
+            <button id="col_date" class="col-head col-date">Date</button>
           </div>
-          <div class="tile-grid">
+          <div id="project_toolbar" class="project-toolbar">
+            <input type="text" id="browser_search" class="browser-search" placeholder="Search assets" />
+            <button id="filter_all" class="filter-chip active">All</button>
+            <button id="filter_code" class="filter-chip">Code</button>
+            <button id="filter_scene" class="filter-chip">Scenes</button>
+            <button id="filter_image" class="filter-chip">Images</button>
+            <button id="filter_audio" class="filter-chip">Audio</button>
+            <button id="filter_data" class="filter-chip">Data</button>
+            <button id="browser_sort" class="browser-tool">Name asc</button>
+            <button id="browser_list" class="browser-tool">List</button>
+            <button id="browser_zoom" class="browser-tool">Size: M</button>
+            <button id="browser_new_folder" class="browser-tool">+ Folder</button>
+            <button id="browser_import" class="browser-tool">Import</button>
+            <button id="browser_refresh" class="browser-tool">Refresh</button>
+          </div>
+          <div id="folder_tree" class="folder-tree">
+            <div class="folder-row head">PROJECT</div>
+            <div id="folder_row_0" class="folder-row"><span id="folder_label_0" class="folder-label">  Assets</span><input type="text" id="folder_edit_0" class="folder-edit" /></div>
+            <div id="folder_row_1" class="folder-row"><span id="folder_label_1" class="folder-label"></span><input type="text" id="folder_edit_1" class="folder-edit" /></div>
+            <div id="folder_row_2" class="folder-row"><span id="folder_label_2" class="folder-label"></span><input type="text" id="folder_edit_2" class="folder-edit" /></div>
+            <div id="folder_row_3" class="folder-row"><span id="folder_label_3" class="folder-label"></span><input type="text" id="folder_edit_3" class="folder-edit" /></div>
+            <div id="folder_row_4" class="folder-row"><span id="folder_label_4" class="folder-label"></span><input type="text" id="folder_edit_4" class="folder-edit" /></div>
+            <div id="folder_row_5" class="folder-row"><span id="folder_label_5" class="folder-label"></span><input type="text" id="folder_edit_5" class="folder-edit" /></div>
+            <div id="folder_row_6" class="folder-row"><span id="folder_label_6" class="folder-label"></span><input type="text" id="folder_edit_6" class="folder-edit" /></div>
+            <div id="folder_row_7" class="folder-row"><span id="folder_label_7" class="folder-label"></span><input type="text" id="folder_edit_7" class="folder-edit" /></div>
+            <div id="folder_row_8" class="folder-row"><span id="folder_label_8" class="folder-label"></span><input type="text" id="folder_edit_8" class="folder-edit" /></div>
+            <div id="folder_row_9" class="folder-row"><span id="folder_label_9" class="folder-label"></span><input type="text" id="folder_edit_9" class="folder-edit" /></div>
+            <div id="folder_row_10" class="folder-row"><span id="folder_label_10" class="folder-label"></span><input type="text" id="folder_edit_10" class="folder-edit" /></div>
+            <div id="folder_row_11" class="folder-row"><span id="folder_label_11" class="folder-label"></span><input type="text" id="folder_edit_11" class="folder-edit" /></div>
+            <div id="folder_row_12" class="folder-row"><span id="folder_label_12" class="folder-label"></span><input type="text" id="folder_edit_12" class="folder-edit" /></div>
+            <div id="folder_row_13" class="folder-row"><span id="folder_label_13" class="folder-label"></span><input type="text" id="folder_edit_13" class="folder-edit" /></div>
+            <div id="folder_row_14" class="folder-row"><span id="folder_label_14" class="folder-label"></span><input type="text" id="folder_edit_14" class="folder-edit" /></div>
+            <div id="folder_row_15" class="folder-row"><span id="folder_label_15" class="folder-label"></span><input type="text" id="folder_edit_15" class="folder-edit" /></div>
+            <div id="folder_row_16" class="folder-row"><span id="folder_label_16" class="folder-label"></span><input type="text" id="folder_edit_16" class="folder-edit" /></div>
+            <div id="folder_row_17" class="folder-row"><span id="folder_label_17" class="folder-label"></span><input type="text" id="folder_edit_17" class="folder-edit" /></div>
+            <div id="folder_row_18" class="folder-row"><span id="folder_label_18" class="folder-label"></span><input type="text" id="folder_edit_18" class="folder-edit" /></div>
+            <div id="folder_row_19" class="folder-row"><span id="folder_label_19" class="folder-label"></span><input type="text" id="folder_edit_19" class="folder-edit" /></div>
+            <div id="folder_row_20" class="folder-row"><span id="folder_label_20" class="folder-label"></span><input type="text" id="folder_edit_20" class="folder-edit" /></div>
+            <div id="folder_row_21" class="folder-row"><span id="folder_label_21" class="folder-label"></span><input type="text" id="folder_edit_21" class="folder-edit" /></div>
+            <div id="folder_row_22" class="folder-row"><span id="folder_label_22" class="folder-label"></span><input type="text" id="folder_edit_22" class="folder-edit" /></div>
+            <div id="folder_row_23" class="folder-row"><span id="folder_label_23" class="folder-label"></span><input type="text" id="folder_edit_23" class="folder-edit" /></div>
+            <div id="folder_row_24" class="folder-row"><span id="folder_label_24" class="folder-label"></span><input type="text" id="folder_edit_24" class="folder-edit" /></div>
+            <div id="folder_row_25" class="folder-row"><span id="folder_label_25" class="folder-label"></span><input type="text" id="folder_edit_25" class="folder-edit" /></div>
+            <div id="folder_row_26" class="folder-row"><span id="folder_label_26" class="folder-label"></span><input type="text" id="folder_edit_26" class="folder-edit" /></div>
+            <div id="folder_row_27" class="folder-row"><span id="folder_label_27" class="folder-label"></span><input type="text" id="folder_edit_27" class="folder-edit" /></div>
+            <div id="folder_row_28" class="folder-row"><span id="folder_label_28" class="folder-label"></span><input type="text" id="folder_edit_28" class="folder-edit" /></div>
+            <div id="folder_row_29" class="folder-row"><span id="folder_label_29" class="folder-label"></span><input type="text" id="folder_edit_29" class="folder-edit" /></div>
+            <div id="folder_row_30" class="folder-row"><span id="folder_label_30" class="folder-label"></span><input type="text" id="folder_edit_30" class="folder-edit" /></div>
+            <div id="folder_row_31" class="folder-row"><span id="folder_label_31" class="folder-label"></span><input type="text" id="folder_edit_31" class="folder-edit" /></div>
+            <div id="folder_row_32" class="folder-row"><span id="folder_label_32" class="folder-label"></span><input type="text" id="folder_edit_32" class="folder-edit" /></div>
+            <div id="folder_row_33" class="folder-row"><span id="folder_label_33" class="folder-label"></span><input type="text" id="folder_edit_33" class="folder-edit" /></div>
+            <div id="folder_row_34" class="folder-row"><span id="folder_label_34" class="folder-label"></span><input type="text" id="folder_edit_34" class="folder-edit" /></div>
+            <div id="folder_row_35" class="folder-row"><span id="folder_label_35" class="folder-label"></span><input type="text" id="folder_edit_35" class="folder-edit" /></div>
+            <div id="folder_row_36" class="folder-row"><span id="folder_label_36" class="folder-label"></span><input type="text" id="folder_edit_36" class="folder-edit" /></div>
+            <div id="folder_row_37" class="folder-row"><span id="folder_label_37" class="folder-label"></span><input type="text" id="folder_edit_37" class="folder-edit" /></div>
+            <div id="folder_row_38" class="folder-row"><span id="folder_label_38" class="folder-label"></span><input type="text" id="folder_edit_38" class="folder-edit" /></div>
+            <div id="folder_row_39" class="folder-row"><span id="folder_label_39" class="folder-label"></span><input type="text" id="folder_edit_39" class="folder-edit" /></div>
+            <div id="folder_row_40" class="folder-row"><span id="folder_label_40" class="folder-label"></span><input type="text" id="folder_edit_40" class="folder-edit" /></div>
+            <div id="folder_row_41" class="folder-row"><span id="folder_label_41" class="folder-label"></span><input type="text" id="folder_edit_41" class="folder-edit" /></div>
+            <div id="folder_row_42" class="folder-row"><span id="folder_label_42" class="folder-label"></span><input type="text" id="folder_edit_42" class="folder-edit" /></div>
+            <div id="folder_row_43" class="folder-row"><span id="folder_label_43" class="folder-label"></span><input type="text" id="folder_edit_43" class="folder-edit" /></div>
+            <div id="folder_row_44" class="folder-row"><span id="folder_label_44" class="folder-label"></span><input type="text" id="folder_edit_44" class="folder-edit" /></div>
+            <div id="folder_row_45" class="folder-row"><span id="folder_label_45" class="folder-label"></span><input type="text" id="folder_edit_45" class="folder-edit" /></div>
+            <div id="folder_row_46" class="folder-row"><span id="folder_label_46" class="folder-label"></span><input type="text" id="folder_edit_46" class="folder-edit" /></div>
+            <div id="folder_row_47" class="folder-row"><span id="folder_label_47" class="folder-label"></span><input type="text" id="folder_edit_47" class="folder-edit" /></div>
+            <div id="folder_row_48" class="folder-row"><span id="folder_label_48" class="folder-label"></span><input type="text" id="folder_edit_48" class="folder-edit" /></div>
+            <div id="folder_row_49" class="folder-row"><span id="folder_label_49" class="folder-label"></span><input type="text" id="folder_edit_49" class="folder-edit" /></div>
+            <div id="folder_row_50" class="folder-row"><span id="folder_label_50" class="folder-label"></span><input type="text" id="folder_edit_50" class="folder-edit" /></div>
+            <div id="folder_row_51" class="folder-row"><span id="folder_label_51" class="folder-label"></span><input type="text" id="folder_edit_51" class="folder-edit" /></div>
+            <div id="folder_row_52" class="folder-row"><span id="folder_label_52" class="folder-label"></span><input type="text" id="folder_edit_52" class="folder-edit" /></div>
+            <div id="folder_row_53" class="folder-row"><span id="folder_label_53" class="folder-label"></span><input type="text" id="folder_edit_53" class="folder-edit" /></div>
+            <div id="folder_row_54" class="folder-row"><span id="folder_label_54" class="folder-label"></span><input type="text" id="folder_edit_54" class="folder-edit" /></div>
+            <div id="folder_row_55" class="folder-row"><span id="folder_label_55" class="folder-label"></span><input type="text" id="folder_edit_55" class="folder-edit" /></div>
+            <div id="folder_row_56" class="folder-row"><span id="folder_label_56" class="folder-label"></span><input type="text" id="folder_edit_56" class="folder-edit" /></div>
+            <div id="folder_row_57" class="folder-row"><span id="folder_label_57" class="folder-label"></span><input type="text" id="folder_edit_57" class="folder-edit" /></div>
+            <div id="folder_row_58" class="folder-row"><span id="folder_label_58" class="folder-label"></span><input type="text" id="folder_edit_58" class="folder-edit" /></div>
+            <div id="folder_row_59" class="folder-row"><span id="folder_label_59" class="folder-label"></span><input type="text" id="folder_edit_59" class="folder-edit" /></div>
+            <div id="folder_row_60" class="folder-row"><span id="folder_label_60" class="folder-label"></span><input type="text" id="folder_edit_60" class="folder-edit" /></div>
+            <div id="folder_row_61" class="folder-row"><span id="folder_label_61" class="folder-label"></span><input type="text" id="folder_edit_61" class="folder-edit" /></div>
+            <div id="folder_row_62" class="folder-row"><span id="folder_label_62" class="folder-label"></span><input type="text" id="folder_edit_62" class="folder-edit" /></div>
+            <div id="folder_row_63" class="folder-row"><span id="folder_label_63" class="folder-label"></span><input type="text" id="folder_edit_63" class="folder-edit" /></div>
+          </div>
+          <div id="tile_grid" class="tile-grid">
 
           <div id="file_row_0" class="file-tile">
-            <div id="file_icon_0" class="file-icon">[]</div>
+            <div id="file_icon_0" class="file-icon"></div>
             <div id="file_name_0" class="file-name"></div>
+            <input type="text" id="file_edit_0" class="file-edit" />
+            <div id="file_meta_0" class="file-meta"></div>
           </div>
           <div id="file_row_1" class="file-tile">
-            <div id="file_icon_1" class="file-icon">[]</div>
+            <div id="file_icon_1" class="file-icon"></div>
             <div id="file_name_1" class="file-name"></div>
+            <input type="text" id="file_edit_1" class="file-edit" />
+            <div id="file_meta_1" class="file-meta"></div>
           </div>
           <div id="file_row_2" class="file-tile">
-            <div id="file_icon_2" class="file-icon">[]</div>
+            <div id="file_icon_2" class="file-icon"></div>
             <div id="file_name_2" class="file-name"></div>
+            <input type="text" id="file_edit_2" class="file-edit" />
+            <div id="file_meta_2" class="file-meta"></div>
           </div>
           <div id="file_row_3" class="file-tile">
-            <div id="file_icon_3" class="file-icon">[]</div>
+            <div id="file_icon_3" class="file-icon"></div>
             <div id="file_name_3" class="file-name"></div>
+            <input type="text" id="file_edit_3" class="file-edit" />
+            <div id="file_meta_3" class="file-meta"></div>
           </div>
           <div id="file_row_4" class="file-tile">
-            <div id="file_icon_4" class="file-icon">[]</div>
+            <div id="file_icon_4" class="file-icon"></div>
             <div id="file_name_4" class="file-name"></div>
+            <input type="text" id="file_edit_4" class="file-edit" />
+            <div id="file_meta_4" class="file-meta"></div>
           </div>
           <div id="file_row_5" class="file-tile">
-            <div id="file_icon_5" class="file-icon">[]</div>
+            <div id="file_icon_5" class="file-icon"></div>
             <div id="file_name_5" class="file-name"></div>
+            <input type="text" id="file_edit_5" class="file-edit" />
+            <div id="file_meta_5" class="file-meta"></div>
           </div>
           <div id="file_row_6" class="file-tile">
-            <div id="file_icon_6" class="file-icon">[]</div>
+            <div id="file_icon_6" class="file-icon"></div>
             <div id="file_name_6" class="file-name"></div>
+            <input type="text" id="file_edit_6" class="file-edit" />
+            <div id="file_meta_6" class="file-meta"></div>
           </div>
           <div id="file_row_7" class="file-tile">
-            <div id="file_icon_7" class="file-icon">[]</div>
+            <div id="file_icon_7" class="file-icon"></div>
             <div id="file_name_7" class="file-name"></div>
+            <input type="text" id="file_edit_7" class="file-edit" />
+            <div id="file_meta_7" class="file-meta"></div>
           </div>
           <div id="file_row_8" class="file-tile">
-            <div id="file_icon_8" class="file-icon">[]</div>
+            <div id="file_icon_8" class="file-icon"></div>
             <div id="file_name_8" class="file-name"></div>
+            <input type="text" id="file_edit_8" class="file-edit" />
+            <div id="file_meta_8" class="file-meta"></div>
           </div>
           <div id="file_row_9" class="file-tile">
-            <div id="file_icon_9" class="file-icon">[]</div>
+            <div id="file_icon_9" class="file-icon"></div>
             <div id="file_name_9" class="file-name"></div>
+            <input type="text" id="file_edit_9" class="file-edit" />
+            <div id="file_meta_9" class="file-meta"></div>
           </div>
           <div id="file_row_10" class="file-tile">
-            <div id="file_icon_10" class="file-icon">[]</div>
+            <div id="file_icon_10" class="file-icon"></div>
             <div id="file_name_10" class="file-name"></div>
+            <input type="text" id="file_edit_10" class="file-edit" />
+            <div id="file_meta_10" class="file-meta"></div>
           </div>
           <div id="file_row_11" class="file-tile">
-            <div id="file_icon_11" class="file-icon">[]</div>
+            <div id="file_icon_11" class="file-icon"></div>
             <div id="file_name_11" class="file-name"></div>
+            <input type="text" id="file_edit_11" class="file-edit" />
+            <div id="file_meta_11" class="file-meta"></div>
           </div>
           <div id="file_row_12" class="file-tile">
-            <div id="file_icon_12" class="file-icon">[]</div>
+            <div id="file_icon_12" class="file-icon"></div>
             <div id="file_name_12" class="file-name"></div>
+            <input type="text" id="file_edit_12" class="file-edit" />
+            <div id="file_meta_12" class="file-meta"></div>
           </div>
           <div id="file_row_13" class="file-tile">
-            <div id="file_icon_13" class="file-icon">[]</div>
+            <div id="file_icon_13" class="file-icon"></div>
             <div id="file_name_13" class="file-name"></div>
+            <input type="text" id="file_edit_13" class="file-edit" />
+            <div id="file_meta_13" class="file-meta"></div>
           </div>
           <div id="file_row_14" class="file-tile">
-            <div id="file_icon_14" class="file-icon">[]</div>
+            <div id="file_icon_14" class="file-icon"></div>
             <div id="file_name_14" class="file-name"></div>
+            <input type="text" id="file_edit_14" class="file-edit" />
+            <div id="file_meta_14" class="file-meta"></div>
           </div>
           <div id="file_row_15" class="file-tile">
-            <div id="file_icon_15" class="file-icon">[]</div>
+            <div id="file_icon_15" class="file-icon"></div>
             <div id="file_name_15" class="file-name"></div>
+            <input type="text" id="file_edit_15" class="file-edit" />
+            <div id="file_meta_15" class="file-meta"></div>
           </div>
           <div id="file_row_16" class="file-tile">
-            <div id="file_icon_16" class="file-icon">[]</div>
+            <div id="file_icon_16" class="file-icon"></div>
             <div id="file_name_16" class="file-name"></div>
+            <input type="text" id="file_edit_16" class="file-edit" />
+            <div id="file_meta_16" class="file-meta"></div>
           </div>
           <div id="file_row_17" class="file-tile">
-            <div id="file_icon_17" class="file-icon">[]</div>
+            <div id="file_icon_17" class="file-icon"></div>
             <div id="file_name_17" class="file-name"></div>
+            <input type="text" id="file_edit_17" class="file-edit" />
+            <div id="file_meta_17" class="file-meta"></div>
           </div>
           <div id="file_row_18" class="file-tile">
-            <div id="file_icon_18" class="file-icon">[]</div>
+            <div id="file_icon_18" class="file-icon"></div>
             <div id="file_name_18" class="file-name"></div>
+            <input type="text" id="file_edit_18" class="file-edit" />
+            <div id="file_meta_18" class="file-meta"></div>
           </div>
           <div id="file_row_19" class="file-tile">
-            <div id="file_icon_19" class="file-icon">[]</div>
+            <div id="file_icon_19" class="file-icon"></div>
             <div id="file_name_19" class="file-name"></div>
+            <input type="text" id="file_edit_19" class="file-edit" />
+            <div id="file_meta_19" class="file-meta"></div>
           </div>
           <div id="file_row_20" class="file-tile">
-            <div id="file_icon_20" class="file-icon">[]</div>
+            <div id="file_icon_20" class="file-icon"></div>
             <div id="file_name_20" class="file-name"></div>
+            <input type="text" id="file_edit_20" class="file-edit" />
+            <div id="file_meta_20" class="file-meta"></div>
           </div>
           <div id="file_row_21" class="file-tile">
-            <div id="file_icon_21" class="file-icon">[]</div>
+            <div id="file_icon_21" class="file-icon"></div>
             <div id="file_name_21" class="file-name"></div>
+            <input type="text" id="file_edit_21" class="file-edit" />
+            <div id="file_meta_21" class="file-meta"></div>
           </div>
           <div id="file_row_22" class="file-tile">
-            <div id="file_icon_22" class="file-icon">[]</div>
+            <div id="file_icon_22" class="file-icon"></div>
             <div id="file_name_22" class="file-name"></div>
+            <input type="text" id="file_edit_22" class="file-edit" />
+            <div id="file_meta_22" class="file-meta"></div>
           </div>
           <div id="file_row_23" class="file-tile">
-            <div id="file_icon_23" class="file-icon">[]</div>
+            <div id="file_icon_23" class="file-icon"></div>
             <div id="file_name_23" class="file-name"></div>
+            <input type="text" id="file_edit_23" class="file-edit" />
+            <div id="file_meta_23" class="file-meta"></div>
           </div>
+          <div id="file_row_24" class="file-tile">
+            <div id="file_icon_24" class="file-icon"></div>
+            <div id="file_name_24" class="file-name"></div>
+            <input type="text" id="file_edit_24" class="file-edit" />
+            <div id="file_meta_24" class="file-meta"></div>
+          </div>
+          <div id="file_row_25" class="file-tile">
+            <div id="file_icon_25" class="file-icon"></div>
+            <div id="file_name_25" class="file-name"></div>
+            <input type="text" id="file_edit_25" class="file-edit" />
+            <div id="file_meta_25" class="file-meta"></div>
+          </div>
+          <div id="file_row_26" class="file-tile">
+            <div id="file_icon_26" class="file-icon"></div>
+            <div id="file_name_26" class="file-name"></div>
+            <input type="text" id="file_edit_26" class="file-edit" />
+            <div id="file_meta_26" class="file-meta"></div>
+          </div>
+          <div id="file_row_27" class="file-tile">
+            <div id="file_icon_27" class="file-icon"></div>
+            <div id="file_name_27" class="file-name"></div>
+            <input type="text" id="file_edit_27" class="file-edit" />
+            <div id="file_meta_27" class="file-meta"></div>
+          </div>
+          <div id="file_row_28" class="file-tile">
+            <div id="file_icon_28" class="file-icon"></div>
+            <div id="file_name_28" class="file-name"></div>
+            <input type="text" id="file_edit_28" class="file-edit" />
+            <div id="file_meta_28" class="file-meta"></div>
+          </div>
+          <div id="file_row_29" class="file-tile">
+            <div id="file_icon_29" class="file-icon"></div>
+            <div id="file_name_29" class="file-name"></div>
+            <input type="text" id="file_edit_29" class="file-edit" />
+            <div id="file_meta_29" class="file-meta"></div>
+          </div>
+          <div id="file_row_30" class="file-tile">
+            <div id="file_icon_30" class="file-icon"></div>
+            <div id="file_name_30" class="file-name"></div>
+            <input type="text" id="file_edit_30" class="file-edit" />
+            <div id="file_meta_30" class="file-meta"></div>
+          </div>
+          <div id="file_row_31" class="file-tile">
+            <div id="file_icon_31" class="file-icon"></div>
+            <div id="file_name_31" class="file-name"></div>
+            <input type="text" id="file_edit_31" class="file-edit" />
+            <div id="file_meta_31" class="file-meta"></div>
+          </div>
+          <div id="file_row_32" class="file-tile">
+            <div id="file_icon_32" class="file-icon"></div>
+            <div id="file_name_32" class="file-name"></div>
+            <input type="text" id="file_edit_32" class="file-edit" />
+            <div id="file_meta_32" class="file-meta"></div>
+          </div>
+          <div id="file_row_33" class="file-tile">
+            <div id="file_icon_33" class="file-icon"></div>
+            <div id="file_name_33" class="file-name"></div>
+            <input type="text" id="file_edit_33" class="file-edit" />
+            <div id="file_meta_33" class="file-meta"></div>
+          </div>
+          <div id="file_row_34" class="file-tile">
+            <div id="file_icon_34" class="file-icon"></div>
+            <div id="file_name_34" class="file-name"></div>
+            <input type="text" id="file_edit_34" class="file-edit" />
+            <div id="file_meta_34" class="file-meta"></div>
+          </div>
+          <div id="file_row_35" class="file-tile">
+            <div id="file_icon_35" class="file-icon"></div>
+            <div id="file_name_35" class="file-name"></div>
+            <input type="text" id="file_edit_35" class="file-edit" />
+            <div id="file_meta_35" class="file-meta"></div>
+          </div>
+          <div id="file_row_36" class="file-tile">
+            <div id="file_icon_36" class="file-icon"></div>
+            <div id="file_name_36" class="file-name"></div>
+            <input type="text" id="file_edit_36" class="file-edit" />
+            <div id="file_meta_36" class="file-meta"></div>
+          </div>
+          <div id="file_row_37" class="file-tile">
+            <div id="file_icon_37" class="file-icon"></div>
+            <div id="file_name_37" class="file-name"></div>
+            <input type="text" id="file_edit_37" class="file-edit" />
+            <div id="file_meta_37" class="file-meta"></div>
+          </div>
+          <div id="file_row_38" class="file-tile">
+            <div id="file_icon_38" class="file-icon"></div>
+            <div id="file_name_38" class="file-name"></div>
+            <input type="text" id="file_edit_38" class="file-edit" />
+            <div id="file_meta_38" class="file-meta"></div>
+          </div>
+          <div id="file_row_39" class="file-tile">
+            <div id="file_icon_39" class="file-icon"></div>
+            <div id="file_name_39" class="file-name"></div>
+            <input type="text" id="file_edit_39" class="file-edit" />
+            <div id="file_meta_39" class="file-meta"></div>
+          </div>
+          <div id="file_row_40" class="file-tile">
+            <div id="file_icon_40" class="file-icon"></div>
+            <div id="file_name_40" class="file-name"></div>
+            <input type="text" id="file_edit_40" class="file-edit" />
+            <div id="file_meta_40" class="file-meta"></div>
+          </div>
+          <div id="file_row_41" class="file-tile">
+            <div id="file_icon_41" class="file-icon"></div>
+            <div id="file_name_41" class="file-name"></div>
+            <input type="text" id="file_edit_41" class="file-edit" />
+            <div id="file_meta_41" class="file-meta"></div>
+          </div>
+          <div id="file_row_42" class="file-tile">
+            <div id="file_icon_42" class="file-icon"></div>
+            <div id="file_name_42" class="file-name"></div>
+            <input type="text" id="file_edit_42" class="file-edit" />
+            <div id="file_meta_42" class="file-meta"></div>
+          </div>
+          <div id="file_row_43" class="file-tile">
+            <div id="file_icon_43" class="file-icon"></div>
+            <div id="file_name_43" class="file-name"></div>
+            <input type="text" id="file_edit_43" class="file-edit" />
+            <div id="file_meta_43" class="file-meta"></div>
+          </div>
+          <div id="file_row_44" class="file-tile">
+            <div id="file_icon_44" class="file-icon"></div>
+            <div id="file_name_44" class="file-name"></div>
+            <input type="text" id="file_edit_44" class="file-edit" />
+            <div id="file_meta_44" class="file-meta"></div>
+          </div>
+          <div id="file_row_45" class="file-tile">
+            <div id="file_icon_45" class="file-icon"></div>
+            <div id="file_name_45" class="file-name"></div>
+            <input type="text" id="file_edit_45" class="file-edit" />
+            <div id="file_meta_45" class="file-meta"></div>
+          </div>
+          <div id="file_row_46" class="file-tile">
+            <div id="file_icon_46" class="file-icon"></div>
+            <div id="file_name_46" class="file-name"></div>
+            <input type="text" id="file_edit_46" class="file-edit" />
+            <div id="file_meta_46" class="file-meta"></div>
+          </div>
+          <div id="file_row_47" class="file-tile">
+            <div id="file_icon_47" class="file-icon"></div>
+            <div id="file_name_47" class="file-name"></div>
+            <input type="text" id="file_edit_47" class="file-edit" />
+            <div id="file_meta_47" class="file-meta"></div>
+          </div>
+          <div id="file_row_48" class="file-tile">
+            <div id="file_icon_48" class="file-icon"></div>
+            <div id="file_name_48" class="file-name"></div>
+            <input type="text" id="file_edit_48" class="file-edit" />
+            <div id="file_meta_48" class="file-meta"></div>
+          </div>
+          <div id="file_row_49" class="file-tile">
+            <div id="file_icon_49" class="file-icon"></div>
+            <div id="file_name_49" class="file-name"></div>
+            <input type="text" id="file_edit_49" class="file-edit" />
+            <div id="file_meta_49" class="file-meta"></div>
+          </div>
+          <div id="file_row_50" class="file-tile">
+            <div id="file_icon_50" class="file-icon"></div>
+            <div id="file_name_50" class="file-name"></div>
+            <input type="text" id="file_edit_50" class="file-edit" />
+            <div id="file_meta_50" class="file-meta"></div>
+          </div>
+          <div id="file_row_51" class="file-tile">
+            <div id="file_icon_51" class="file-icon"></div>
+            <div id="file_name_51" class="file-name"></div>
+            <input type="text" id="file_edit_51" class="file-edit" />
+            <div id="file_meta_51" class="file-meta"></div>
+          </div>
+          <div id="file_row_52" class="file-tile">
+            <div id="file_icon_52" class="file-icon"></div>
+            <div id="file_name_52" class="file-name"></div>
+            <input type="text" id="file_edit_52" class="file-edit" />
+            <div id="file_meta_52" class="file-meta"></div>
+          </div>
+          <div id="file_row_53" class="file-tile">
+            <div id="file_icon_53" class="file-icon"></div>
+            <div id="file_name_53" class="file-name"></div>
+            <input type="text" id="file_edit_53" class="file-edit" />
+            <div id="file_meta_53" class="file-meta"></div>
+          </div>
+          <div id="file_row_54" class="file-tile">
+            <div id="file_icon_54" class="file-icon"></div>
+            <div id="file_name_54" class="file-name"></div>
+            <input type="text" id="file_edit_54" class="file-edit" />
+            <div id="file_meta_54" class="file-meta"></div>
+          </div>
+          <div id="file_row_55" class="file-tile">
+            <div id="file_icon_55" class="file-icon"></div>
+            <div id="file_name_55" class="file-name"></div>
+            <input type="text" id="file_edit_55" class="file-edit" />
+            <div id="file_meta_55" class="file-meta"></div>
+          </div>
+          <div id="file_row_56" class="file-tile">
+            <div id="file_icon_56" class="file-icon"></div>
+            <div id="file_name_56" class="file-name"></div>
+            <input type="text" id="file_edit_56" class="file-edit" />
+            <div id="file_meta_56" class="file-meta"></div>
+          </div>
+          <div id="file_row_57" class="file-tile">
+            <div id="file_icon_57" class="file-icon"></div>
+            <div id="file_name_57" class="file-name"></div>
+            <input type="text" id="file_edit_57" class="file-edit" />
+            <div id="file_meta_57" class="file-meta"></div>
+          </div>
+          <div id="file_row_58" class="file-tile">
+            <div id="file_icon_58" class="file-icon"></div>
+            <div id="file_name_58" class="file-name"></div>
+            <input type="text" id="file_edit_58" class="file-edit" />
+            <div id="file_meta_58" class="file-meta"></div>
+          </div>
+          <div id="file_row_59" class="file-tile">
+            <div id="file_icon_59" class="file-icon"></div>
+            <div id="file_name_59" class="file-name"></div>
+            <input type="text" id="file_edit_59" class="file-edit" />
+            <div id="file_meta_59" class="file-meta"></div>
+          </div>
+          <div id="file_row_60" class="file-tile">
+            <div id="file_icon_60" class="file-icon"></div>
+            <div id="file_name_60" class="file-name"></div>
+            <input type="text" id="file_edit_60" class="file-edit" />
+            <div id="file_meta_60" class="file-meta"></div>
+          </div>
+          <div id="file_row_61" class="file-tile">
+            <div id="file_icon_61" class="file-icon"></div>
+            <div id="file_name_61" class="file-name"></div>
+            <input type="text" id="file_edit_61" class="file-edit" />
+            <div id="file_meta_61" class="file-meta"></div>
+          </div>
+          <div id="file_row_62" class="file-tile">
+            <div id="file_icon_62" class="file-icon"></div>
+            <div id="file_name_62" class="file-name"></div>
+            <input type="text" id="file_edit_62" class="file-edit" />
+            <div id="file_meta_62" class="file-meta"></div>
+          </div>
+          <div id="file_row_63" class="file-tile">
+            <div id="file_icon_63" class="file-icon"></div>
+            <div id="file_name_63" class="file-name"></div>
+            <input type="text" id="file_edit_63" class="file-edit" />
+            <div id="file_meta_63" class="file-meta"></div>
+          </div>
+          <div id="file_row_64" class="file-tile">
+            <div id="file_icon_64" class="file-icon"></div>
+            <div id="file_name_64" class="file-name"></div>
+            <input type="text" id="file_edit_64" class="file-edit" />
+            <div id="file_meta_64" class="file-meta"></div>
+          </div>
+          <div id="file_row_65" class="file-tile">
+            <div id="file_icon_65" class="file-icon"></div>
+            <div id="file_name_65" class="file-name"></div>
+            <input type="text" id="file_edit_65" class="file-edit" />
+            <div id="file_meta_65" class="file-meta"></div>
+          </div>
+          <div id="file_row_66" class="file-tile">
+            <div id="file_icon_66" class="file-icon"></div>
+            <div id="file_name_66" class="file-name"></div>
+            <input type="text" id="file_edit_66" class="file-edit" />
+            <div id="file_meta_66" class="file-meta"></div>
+          </div>
+          <div id="file_row_67" class="file-tile">
+            <div id="file_icon_67" class="file-icon"></div>
+            <div id="file_name_67" class="file-name"></div>
+            <input type="text" id="file_edit_67" class="file-edit" />
+            <div id="file_meta_67" class="file-meta"></div>
+          </div>
+          <div id="file_row_68" class="file-tile">
+            <div id="file_icon_68" class="file-icon"></div>
+            <div id="file_name_68" class="file-name"></div>
+            <input type="text" id="file_edit_68" class="file-edit" />
+            <div id="file_meta_68" class="file-meta"></div>
+          </div>
+          <div id="file_row_69" class="file-tile">
+            <div id="file_icon_69" class="file-icon"></div>
+            <div id="file_name_69" class="file-name"></div>
+            <input type="text" id="file_edit_69" class="file-edit" />
+            <div id="file_meta_69" class="file-meta"></div>
+          </div>
+          <div id="file_row_70" class="file-tile">
+            <div id="file_icon_70" class="file-icon"></div>
+            <div id="file_name_70" class="file-name"></div>
+            <input type="text" id="file_edit_70" class="file-edit" />
+            <div id="file_meta_70" class="file-meta"></div>
+          </div>
+          <div id="file_row_71" class="file-tile">
+            <div id="file_icon_71" class="file-icon"></div>
+            <div id="file_name_71" class="file-name"></div>
+            <input type="text" id="file_edit_71" class="file-edit" />
+            <div id="file_meta_71" class="file-meta"></div>
+          </div>
+          <div id="file_row_72" class="file-tile">
+            <div id="file_icon_72" class="file-icon"></div>
+            <div id="file_name_72" class="file-name"></div>
+            <input type="text" id="file_edit_72" class="file-edit" />
+            <div id="file_meta_72" class="file-meta"></div>
+          </div>
+          <div id="file_row_73" class="file-tile">
+            <div id="file_icon_73" class="file-icon"></div>
+            <div id="file_name_73" class="file-name"></div>
+            <input type="text" id="file_edit_73" class="file-edit" />
+            <div id="file_meta_73" class="file-meta"></div>
+          </div>
+          <div id="file_row_74" class="file-tile">
+            <div id="file_icon_74" class="file-icon"></div>
+            <div id="file_name_74" class="file-name"></div>
+            <input type="text" id="file_edit_74" class="file-edit" />
+            <div id="file_meta_74" class="file-meta"></div>
+          </div>
+          <div id="file_row_75" class="file-tile">
+            <div id="file_icon_75" class="file-icon"></div>
+            <div id="file_name_75" class="file-name"></div>
+            <input type="text" id="file_edit_75" class="file-edit" />
+            <div id="file_meta_75" class="file-meta"></div>
+          </div>
+          <div id="file_row_76" class="file-tile">
+            <div id="file_icon_76" class="file-icon"></div>
+            <div id="file_name_76" class="file-name"></div>
+            <input type="text" id="file_edit_76" class="file-edit" />
+            <div id="file_meta_76" class="file-meta"></div>
+          </div>
+          <div id="file_row_77" class="file-tile">
+            <div id="file_icon_77" class="file-icon"></div>
+            <div id="file_name_77" class="file-name"></div>
+            <input type="text" id="file_edit_77" class="file-edit" />
+            <div id="file_meta_77" class="file-meta"></div>
+          </div>
+          <div id="file_row_78" class="file-tile">
+            <div id="file_icon_78" class="file-icon"></div>
+            <div id="file_name_78" class="file-name"></div>
+            <input type="text" id="file_edit_78" class="file-edit" />
+            <div id="file_meta_78" class="file-meta"></div>
+          </div>
+          <div id="file_row_79" class="file-tile">
+            <div id="file_icon_79" class="file-icon"></div>
+            <div id="file_name_79" class="file-name"></div>
+            <input type="text" id="file_edit_79" class="file-edit" />
+            <div id="file_meta_79" class="file-meta"></div>
+          </div>
+          <div id="file_row_80" class="file-tile">
+            <div id="file_icon_80" class="file-icon"></div>
+            <div id="file_name_80" class="file-name"></div>
+            <input type="text" id="file_edit_80" class="file-edit" />
+            <div id="file_meta_80" class="file-meta"></div>
+          </div>
+          <div id="file_row_81" class="file-tile">
+            <div id="file_icon_81" class="file-icon"></div>
+            <div id="file_name_81" class="file-name"></div>
+            <input type="text" id="file_edit_81" class="file-edit" />
+            <div id="file_meta_81" class="file-meta"></div>
+          </div>
+          <div id="file_row_82" class="file-tile">
+            <div id="file_icon_82" class="file-icon"></div>
+            <div id="file_name_82" class="file-name"></div>
+            <input type="text" id="file_edit_82" class="file-edit" />
+            <div id="file_meta_82" class="file-meta"></div>
+          </div>
+          <div id="file_row_83" class="file-tile">
+            <div id="file_icon_83" class="file-icon"></div>
+            <div id="file_name_83" class="file-name"></div>
+            <input type="text" id="file_edit_83" class="file-edit" />
+            <div id="file_meta_83" class="file-meta"></div>
+          </div>
+          <div id="file_row_84" class="file-tile">
+            <div id="file_icon_84" class="file-icon"></div>
+            <div id="file_name_84" class="file-name"></div>
+            <input type="text" id="file_edit_84" class="file-edit" />
+            <div id="file_meta_84" class="file-meta"></div>
+          </div>
+          <div id="file_row_85" class="file-tile">
+            <div id="file_icon_85" class="file-icon"></div>
+            <div id="file_name_85" class="file-name"></div>
+            <input type="text" id="file_edit_85" class="file-edit" />
+            <div id="file_meta_85" class="file-meta"></div>
+          </div>
+          <div id="file_row_86" class="file-tile">
+            <div id="file_icon_86" class="file-icon"></div>
+            <div id="file_name_86" class="file-name"></div>
+            <input type="text" id="file_edit_86" class="file-edit" />
+            <div id="file_meta_86" class="file-meta"></div>
+          </div>
+          <div id="file_row_87" class="file-tile">
+            <div id="file_icon_87" class="file-icon"></div>
+            <div id="file_name_87" class="file-name"></div>
+            <input type="text" id="file_edit_87" class="file-edit" />
+            <div id="file_meta_87" class="file-meta"></div>
+          </div>
+          <div id="file_row_88" class="file-tile">
+            <div id="file_icon_88" class="file-icon"></div>
+            <div id="file_name_88" class="file-name"></div>
+            <input type="text" id="file_edit_88" class="file-edit" />
+            <div id="file_meta_88" class="file-meta"></div>
+          </div>
+          <div id="file_row_89" class="file-tile">
+            <div id="file_icon_89" class="file-icon"></div>
+            <div id="file_name_89" class="file-name"></div>
+            <input type="text" id="file_edit_89" class="file-edit" />
+            <div id="file_meta_89" class="file-meta"></div>
+          </div>
+          <div id="file_row_90" class="file-tile">
+            <div id="file_icon_90" class="file-icon"></div>
+            <div id="file_name_90" class="file-name"></div>
+            <input type="text" id="file_edit_90" class="file-edit" />
+            <div id="file_meta_90" class="file-meta"></div>
+          </div>
+          <div id="file_row_91" class="file-tile">
+            <div id="file_icon_91" class="file-icon"></div>
+            <div id="file_name_91" class="file-name"></div>
+            <input type="text" id="file_edit_91" class="file-edit" />
+            <div id="file_meta_91" class="file-meta"></div>
+          </div>
+          <div id="file_row_92" class="file-tile">
+            <div id="file_icon_92" class="file-icon"></div>
+            <div id="file_name_92" class="file-name"></div>
+            <input type="text" id="file_edit_92" class="file-edit" />
+            <div id="file_meta_92" class="file-meta"></div>
+          </div>
+          <div id="file_row_93" class="file-tile">
+            <div id="file_icon_93" class="file-icon"></div>
+            <div id="file_name_93" class="file-name"></div>
+            <input type="text" id="file_edit_93" class="file-edit" />
+            <div id="file_meta_93" class="file-meta"></div>
+          </div>
+          <div id="file_row_94" class="file-tile">
+            <div id="file_icon_94" class="file-icon"></div>
+            <div id="file_name_94" class="file-name"></div>
+            <input type="text" id="file_edit_94" class="file-edit" />
+            <div id="file_meta_94" class="file-meta"></div>
+          </div>
+          <div id="file_row_95" class="file-tile">
+            <div id="file_icon_95" class="file-icon"></div>
+            <div id="file_name_95" class="file-name"></div>
+            <input type="text" id="file_edit_95" class="file-edit" />
+            <div id="file_meta_95" class="file-meta"></div>
+          </div>
+          <div id="file_row_96" class="file-tile">
+            <div id="file_icon_96" class="file-icon"></div>
+            <div id="file_name_96" class="file-name"></div>
+            <input type="text" id="file_edit_96" class="file-edit" />
+            <div id="file_meta_96" class="file-meta"></div>
+          </div>
+          <div id="file_row_97" class="file-tile">
+            <div id="file_icon_97" class="file-icon"></div>
+            <div id="file_name_97" class="file-name"></div>
+            <input type="text" id="file_edit_97" class="file-edit" />
+            <div id="file_meta_97" class="file-meta"></div>
+          </div>
+          <div id="file_row_98" class="file-tile">
+            <div id="file_icon_98" class="file-icon"></div>
+            <div id="file_name_98" class="file-name"></div>
+            <input type="text" id="file_edit_98" class="file-edit" />
+            <div id="file_meta_98" class="file-meta"></div>
+          </div>
+          <div id="file_row_99" class="file-tile">
+            <div id="file_icon_99" class="file-icon"></div>
+            <div id="file_name_99" class="file-name"></div>
+            <input type="text" id="file_edit_99" class="file-edit" />
+            <div id="file_meta_99" class="file-meta"></div>
+          </div>
+          <div id="file_row_100" class="file-tile">
+            <div id="file_icon_100" class="file-icon"></div>
+            <div id="file_name_100" class="file-name"></div>
+            <input type="text" id="file_edit_100" class="file-edit" />
+            <div id="file_meta_100" class="file-meta"></div>
+          </div>
+          <div id="file_row_101" class="file-tile">
+            <div id="file_icon_101" class="file-icon"></div>
+            <div id="file_name_101" class="file-name"></div>
+            <input type="text" id="file_edit_101" class="file-edit" />
+            <div id="file_meta_101" class="file-meta"></div>
+          </div>
+          <div id="file_row_102" class="file-tile">
+            <div id="file_icon_102" class="file-icon"></div>
+            <div id="file_name_102" class="file-name"></div>
+            <input type="text" id="file_edit_102" class="file-edit" />
+            <div id="file_meta_102" class="file-meta"></div>
+          </div>
+          <div id="file_row_103" class="file-tile">
+            <div id="file_icon_103" class="file-icon"></div>
+            <div id="file_name_103" class="file-name"></div>
+            <input type="text" id="file_edit_103" class="file-edit" />
+            <div id="file_meta_103" class="file-meta"></div>
+          </div>
+          <div id="file_row_104" class="file-tile">
+            <div id="file_icon_104" class="file-icon"></div>
+            <div id="file_name_104" class="file-name"></div>
+            <input type="text" id="file_edit_104" class="file-edit" />
+            <div id="file_meta_104" class="file-meta"></div>
+          </div>
+          <div id="file_row_105" class="file-tile">
+            <div id="file_icon_105" class="file-icon"></div>
+            <div id="file_name_105" class="file-name"></div>
+            <input type="text" id="file_edit_105" class="file-edit" />
+            <div id="file_meta_105" class="file-meta"></div>
+          </div>
+          <div id="file_row_106" class="file-tile">
+            <div id="file_icon_106" class="file-icon"></div>
+            <div id="file_name_106" class="file-name"></div>
+            <input type="text" id="file_edit_106" class="file-edit" />
+            <div id="file_meta_106" class="file-meta"></div>
+          </div>
+          <div id="file_row_107" class="file-tile">
+            <div id="file_icon_107" class="file-icon"></div>
+            <div id="file_name_107" class="file-name"></div>
+            <input type="text" id="file_edit_107" class="file-edit" />
+            <div id="file_meta_107" class="file-meta"></div>
+          </div>
+          <div id="file_row_108" class="file-tile">
+            <div id="file_icon_108" class="file-icon"></div>
+            <div id="file_name_108" class="file-name"></div>
+            <input type="text" id="file_edit_108" class="file-edit" />
+            <div id="file_meta_108" class="file-meta"></div>
+          </div>
+          <div id="file_row_109" class="file-tile">
+            <div id="file_icon_109" class="file-icon"></div>
+            <div id="file_name_109" class="file-name"></div>
+            <input type="text" id="file_edit_109" class="file-edit" />
+            <div id="file_meta_109" class="file-meta"></div>
+          </div>
+          <div id="file_row_110" class="file-tile">
+            <div id="file_icon_110" class="file-icon"></div>
+            <div id="file_name_110" class="file-name"></div>
+            <input type="text" id="file_edit_110" class="file-edit" />
+            <div id="file_meta_110" class="file-meta"></div>
+          </div>
+          <div id="file_row_111" class="file-tile">
+            <div id="file_icon_111" class="file-icon"></div>
+            <div id="file_name_111" class="file-name"></div>
+            <input type="text" id="file_edit_111" class="file-edit" />
+            <div id="file_meta_111" class="file-meta"></div>
+          </div>
+          <div id="file_row_112" class="file-tile">
+            <div id="file_icon_112" class="file-icon"></div>
+            <div id="file_name_112" class="file-name"></div>
+            <input type="text" id="file_edit_112" class="file-edit" />
+            <div id="file_meta_112" class="file-meta"></div>
+          </div>
+          <div id="file_row_113" class="file-tile">
+            <div id="file_icon_113" class="file-icon"></div>
+            <div id="file_name_113" class="file-name"></div>
+            <input type="text" id="file_edit_113" class="file-edit" />
+            <div id="file_meta_113" class="file-meta"></div>
+          </div>
+          <div id="file_row_114" class="file-tile">
+            <div id="file_icon_114" class="file-icon"></div>
+            <div id="file_name_114" class="file-name"></div>
+            <input type="text" id="file_edit_114" class="file-edit" />
+            <div id="file_meta_114" class="file-meta"></div>
+          </div>
+          <div id="file_row_115" class="file-tile">
+            <div id="file_icon_115" class="file-icon"></div>
+            <div id="file_name_115" class="file-name"></div>
+            <input type="text" id="file_edit_115" class="file-edit" />
+            <div id="file_meta_115" class="file-meta"></div>
+          </div>
+          <div id="file_row_116" class="file-tile">
+            <div id="file_icon_116" class="file-icon"></div>
+            <div id="file_name_116" class="file-name"></div>
+            <input type="text" id="file_edit_116" class="file-edit" />
+            <div id="file_meta_116" class="file-meta"></div>
+          </div>
+          <div id="file_row_117" class="file-tile">
+            <div id="file_icon_117" class="file-icon"></div>
+            <div id="file_name_117" class="file-name"></div>
+            <input type="text" id="file_edit_117" class="file-edit" />
+            <div id="file_meta_117" class="file-meta"></div>
+          </div>
+          <div id="file_row_118" class="file-tile">
+            <div id="file_icon_118" class="file-icon"></div>
+            <div id="file_name_118" class="file-name"></div>
+            <input type="text" id="file_edit_118" class="file-edit" />
+            <div id="file_meta_118" class="file-meta"></div>
+          </div>
+          <div id="file_row_119" class="file-tile">
+            <div id="file_icon_119" class="file-icon"></div>
+            <div id="file_name_119" class="file-name"></div>
+            <input type="text" id="file_edit_119" class="file-edit" />
+            <div id="file_meta_119" class="file-meta"></div>
+          </div>
+          <div id="file_row_120" class="file-tile">
+            <div id="file_icon_120" class="file-icon"></div>
+            <div id="file_name_120" class="file-name"></div>
+            <input type="text" id="file_edit_120" class="file-edit" />
+            <div id="file_meta_120" class="file-meta"></div>
+          </div>
+          <div id="file_row_121" class="file-tile">
+            <div id="file_icon_121" class="file-icon"></div>
+            <div id="file_name_121" class="file-name"></div>
+            <input type="text" id="file_edit_121" class="file-edit" />
+            <div id="file_meta_121" class="file-meta"></div>
+          </div>
+          <div id="file_row_122" class="file-tile">
+            <div id="file_icon_122" class="file-icon"></div>
+            <div id="file_name_122" class="file-name"></div>
+            <input type="text" id="file_edit_122" class="file-edit" />
+            <div id="file_meta_122" class="file-meta"></div>
+          </div>
+          <div id="file_row_123" class="file-tile">
+            <div id="file_icon_123" class="file-icon"></div>
+            <div id="file_name_123" class="file-name"></div>
+            <input type="text" id="file_edit_123" class="file-edit" />
+            <div id="file_meta_123" class="file-meta"></div>
+          </div>
+          <div id="file_row_124" class="file-tile">
+            <div id="file_icon_124" class="file-icon"></div>
+            <div id="file_name_124" class="file-name"></div>
+            <input type="text" id="file_edit_124" class="file-edit" />
+            <div id="file_meta_124" class="file-meta"></div>
+          </div>
+          <div id="file_row_125" class="file-tile">
+            <div id="file_icon_125" class="file-icon"></div>
+            <div id="file_name_125" class="file-name"></div>
+            <input type="text" id="file_edit_125" class="file-edit" />
+            <div id="file_meta_125" class="file-meta"></div>
+          </div>
+          <div id="file_row_126" class="file-tile">
+            <div id="file_icon_126" class="file-icon"></div>
+            <div id="file_name_126" class="file-name"></div>
+            <input type="text" id="file_edit_126" class="file-edit" />
+            <div id="file_meta_126" class="file-meta"></div>
+          </div>
+          <div id="file_row_127" class="file-tile">
+            <div id="file_icon_127" class="file-icon"></div>
+            <div id="file_name_127" class="file-name"></div>
+            <input type="text" id="file_edit_127" class="file-edit" />
+            <div id="file_meta_127" class="file-meta"></div>
+          </div>
+          </div>
+          <div id="marquee_box" class="marquee-box"></div>
+          <div id="project_empty" class="project-empty">This folder is empty.</div>
+          <div id="project_details" class="project-details">
+            <span id="details_name" class="details-name">No asset selected</span>
+            <span id="details_meta" class="details-meta"></span>
+          </div>
+          <div id="asset_preview" class="asset-preview">
+            <div id="preview_title" class="asset-preview-title">Preview</div>
+            <img id="preview_img" class="asset-preview-img" src="assets/icons/file.png" />
+            <div id="preview_meta" class="asset-preview-meta"></div>
+            <div id="preview_path" class="asset-preview-path"></div>
+            <div id="preview_guid" class="asset-preview-guid"></div>
+            <button id="preview_close" class="asset-preview-close">Close</button>
+          </div>
+          <div id="file_context" class="dropdown context-menu file-menu">
+            <div id="file_ctx_name" class="dropdown-title"></div>
+            <button id="tile_rename" class="dropdown-item">Rename...</button>
+            <button id="tile_duplicate" class="dropdown-item">Duplicate</button>
+            <button id="tile_delete" class="dropdown-item">Delete</button>
+            <div class="dropdown-sep"></div>
+            <button id="tile_open_external" class="dropdown-item">Open Externally</button>
+            <button id="tile_copy_path" class="dropdown-item">Copy Path</button>
+            <div class="dropdown-sep"></div>
+            <button id="tile_import" class="dropdown-item">Import File...</button>
+            <button id="folder_new" class="dropdown-item">New Folder...</button>
+          </div>
+          <div id="file_prompt" class="file-prompt">
+            <div id="file_prompt_title" class="file-prompt-title">Rename file</div>
+            <input type="text" id="file_prompt_input" value="" />
+            <div class="file-prompt-actions">
+              <button id="file_prompt_apply">Apply</button>
+              <button id="file_prompt_cancel">Cancel</button>
+            </div>
           </div>
         </div>
         <div id="console_view" class="console" style="display: none;">
@@ -1474,8 +2704,11 @@
           <button id="console_info">Info</button>
           <button id="console_warn">Warn</button>
           <button id="console_err">Error</button>
+          <button id="console_clear"><img src="assets/icons/trash.png" class="ico-sm"/>Clear</button>
           <span id="console_count" class="console-count">0 entries</span>
         </div>
+        <div id="console_empty" class="console-empty">No output yet. Lua prints and engine logs appear here.</div>
+
 
         <div id="console_row_0" class="console-row"></div>
         <div id="console_row_1" class="console-row"></div>
@@ -1503,13 +2736,21 @@
         <div id="console_row_23" class="console-row"></div>
         </div>
         <div id="debug_view" class="debug" style="display: none;">
-          <div class="debug-head">Debug / Lua <span id="debug_state" class="debug-state">running</span></div>
+          <div class="debug-head">
+            <img src="assets/icons/bug.png" class="title-ico"/>
+            <span class="debug-title">Debug / Lua</span>
+            <span id="debug_state" class="debug-state">running</span>
+          </div>
           <div class="debug-controls">
+            <button id="dbg_play"><img src="assets/icons/player-play.png" class="ico-sm"/>Play</button>
             <button id="dbg_step"><img src="assets/icons/player-skip-forward.png" class="ico-sm"/>Step</button>
-            <button id="dbg_play"><img src="assets/icons/player-play.png" class="ico-sm"/>Play / Pause</button>
-            <button id="dbg_break"><img src="assets/icons/circle-dot.png" class="ico-sm"/>Toggle Breakpoint</button>
-            <input type="text" id="dbg_line" value="0" />
-            <input type="text" id="dbg_watch" value="self.hp" />
+            <button id="dbg_break"><img src="assets/icons/circle-dot.png" class="ico-sm"/>Breakpoint</button>
+            <span class="debug-sep"></span>
+            <span class="debug-field"><span class="debug-label">Line</span><input type="text" id="dbg_line" value="0" /></span>
+            <span class="debug-field"><span class="debug-label">Watch</span><input type="text" id="dbg_watch" value="self.hp" /></span>
+            <span class="debug-sep"></span>
+            <button id="dbg_parallel">Parallel Lua</button>
+            <span class="debug-field"><span class="debug-label">Workers</span><input type="text" id="dbg_workers" value="4" /></span>
           </div>
           <div class="debug-section">SESSION</div>
           <div id="debug_row_0" class="debug-row"></div>
@@ -1529,8 +2770,60 @@
         </div>
       </div>
 
+      <!-- Ctrl+P: one overlay, one filter box, eight preallocated rows. -->
+      <div id="pal_backdrop" class="pal-backdrop"></div>
+      <div id="pal_panel" class="pal-panel">
+        <div class="pal-head">
+          <input type="text" id="pal_input" value="" placeholder="Go to file..." />
+          <span id="pal_count" class="pal-count"></span>
+        </div>
+        <div id="pal_row_0" class="pal-row"><span id="pal_row_name_0" class="pal-name"></span><span id="pal_row_hint_0" class="pal-hint"></span></div>
+        <div id="pal_row_1" class="pal-row"><span id="pal_row_name_1" class="pal-name"></span><span id="pal_row_hint_1" class="pal-hint"></span></div>
+        <div id="pal_row_2" class="pal-row"><span id="pal_row_name_2" class="pal-name"></span><span id="pal_row_hint_2" class="pal-hint"></span></div>
+        <div id="pal_row_3" class="pal-row"><span id="pal_row_name_3" class="pal-name"></span><span id="pal_row_hint_3" class="pal-hint"></span></div>
+        <div id="pal_row_4" class="pal-row"><span id="pal_row_name_4" class="pal-name"></span><span id="pal_row_hint_4" class="pal-hint"></span></div>
+        <div id="pal_row_5" class="pal-row"><span id="pal_row_name_5" class="pal-name"></span><span id="pal_row_hint_5" class="pal-hint"></span></div>
+        <div id="pal_row_6" class="pal-row"><span id="pal_row_name_6" class="pal-name"></span><span id="pal_row_hint_6" class="pal-hint"></span></div>
+        <div id="pal_row_7" class="pal-row"><span id="pal_row_name_7" class="pal-name"></span><span id="pal_row_hint_7" class="pal-hint"></span></div>
+      </div>
+
       <div id="float_tip" class="float-tip"></div>
       <div id="status_bar" class="status">ready</div>
+
+      <!-- Import picker: a fixed-row directory browser. `main` fills the
+           listing outside the frame; the driver draws and selects it. -->
+      <div id="import_backdrop" class="import-backdrop"></div>
+      <div id="import_picker" class="import-picker">
+        <div class="import-head">
+          <span class="import-title">Import asset</span>
+          <input type="text" id="import_path" value="" />
+          <button id="import_go" class="import-btn">Go</button>
+          <button id="import_up" class="import-btn">Up</button>
+        </div>
+        <div id="import_dir" class="import-dir"></div>
+        <div class="import-list">
+          <div id="import_row_0" class="import-row"></div>
+          <div id="import_row_1" class="import-row"></div>
+          <div id="import_row_2" class="import-row"></div>
+          <div id="import_row_3" class="import-row"></div>
+          <div id="import_row_4" class="import-row"></div>
+          <div id="import_row_5" class="import-row"></div>
+          <div id="import_row_6" class="import-row"></div>
+          <div id="import_row_7" class="import-row"></div>
+          <div id="import_row_8" class="import-row"></div>
+          <div id="import_row_9" class="import-row"></div>
+          <div id="import_row_10" class="import-row"></div>
+          <div id="import_row_11" class="import-row"></div>
+          <div id="import_row_12" class="import-row"></div>
+          <div id="import_row_13" class="import-row"></div>
+        </div>
+        <div class="import-foot">
+          <span id="import_status" class="import-status"></span>
+          <button id="import_browse" class="import-btn">Desktop...</button>
+          <button id="import_apply" class="import-btn">Import</button>
+          <button id="import_cancel" class="import-btn">Cancel</button>
+        </div>
+      </div>
     </div>
 
   </body>

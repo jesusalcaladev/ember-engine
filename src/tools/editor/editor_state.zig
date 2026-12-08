@@ -209,7 +209,7 @@ const PendingSet = struct {
 
 /// Intents that are one act of history, or one file operation. Queued by name
 /// so the order the user clicked them is the order they happen in.
-const Action = enum { create, duplicate, delete, save, open, new_scene, undo, redo, spawn_sprite, begin_play, end_play, create_prefab, instantiate_prefab, revert_prefab, autosave, reload_scene };
+const Action = enum { create, duplicate, delete, save, open, new_scene, undo, redo, spawn_sprite, begin_play, end_play, create_prefab, instantiate_prefab, revert_prefab, autosave, discard_autosave, reload_scene };
 
 /// A document-destructive command waiting on unsaved-work confirmation. Three
 /// of them (New, Open, Quit) can replace or discard the whole scene, so none is
@@ -851,6 +851,14 @@ pub const Editor = struct {
         self.pushAction(.open);
     }
 
+    /// The content browser's "open this scene" click. Same target as
+    /// `openFile`, but it goes through the unsaved-work confirmation the File
+    /// menu uses: a tile click must not replace a dirty world silently.
+    pub fn requestOpenSceneFile(self: *Editor, p: []const u8) void {
+        self.setPath(&self.open_path, &self.open_path_len, p);
+        self.requestDestructive(.open, .open);
+    }
+
     pub fn world(self: *Editor) *ecs.World {
         return self.model.world();
     }
@@ -1156,6 +1164,34 @@ pub const Editor = struct {
         self.setSceneFile(path);
         self.save_as_open = false;
         self.requestSave();
+    }
+
+    /// Toggles scripts.parallel in project.config and persists it.
+    pub fn toggleParallelLua(self: *Editor) void {
+        const cfg = self.project_config orelse {
+            self.log(.warn, "parallel Lua: no project.config loaded", .{});
+            return;
+        };
+        cfg.scripts.parallel = !cfg.scripts.parallel;
+        cfg.dirty = true;
+        engine.project.config.save(cfg, engine.project.config.default_path) catch |err| {
+            self.log(.warn, "parallel Lua: save failed ({s})", .{@errorName(err)});
+            return;
+        };
+        self.log(.success, "parallel Lua: {s} (restart runtime to apply)", .{if (cfg.scripts.parallel) "enabled" else "disabled"});
+    }
+
+    pub fn setParallelWorkers(self: *Editor, workers: i32) void {
+        const cfg = self.project_config orelse return;
+        const clamped: i32 = std.math.clamp(workers, 1, 64);
+        if (cfg.scripts.parallel_workers == clamped) return;
+        cfg.scripts.parallel_workers = clamped;
+        cfg.dirty = true;
+        engine.project.config.save(cfg, engine.project.config.default_path) catch |err| {
+            self.log(.warn, "parallel Lua: save failed ({s})", .{@errorName(err)});
+            return;
+        };
+        self.log(.success, "parallel Lua workers: {d} (restart runtime to apply)", .{clamped});
     }
 
     /// Snapshots the LIVE mixer into `project.config.audio` and writes the file.
@@ -1464,6 +1500,9 @@ pub const Editor = struct {
     /// allocates and a frame may not.
     pub fn tickAutosave(self: *Editor, dt: f32) bool {
         if (self.autosave_interval_s <= 0) return false;
+        // A recovery file must describe the world the user can come back to,
+        // never a played one: Stop will throw that world away anyway.
+        if (self.play != .stopped) return false;
         if (!self.dirty) {
             // Not dirty: reset the timer, so the first edit after a long idle
             // does not autosave immediately.
@@ -1499,6 +1538,18 @@ pub const Editor = struct {
     /// Restores the recovery file over the current scene, if there is one.
     pub fn requestRecoverAutosave(self: *Editor) void {
         self.pushAction(.reload_scene);
+    }
+
+    /// Throws the recovery file away: the user decided the scene on disk is
+    /// the truth. Queued like every act (it deletes a file).
+    pub fn requestDiscardAutosave(self: *Editor) void {
+        self.pushAction(.discard_autosave);
+    }
+
+    fn discardAutosave(self: *Editor) void {
+        if (!self.autosave_recoverable) return;
+        self.clearAutosave();
+        self.log(.info, "discarded the autosave recovery file", .{});
     }
 
     // ── Hot reload ──────────────────────────────────────────────────────────
@@ -1812,6 +1863,7 @@ pub const Editor = struct {
                 .instantiate_prefab => self.instantiatePrefab(),
                 .revert_prefab => self.revertPrefab(),
                 .autosave => self.performAutosave(),
+                .discard_autosave => self.discardAutosave(),
                 .reload_scene => self.reloadScene(),
             }
         }
@@ -2589,6 +2641,12 @@ pub const Editor = struct {
     }
 
     fn saveScene(self: *Editor) void {
+        // During Play the world IS the played one: saving it would write
+        // gameplay mutations into the scene. Stop first.
+        if (self.play != .stopped) {
+            self.log(.warn, "save is disabled while playing — Stop first", .{});
+            return;
+        }
         // The tiles are not in the zson document ✓: save the `.tilemap` asset
         // FIRST, then the scene that names it. The layer actor is re-synced so
         // its `data_path` follows a Save-As to a different scene file.
@@ -2623,6 +2681,10 @@ pub const Editor = struct {
     }
 
     fn openScene(self: *Editor) void {
+        if (self.play != .stopped) {
+            self.log(.warn, "cannot open a scene while playing — Stop first", .{});
+            return;
+        }
         const io = std.Io.Threaded.global_single_threaded.io();
         const bytes = std.Io.Dir.cwd().readFileAlloc(io, self.openPath(), self.allocator, .limited(8 << 20)) catch |err| {
             self.log(.err, "cannot read {s}: {s}", .{ self.openPath(), @errorName(err) });
@@ -2687,6 +2749,10 @@ pub const Editor = struct {
     /// document), which is O(n²) on a scene of any size. The address stays the
     /// same either way, so no subsystem has to re-learn its `*World`.
     fn newScene(self: *Editor) void {
+        if (self.play != .stopped) {
+            self.log(.warn, "cannot create a scene while playing — Stop first", .{});
+            return;
+        }
         const w = self.world();
         const before = w.entityCount();
         ecs.zson.replace(w, "zson 1\n") catch |err| {
@@ -2714,6 +2780,10 @@ pub const Editor = struct {
     /// exactly right: the prefab's root is a root, and the instance lands
     /// wherever it is dropped.
     fn createPrefab(self: *Editor) void {
+        if (self.play != .stopped) {
+            self.log(.warn, "cannot create a prefab while playing — Stop first", .{});
+            return;
+        }
         const root = self.selection orelse {
             self.log(.warn, "select an entity to make a prefab of it", .{});
             return;
@@ -3434,6 +3504,89 @@ test "the recovery file is written atomically and reads back as the scene" {
     if (std.Io.Dir.cwd().statFile(io, tmp, .{})) |_| {
         return error.TestUnexpectedResult;
     } else |_| {}
+}
+
+test "Play owns the world: save, autosave and prefabs wait for Stop" {
+    var model = try Model.init(testing.allocator, ecs.World.init(testing.allocator));
+    defer model.deinit();
+    var ed = Editor.init(testing.allocator, &model);
+    defer ed.deinit();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const scene = "samples/play_guard_test.zson";
+    defer std.Io.Dir.cwd().deleteFile(io, scene) catch {};
+    ed.setSceneFile(scene);
+    ed.rebuildRecoveryPaths();
+    _ = try ed.world().spawn(.{ecs.components.Name.init("guarded")});
+
+    ed.togglePlay();
+    ed.preFrame();
+    try testing.expectEqual(PlayState.playing, ed.play);
+
+    // A save would write the PLAYED world into the scene: refused.
+    ed.dirty = true;
+    ed.requestSave();
+    ed.preFrame();
+    try testing.expect(ed.dirty);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, scene, .{}));
+    // A recovery file must never describe a played world either.
+    ed.autosave_interval_s = 1;
+    try testing.expect(!ed.tickAutosave(100));
+
+    // Stop restores, and the same save now goes through.
+    ed.stop();
+    ed.preFrame();
+    ed.requestSave();
+    ed.preFrame();
+    try testing.expect(!ed.dirty);
+    _ = std.Io.Dir.cwd().statFile(io, scene, .{}) catch return error.TestUnexpectedResult;
+}
+
+test "a crash's autosave is detected, recovered and discardable" {
+    var model = try Model.init(testing.allocator, ecs.World.init(testing.allocator));
+    defer model.deinit();
+    var ed = Editor.init(testing.allocator, &model);
+    defer ed.deinit();
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const scene = "samples/recovery_test_scene.zson";
+    const recovery = "samples/recovery_test_scene.zson.autosave";
+    defer std.Io.Dir.cwd().deleteFile(io, scene) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, recovery) catch {};
+
+    ed.setSceneFile(scene);
+    ed.rebuildRecoveryPaths();
+    try testing.expect(!ed.autosave_recoverable);
+
+    // A newer recovery file is exactly what a crash leaves behind.
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = recovery,
+        .data =
+        \\zson 1
+        \\entity 1 {
+        \\  Name "recovered"
+        \\}
+        ,
+    });
+    ed.rebuildRecoveryPaths();
+    try testing.expect(ed.autosave_recoverable);
+
+    // Recovering loads it as UNSAVED work.
+    ed.requestRecoverAutosave();
+    ed.preFrame();
+    try testing.expect(ed.world().findByName("recovered") != null);
+    try testing.expect(ed.dirty);
+    // The consumed file is gone, so the next boot does not prompt again.
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, recovery, .{}));
+    try testing.expect(!ed.autosave_recoverable);
+
+    // And a fresh one can be discarded instead.
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = recovery, .data = "zson 1\n" });
+    ed.rebuildRecoveryPaths();
+    try testing.expect(ed.autosave_recoverable);
+    ed.requestDiscardAutosave();
+    ed.preFrame();
+    try testing.expect(!ed.autosave_recoverable);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, recovery, .{}));
 }
 
 // ── Hot reload ───────────────────────────────────────────────────────────────

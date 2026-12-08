@@ -39,7 +39,6 @@ const lit_wgsl = @embedFile("shaders/lit.wgsl");
 const particle_sim_wgsl = @embedFile("shaders/particle_sim.wgsl");
 const particle_draw_wgsl = @embedFile("shaders/particle_draw.wgsl");
 const ui_wgsl = @embedFile("shaders/ui.wgsl");
-const mesh3d_wgsl = @embedFile("shaders/mesh3d.wgsl");
 
 // ── M9: the GPU particle pool's measures ────────────────────────────────────
 //
@@ -202,6 +201,12 @@ const Slot = struct {
 const AtlasTexture = struct {
     texture: wgpu.WGPUTexture,
     view: wgpu.WGPUTextureView,
+    /// The slot's authored normal page, when the atlas has one. Null means
+    /// "no normal map on this page" and the bind group keeps the 1x1 flat
+    /// normal, which is what makes authored normals cost nothing on a project
+    /// that has none.
+    normal_texture: ?wgpu.WGPUTexture = null,
+    normal_view: ?wgpu.WGPUTextureView = null,
     bind_group: wgpu.WGPUBindGroup,
     width: u32,
     height: u32,
@@ -315,6 +320,16 @@ pub const Backend = struct {
         /// bug a compiler catches and nothing else does.
         light_bgl: wgpu.WGPUBindGroupLayout = undefined,
         light_bind_group: wgpu.WGPUBindGroup = undefined,
+        /// The projected sun shadow masks, one R8 layer per shadow channel.
+        /// Created once at boot; written by `uploadDirectionalShadow`.
+        light_dir_texture: wgpu.WGPUTexture = undefined,
+        light_dir_view: wgpu.WGPUTextureView = undefined,
+        /// The occluder mask's world rectangle: min.xy, size.zw. Written by
+        /// `setLightMaskRect`, read by `writeLightUniform`.
+        light_mask_rect: [4]f32 = .{ 0, 0, 0, 0 },
+        /// Layers of the sun mask uploaded since boot. The number to watch when
+        /// someone asks whether the mask is reaching the GPU at all.
+        directional_uploads: u64 = 0,
         /// The shadow map's width in angle buckets; zero until it is created.
         light_shadow_angles: u32 = 0,
         /// How many shadow-map textures this backend has actually built.
@@ -420,18 +435,16 @@ pub const Backend = struct {
     /// comparison sort or a per-frame allocation.
     sort_scratch: []render.SpriteInstance = &.{},
     // ── 3D-ready mesh pipeline (WGSL) ─────────────────────────────────────
-    mesh_shader: wgpu.WGPUShaderModule,
-    mesh_bgl: wgpu.WGPUBindGroupLayout,
-    mesh_layout: wgpu.WGPUPipelineLayout,
-    mesh_bind_group: wgpu.WGPUBindGroup,
-    mesh_pipeline: wgpu.WGPURenderPipeline,
-    mesh_instance_buf: wgpu.WGPUBuffer,
-    mesh_capacity: u32,
 
     sampler: wgpu.WGPUSampler,
     /// Fallback 1x1 white texture so a sprite with no atlas still draws.
     white_tex: wgpu.WGPUTexture,
     white_view: wgpu.WGPUTextureView,
+    /// The 1x1 FLAT NORMAL: (128, 128, 255, 0) — flat tangent normal, matte,
+    /// and A = 0 so the sprite shader falls back to the alpha-derived relief.
+    /// Bound at the normal slot of every atlas that has no authored page.
+    white_normal_tex: wgpu.WGPUTexture,
+    white_normal_view: wgpu.WGPUTextureView,
     white_bind_group: wgpu.WGPUBindGroup,
 
     // M14R: RmlUI UI pass. Boot-created only; nothing here is created in a frame.
@@ -529,12 +542,19 @@ pub const Backend = struct {
     /// slot(1) + shape(1) + layer(1) + pad(1) + rot(4) = 36 bytes, exactly
     /// @sizeOf(render.SpriteInstance) — which asserts it at compile time.
     const SpriteInstanceBytes: u32 = 36;
-    /// 64 B model matrix + 4 B tint + 12 B pad, matching render.Mesh3DInstance.
-    const MeshInstanceBytes: u32 = @sizeOf(render.Mesh3DInstance);
     /// `Globals` in light.wgsl: mat4(64) + vec2 + vec2 + vec4(16) = 96. The
     /// ambient colour is here rather than in the instance because it is the
     /// same for every light in the frame, and per-instance means per-vertex.
-    const LightUniformBytes: u64 = 96;
+    /// The sun masks' size, in cells per axis. One number, shared by the CPU
+    /// mask and this texture, so the two can never disagree about the mapping
+    /// from a world position to a texel.
+    const DirShadowSize: u32 = 512;
+
+    /// mat4 (64) + screen + inv_screen (16) + ambient vec4 (16) + the
+    /// directional mask's world rect (16) = 112. The rect is the one addition,
+    /// and it is what lets the light shader index a sun's projected mask by
+    /// world position instead of by an angle it does not have.
+    const LightUniformBytes: u64 = 128;
     /// `LightInstance` in light.zig: pos(8) + radius + shadow_ratio(8) +
     /// half(8) + angle + cos_outer + cos_inner + energy(16) + color(16) +
     /// attenuation + softness(8) + flags + item_cull_mask(8) = 72.
@@ -569,12 +589,13 @@ pub const Backend = struct {
         .setClearColor = setClearColor,
         .endScene = endScene,
         .drawSprites = drawSprites,
-        .drawMeshes3D = drawMeshes3D,
         .gpuParticlesSimulate = gpuParticlesSimulate,
         .gpuParticlesDraw = gpuParticlesDraw,
         .drawLights = drawLights,
         .createShadowMap = createShadowMap,
         .uploadShadowMap = uploadShadowMap,
+        .uploadDirectionalShadow = uploadDirectionalShadow,
+        .setLightMaskRect = setLightMaskRect,
         .setEnvironment = setEnvironment,
         .resolveLighting = resolveLighting,
         .createTexture = createTexture,
@@ -582,6 +603,8 @@ pub const Backend = struct {
         .createAtlasManager = createAtlasManager,
         .addImageToAtlas = addImageToAtlas,
         .uploadAtlas = uploadAtlas,
+        .setAtlasNormal = setAtlasNormal,
+        .setNormalInAtlas = setNormalInAtlas,
         .updateImageInAtlas = updateImageInAtlas,
         .refreshAtlas = refreshAtlas,
         .overlay = drawOverlay,
@@ -901,7 +924,18 @@ pub const Backend = struct {
                 .buffer_type = 0, // BindingNotUsed: this entry is a sampler
                 .sampler_type = wgpu.SamplerBindingType_Filtering,
             },
-            // NO BINDING 3 HERE, and there used to be one.
+            // Phase 2: the slot's authored normal page. Always bound, to a 1x1
+            // flat texel when the page has none — a bind group missing a
+            // binding the shader declares is a validation error on EVERY draw,
+            // not a sprite that renders without relief.
+            .{
+                .binding = 3,
+                .visibility = wgpu.ShaderStage_Fragment,
+                .buffer_type = 0,
+                .texture_sampleType = wgpu.TextureSampleType_Float,
+                .texture_viewDimension = wgpu.TextureViewDimension_2D,
+            },
+            // NO BINDING 4 HERE, and there used to be one.
             //
             // The layer target belongs to the LIGHT pass, at `light.wgsl`'s
             // `@group(0) @binding(4) var layer_tex` -- the sprite pass WRITES it as
@@ -963,10 +997,29 @@ pub const Backend = struct {
             const size = wgpu.Extent3D{ .width = 1, .height = 1 };
             wgpu.wgpuQueueWriteTexture(queue, &dst, &white_pixel, 4, &layout, &size);
         }
+        // The flat-normal fallback, same shape as the white texel above.
+        const white_normal_tex = wgpu.wgpuDeviceCreateTexture(device, &.{
+            .usage = wgpu.TextureUsage_TextureBinding | wgpu.TextureUsage_CopyDst,
+            .dimension = wgpu.TextureDimension_2D,
+            .size = .{ .width = 1, .height = 1 },
+            .format = wgpu.TextureFormat_RGBA8Unorm,
+        }) orelse return error.TextureCreationFailed;
+        resources_created += 1;
+        const white_normal_view = wgpu.wgpuTextureCreateView(white_normal_tex, null) orelse return error.TextureViewCreationFailed;
+        resources_created += 1;
+        {
+            const flat = [_]u8{ 128, 128, 255, 0 };
+            const dst = wgpu.TexelCopyTextureInfo{ .texture = white_normal_tex };
+            const layout = wgpu.TexelCopyBufferLayout{ .bytesPerRow = 4, .rowsPerImage = 1 };
+            const size = wgpu.Extent3D{ .width = 1, .height = 1 };
+            wgpu.wgpuQueueWriteTexture(queue, &dst, &flat, 4, &layout, &size);
+        }
+
         const white_bind_group = try createBindGroup(device, sprite_bgl, &[_]wgpu.BindGroupEntry{
             .{ .binding = 0, .buffer = sprite_uniform_buf, .offset = 0, .size = SpriteUniformBytes },
             .{ .binding = 1, .textureView = white_view },
             .{ .binding = 2, .sampler = @ptrCast(sampler) },
+            .{ .binding = 3, .textureView = white_normal_view },
         }, "sprite.white");
         resources_created += 1;
 
@@ -1373,6 +1426,16 @@ pub const Backend = struct {
                 .texture_sampleType = wgpu.TextureSampleType_Float,
                 .texture_viewDimension = wgpu.TextureViewDimension_2D,
             },
+            // The projected SUN shadow masks, one layer per directional shadow
+            // channel. Sampled with `textureLoad` at a world-derived texel, so
+            // no sampler is bound.
+            .{
+                .binding = 4,
+                .visibility = wgpu.ShaderStage_Fragment,
+                .buffer_type = 0,
+                .texture_sampleType = wgpu.TextureSampleType_Float,
+                .texture_viewDimension = wgpu.TextureViewDimension_2DArray,
+            },
         }, "light.bgl");
         resources_created += 1;
 
@@ -1495,15 +1558,16 @@ pub const Backend = struct {
         }) orelse return error.PipelineCreationFailed;
         resources_created += 1;
 
-        // The shadow map: `angles` columns by four rows. Created here, uploaded
-        // every frame by `uploadShadowMap`, so nothing GPU-shaped happens inside
-        // a frame (spec §3.6).
+        // The shadow map: `angles` columns by four rows, each texel an
+        // [start, end] interval. Created here, uploaded every frame by
+        // `uploadShadowMap`, so nothing GPU-shaped happens inside a frame
+        // (spec §3.6).
         const light_shadow_texture = wgpu.wgpuDeviceCreateTexture(device, &.{
             .label = wgpu.StringView.from("light.shadow"),
             .usage = wgpu.TextureUsage_TextureBinding | wgpu.TextureUsage_CopyDst,
             .dimension = wgpu.TextureDimension_2D,
             .size = .{ .width = 128, .height = 4, .depthOrArrayLayers = 1 },
-            .format = wgpu.TextureFormat_R8Unorm,
+            .format = wgpu.TextureFormat_RG16Float,
             .mipLevelCount = 1,
             .sampleCount = 1,
         }) orelse return error.TextureCreationFailed;
@@ -1525,6 +1589,26 @@ pub const Backend = struct {
         }) orelse return error.TextureCreationFailed;
         resources_created += 1;
         const light_layer_placeholder_view = wgpu.wgpuTextureCreateView(light_layer_placeholder, null) orelse return error.TextureViewCreationFailed;
+        resources_created += 1;
+
+        // The projected sun masks: one R8 layer per directional shadow channel,
+        // at the CPU mask's fixed resolution. Created once at boot and written
+        // with `wgpuQueueWriteTexture`, so no GPU object is ever created in a
+        // frame.
+        const light_dir_texture = wgpu.wgpuDeviceCreateTexture(device, &.{
+            .label = wgpu.StringView.from("light.directional"),
+            .usage = wgpu.TextureUsage_TextureBinding | wgpu.TextureUsage_CopyDst,
+            .dimension = wgpu.TextureDimension_2D,
+            .size = .{ .width = DirShadowSize, .height = DirShadowSize, .depthOrArrayLayers = 4 },
+            .format = wgpu.TextureFormat_R8Unorm,
+            .mipLevelCount = 1,
+            .sampleCount = 1,
+        }) orelse return error.TextureCreationFailed;
+        resources_created += 1;
+        const light_dir_view = wgpu.wgpuTextureCreateView(light_dir_texture, &.{
+            .dimension = wgpu.TextureViewDimension_2DArray,
+            .arrayLayerCount = 4,
+        }) orelse return error.TextureViewCreationFailed;
         resources_created += 1;
         {
             const wildcard = [_]u8{ 255 };
@@ -1556,6 +1640,9 @@ pub const Backend = struct {
                 // 1x1 white texture stands in — the same fallback beginScene
                 // uses when a target has no normal view.
                 .{ .binding = 3, .textureView = white_view },
+                // The sun masks. Zero-filled at boot, which reads as "nothing
+                // shadowed" — the same answer as a scene with no sun.
+                .{ .binding = 4, .textureView = light_dir_view },
             },
         }) orelse return error.BindGroupCreationFailed;
         resources_created += 1;
@@ -1588,71 +1675,6 @@ pub const Backend = struct {
             .vertex_bufferCount = 1,
             .vertex_buffers = @ptrCast(&sprite_vlayout),
             .fragment = &sprite_fragment_additive,
-        }) orelse return error.PipelineCreationFailed;
-        resources_created += 1;
-
-        // ── 3D-ready mesh pipeline ──────────────────────────────────────────
-        // The camera uniform is the SAME 96-byte `sprite_uniform_buf` written
-        // by `beginScene`; the mesh shader reads only its first 64 bytes (the
-        // column-major view-projection). Boot-created, zero frame allocation.
-        const mesh_shader = try createShader(device, mesh3d_wgsl, "mesh3d.wgsl");
-        resources_created += 1;
-        const mesh_bgl = try createBindGroupLayout(device, &[_]wgpu.BindGroupLayoutEntry{.{
-            .binding = 0,
-            .visibility = wgpu.ShaderStage_Vertex,
-            .buffer_type = wgpu.BufferBindingType_Uniform,
-            .buffer_minBindingSize = 64,
-        }}, "mesh3d.bgl");
-        resources_created += 1;
-        const mesh_layout = try createPipelineLayout(device, &[_]wgpu.WGPUBindGroupLayout{mesh_bgl}, "mesh3d.layout");
-        resources_created += 1;
-        const mesh_bind_group = try createBindGroup(device, mesh_bgl, &[_]wgpu.BindGroupEntry{.{
-            .binding = 0,
-            .buffer = sprite_uniform_buf,
-            .offset = 0,
-            .size = 64,
-        }}, "mesh3d.bg");
-        resources_created += 1;
-        const mesh_capacity: u32 = @min(options.max_sprites, 8192);
-        const mesh_instance_buf = wgpu.wgpuDeviceCreateBuffer(device, &.{
-            .label = wgpu.StringView.from("mesh3d.instances"),
-            .usage = wgpu.BufferUsage_Vertex | wgpu.BufferUsage_CopyDst,
-            .size = @as(u64, mesh_capacity) * MeshInstanceBytes,
-        }) orelse return error.BufferCreationFailed;
-        resources_created += 1;
-        const mesh_attrs = [_]wgpu.VertexAttribute{
-            .{ .format = wgpu.VertexFormat_Float32x4, .offset = 0, .shaderLocation = 0 },
-            .{ .format = wgpu.VertexFormat_Float32x4, .offset = 16, .shaderLocation = 1 },
-            .{ .format = wgpu.VertexFormat_Float32x4, .offset = 32, .shaderLocation = 2 },
-            .{ .format = wgpu.VertexFormat_Float32x4, .offset = 48, .shaderLocation = 3 },
-            .{ .format = wgpu.VertexFormat_Unorm8x4, .offset = 64, .shaderLocation = 4 },
-        };
-        const mesh_vlayout = wgpu.VertexBufferLayout{
-            .stepMode = wgpu.VertexStepMode_Instance,
-            .arrayStride = MeshInstanceBytes,
-            .attributeCount = 5,
-            .attributes = &mesh_attrs,
-        };
-        const mesh_target = [_]wgpu.ColorTargetState{
-            .{ .format = format, .blend = @ptrCast(&blend) },
-            .{ .format = wgpu.TextureFormat_R8Unorm },
-            .{ .format = wgpu.TextureFormat_RGBA8Unorm },
-        };
-        const mesh_fragment = wgpu.FragmentState{
-            .module = mesh_shader,
-            .entryPoint = wgpu.StringView.from("fs_main"),
-            .targetCount = 3,
-            .targets = &mesh_target,
-        };
-        const mesh_pipeline = wgpu.wgpuDeviceCreateRenderPipeline(device, &.{
-            .label = wgpu.StringView.from("mesh3d.instanced"),
-            .layout = mesh_layout,
-            .primitive_topology = wgpu.PrimitiveTopology_TriangleList,
-            .vertex_module = mesh_shader,
-            .vertex_entryPoint = wgpu.StringView.from("vs_main"),
-            .vertex_bufferCount = 1,
-            .vertex_buffers = @ptrCast(&mesh_vlayout),
-            .fragment = &mesh_fragment,
         }) orelse return error.PipelineCreationFailed;
         resources_created += 1;
 
@@ -1963,13 +1985,6 @@ pub const Backend = struct {
             .quad_vertex_buf = vertex_buf,
             .quad_index_buf = index_buf,
             .sprite_shader = sprite_shader,
-            .mesh_shader = mesh_shader,
-            .mesh_bgl = mesh_bgl,
-            .mesh_layout = mesh_layout,
-            .mesh_bind_group = mesh_bind_group,
-            .mesh_pipeline = mesh_pipeline,
-            .mesh_instance_buf = mesh_instance_buf,
-            .mesh_capacity = mesh_capacity,
             .particle_buf = particle_buf,
             .particle_state_buf = particle_state_buf,
             .particle_params_buf = particle_params_buf,
@@ -1994,6 +2009,8 @@ pub const Backend = struct {
             .light_bgl = light_bgl,
             .light_shadow_texture = light_shadow_texture,
             .light_shadow_view = light_shadow_view,
+            .light_dir_texture = light_dir_texture,
+            .light_dir_view = light_dir_view,
             .light_bind_group = light_bind_group,
             .light_instance_capacity = options.max_lights,
             .sprite_pipeline_solid = sprite_pipeline_solid,
@@ -2005,6 +2022,8 @@ pub const Backend = struct {
             .sampler = sampler,
             .white_tex = white_tex,
             .white_view = white_view,
+            .white_normal_tex = white_normal_tex,
+            .white_normal_view = white_normal_view,
             .white_bind_group = white_bind_group,
             .ui_shader = ui_shader,
             .ui_bgl = ui_bgl,
@@ -3026,11 +3045,10 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
     fn writeLightUniform(self: *Backend, vp: [16]f32, w: u32, h: u32) void {
         const fw: f32 = @floatFromInt(@max(1, w));
         const fh: f32 = @floatFromInt(@max(1, h));
-        // 16 mat4 + 4 screen + 4 ambient + 4 mask_rect + 4 sky = 32 floats.
-        // Sized to the uniform, not to the largest thing that was ever written
-        // here: 96 bytes / 4 = 24 floats, and `g` is written through
-        // `LightUniformBytes` below.
-        var g: [24]f32 = undefined;
+        // 16 mat4 + 2 screen + 2 inverse screen + 4 ambient + 4 mask rect +
+        // 4 surface = 32 floats = 128 bytes, matching `Globals` in light.wgsl
+        // and `LightUniformBytes`.
+        var g: [32]f32 = undefined;
         @memcpy(g[0..16], &vp);
         g[16] = fw;
         g[17] = fh;
@@ -3041,13 +3059,18 @@ fn destroyOffscreen(self: *Backend, o: *Offscreen) void {
         g[21] = env.ambient[1];
         g[22] = env.ambient[2];
         g[23] = env.ambient[3];
-        // Exactly 24 floats, and no more: `Globals` in light.wgsl is
-        // mat4 + vec2 + vec2 + vec4 = 96 bytes, and `LightUniformBytes` is 96.
-        // This used to also write a GI rect, a sky colour and a bounce albedo
+        @memcpy(g[24..28], &self.light_mask_rect);
+        // Phase 2: the specular amplitude. The rest stays zero — reserved, not
+        // a place for the next dial to be smuggled in undocumented.
+        g[28] = env.specular;
+        g[29] = 0;
+        g[30] = 0;
+        g[31] = 0;
+        // This used to ALSO write a GI rect, a sky colour and a bounce albedo
         // into g[24..32] — 32 floats into a 96-byte buffer, i.e. 32 bytes past
-        // the end of a uniform the GPU reads 96 bytes of. A write past the end
-        // is a Dawn validation error, so this was never a subtle corruption: it
-        // was a crash waiting for the first light.
+        // the end of the uniform the GPU read. The mask rect now legitimately
+        // occupies g[24..28] because the buffer was grown with it; the removed
+        // GI fields stay removed.
         wgpu.wgpuQueueWriteBuffer(self.queue, self.light_uniform_buf, 0, &g, LightUniformBytes);
         self.stats_data.upload_bytes += LightUniformBytes;
     }
@@ -3478,26 +3501,11 @@ fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopa
     /// The chain's order is not arbitrary: bloom is a LOW-frequency effect, so
     /// blurring before compositing is both cheaper and better-looking than
     /// blurring after. Compositing first would also need a second full-res blur.
-    // ── M7: the radiance-cascade COMPUTE pass ─────────────────────────────────
-    //
-    // The GPU half of `Radiance`, and until now the only claim anyone could make
-    // about `radiance.wgsl` was that a validator liked it. It did not agree with
-    // the CPU about three things -- the SDF's type, the stride of the coarser
-    // cascade's buffer, and what `hit_distance` meant -- and all three compiled
-    // cleanly, because none of them is a syntax error.
-    //
-    // The reason they were found is `runRadiance`, which READS THE PROBES BACK
-    // and can therefore be compared against `Radiance.build`. A compute pass
-    // nobody reads back produces plausible radiance: bright in the open, dark in
-    // the corners, and no bounce anywhere -- which is exactly what a wrong stride
-    // looks like. Agreement is the only test that can tell those apart.
-    //
-    // COARSE-TO-FINE, and the ordering is the correctness argument rather than an
-    // optimisation: each level reads the one above it, so dispatching fine first
-    // would have the bottom level read a buffer nothing has written yet. WebGPU
-    // orders dispatches within a pass and makes their writes visible to the next
-    // one, so one pass with one dispatch per level is enough -- and putting each
-    // in its own pass would buy nothing but a wider margin for a bug to hide in.
+    // NOTE: the radiance-cascade compute pass and its `radiance.wgsl` are GONE.
+    // The `Radiance` CPU type was removed with them, so the comments that used
+    // to live here described a pass nobody dispatched and a shader that is not
+    // in the tree. The fake bounce (`Lighting.addBounceLights`) is what stands
+    // in for GI; a real cascade pass is a later, separately measured feature.
 
     fn runPost(self: *Backend, encoder: wgpu.WGPUCommandEncoder, o: *Offscreen) ?wgpu.WGPUTextureView {
         const bloom_on = self.environment.bloom_intensity > 0;
@@ -3775,7 +3783,7 @@ fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopa
             .usage = wgpu.TextureUsage_TextureBinding | wgpu.TextureUsage_CopyDst,
             .dimension = wgpu.TextureDimension_2D,
             .size = .{ .width = angles, .height = 4, .depthOrArrayLayers = 1 },
-            .format = wgpu.TextureFormat_R8Unorm,
+            .format = wgpu.TextureFormat_RG16Float,
             .mipLevelCount = 1,
             .sampleCount = 1,
         }) orelse return null;
@@ -3822,6 +3830,9 @@ fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopa
             .{ .binding = 1, .textureView = shadow },
             .{ .binding = 2, .textureView = layer },
             .{ .binding = 3, .textureView = normal },
+            // Boot-sized and never replaced, but it still belongs here: a bind
+            // group rebuilt without it is a validation error on the next draw.
+            .{ .binding = 4, .textureView = self.light_dir_view },
         }, "light.bind");
     }
 
@@ -3842,6 +3853,7 @@ fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopa
                     .{ .binding = 0, .buffer = self.sprite_uniform_buf, .offset = 0, .size = SpriteUniformBytes },
                     .{ .binding = 1, .textureView = atlas.view },
                     .{ .binding = 2, .sampler = @ptrCast(self.sampler) },
+                    .{ .binding = 3, .textureView = atlas.normal_view orelse self.white_normal_view },
                 }, "atlas.bg");
             }
         }
@@ -3854,18 +3866,64 @@ fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopa
         const texture = self.light_shadow_texture orelse return;
         if (data.len == 0) return;
         const cols = self.light_shadow_angles;
-        const rows = data.len / @as(usize, cols);
-        if (rows == 0 or rows > 4 or data.len % @as(usize, cols) != 0) return;
+        // Each texel is an [start, end] pair of u16, so a row is four bytes per
+        // angle. 64 angles is 256 bytes, which is exactly wgpu's row-alignment
+        // floor; every supported angle count is a multiple of it.
+        const row_bytes = @as(usize, cols) * 4;
+        const rows = data.len / row_bytes;
+        if (rows == 0 or rows > 4 or data.len % row_bytes != 0) return;
         const dst = wgpu.TexelCopyTextureInfo{ .texture = texture };
         const layout = wgpu.TexelCopyBufferLayout{
-            .bytesPerRow = cols,
-            // Four rows, one per shadow channel. R8 is one byte per pixel, so
-            // the row stride is the angle count and the alignment floor does
-            // not apply at this size.
+            .bytesPerRow = @intCast(row_bytes),
             .rowsPerImage = @intCast(rows),
         };
         const size = wgpu.Extent3D{ .width = cols, .height = @intCast(rows) };
         wgpu.wgpuQueueWriteTexture(self.queue, &dst, data.ptr, data.len, &layout, &size);
+    }
+
+    /// Uploads ONE layer of the projected sun shadow.
+    ///
+    /// A layer and not the whole array: a static scene builds nothing, so the
+    /// call is skipped entirely, and when the sun does move only the channels
+    /// that actually rebuilt are written.
+    fn uploadDirectionalShadow(
+        ptr: *anyopaque,
+        layer: u32,
+        data: []const u8,
+        w: u32,
+        h: u32,
+    ) void {
+        const self: *Backend = @ptrCast(@alignCast(ptr));
+        if (layer >= 4 or w == 0 or h == 0) return;
+        // The texture is boot-sized; a mask of another size is a CPU setting the
+        // GPU does not have, and silently stretching it would be worse than not
+        // uploading it.
+        if (w != DirShadowSize or h != DirShadowSize) return;
+        if (data.len < @as(usize, w) * h) return;
+        const dst = wgpu.TexelCopyTextureInfo{
+            .texture = self.light_dir_texture,
+            .origin = .{ .x = 0, .y = 0, .z = layer },
+        };
+        const layout = wgpu.TexelCopyBufferLayout{
+            .bytesPerRow = w, // 512, already a multiple of wgpu's 256 floor
+            .rowsPerImage = h,
+        };
+        const size = wgpu.Extent3D{ .width = w, .height = h, .depthOrArrayLayers = 1 };
+        wgpu.wgpuQueueWriteTexture(self.queue, &dst, data.ptr, @as(usize, w) * h, &layout, &size);
+        self.directional_uploads += 1;
+        self.stats_data.upload_bytes += w * h;
+    }
+
+    /// Publishes the occluder mask's world rectangle.
+    ///
+    /// Four floats into the tail of the light uniform, which is why it is a
+    /// queue write and not a new GPU object. Called once per submitted frame,
+    /// after `beginScene` has written the rest of the uniform and before
+    /// `drawLights` reads it.
+    fn setLightMaskRect(ptr: *anyopaque, min: [2]f32, size: [2]f32) void {
+        const self: *Backend = @ptrCast(@alignCast(ptr));
+        self.light_mask_rect = .{ min[0], min[1], size[0], size[1] };
+        wgpu.wgpuQueueWriteBuffer(self.queue, self.light_uniform_buf, 96, &self.light_mask_rect, 16);
     }
 
     /// Writes `lit.wgsl`'s 32-byte Params. The texel size is the SOURCE's: the
@@ -3934,49 +3992,6 @@ fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopa
     /// camera uniform and draw 36 generated cube corners per instance. The
     /// layer/normal attachments are LOAD (the sprites already wrote them);
     /// a mesh writes the wildcard layer for the pixels it covers.
-    fn drawMeshes3D(ptr: *anyopaque, instances: []const render.Mesh3DInstance, count: usize) void {
-        const self: *Backend = @ptrCast(@alignCast(ptr));
-        if (count == 0 or !self.scene_active) return;
-        const o = self.scene_target orelse return;
-        const n = @min(count, self.mesh_capacity);
-        if (n == 0) return;
-
-        const bytes: usize = @as(usize, n) * MeshInstanceBytes;
-        wgpu.wgpuQueueWriteBuffer(self.queue, self.mesh_instance_buf, 0, instances.ptr, bytes);
-        self.stats_data.upload_bytes += bytes;
-
-        const encoder = wgpu.wgpuDeviceCreateCommandEncoder(self.device, null) orelse return;
-        defer wgpu.wgpuCommandEncoderRelease(encoder);
-        const attachments = [_]wgpu.RenderPassColorAttachment{
-            .{ .view = o.color_view.?, .loadOp = wgpu.LoadOp_Load, .storeOp = wgpu.StoreOp_Store },
-            .{ .view = o.layer_view.?, .loadOp = wgpu.LoadOp_Load, .storeOp = wgpu.StoreOp_Store },
-            .{ .view = o.normal_view.?, .loadOp = wgpu.LoadOp_Load, .storeOp = wgpu.StoreOp_Store },
-        };
-        var pass_desc = wgpu.RenderPassDescriptor{
-            .colorAttachmentCount = 3,
-            .colorAttachments = @ptrCast(&attachments),
-        };
-        var timestamp_writes = self.timestampWrites();
-        if (timestamp_writes) |*tw| pass_desc.timestampWrites = tw;
-        const pass = wgpu.wgpuCommandEncoderBeginRenderPass(encoder, &pass_desc) orelse return;
-        defer wgpu.wgpuRenderPassEncoderRelease(pass);
-        self.stats_data.render_passes += 1;
-
-        wgpu.wgpuRenderPassEncoderSetPipeline(pass, self.mesh_pipeline);
-        self.stats_data.pipeline_changes += 1;
-        wgpu.wgpuRenderPassEncoderSetBindGroup(pass, 0, self.mesh_bind_group, 0, null);
-        self.stats_data.bind_group_changes += 1;
-        wgpu.wgpuRenderPassEncoderSetVertexBuffer(pass, 0, self.mesh_instance_buf, 0, bytes);
-        wgpu.wgpuRenderPassEncoderDraw(pass, 36, @intCast(n), 0, 0);
-        self.stats_data.draw_calls += 1;
-        self.stats_data.vertex_count += @as(u64, n) * 36;
-
-        wgpu.wgpuRenderPassEncoderEnd(pass);
-        const cmd = wgpu.wgpuCommandEncoderFinish(encoder, null) orelse return;
-        defer wgpu.wgpuCommandBufferRelease(cmd);
-        wgpu.wgpuQueueSubmit(self.queue, 1, @ptrCast(&cmd));
-    }
-
     fn drawSprites(ptr: *anyopaque, instances: []const render.SpriteInstance, count: usize) void {
         const self: *Backend = @ptrCast(@alignCast(ptr));
         if (count == 0 or !self.scene_active) return;
@@ -4245,6 +4260,8 @@ fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopa
             .{ .binding = 0, .buffer = self.sprite_uniform_buf, .offset = 0, .size = SpriteUniformBytes },
             .{ .binding = 1, .textureView = view },
             .{ .binding = 2, .sampler = @ptrCast(self.sampler) },
+            // No authored page yet; the flat texel keeps the shader's fallback.
+            .{ .binding = 3, .textureView = self.white_normal_view },
         }, "atlas.bg") catch {
             wgpu.wgpuTextureViewRelease(view);
             wgpu.wgpuTextureRelease(texture);
@@ -4270,17 +4287,75 @@ fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopa
         return @ptrFromInt(idx + 1); // +1: 0 = "no texture"
     }
 
-    fn destroyTexture(ptr: *anyopaque, texture: ?*anyopaque) void {
+        fn destroyTexture(ptr: *anyopaque, texture: ?*anyopaque) void {
         const self: *Backend = @ptrCast(@alignCast(ptr));
         const raw = @intFromPtr(texture orelse return);
         if (raw == 0) return;
+
         const idx = raw - 1;
         if (idx >= self.atlases.items.len) return;
         const a = &self.atlases.items[idx].?;
         wgpu.wgpuBindGroupRelease(a.bind_group);
+        if (a.normal_view) |v| wgpu.wgpuTextureViewRelease(v);
+        if (a.normal_texture) |t| wgpu.wgpuTextureRelease(t);
         wgpu.wgpuTextureViewRelease(a.view);
         wgpu.wgpuTextureRelease(a.texture);
         self.atlases.items[idx] = null;
+    }
+
+    /// Phase 2: binds an authored normal page to an atlas slot.
+    ///
+    /// The page is the same size and rect layout as the albedo, so the sprite
+    /// shader samples it with the uv it already has. Replacing an existing
+    /// normal texture rebuilds the slot's bind group, which is load-time work
+    /// (a normal map arrives with the atlas) and never frame work.
+    fn setAtlasNormal(ptr: *anyopaque, texture: ?*anyopaque, width: u32, height: u32, pixels: []const u8) bool {
+        const self: *Backend = @ptrCast(@alignCast(ptr));
+        const raw = @intFromPtr(texture orelse return false);
+        if (raw == 0 or raw > self.atlases.items.len) return false;
+        const slot = &(self.atlases.items[raw - 1] orelse return false);
+        if (pixels.len == 0) return false;
+
+        const w = @max(1, width);
+        const h = @max(1, height);
+        const tex = wgpu.wgpuDeviceCreateTexture(self.device, &.{
+            .label = wgpu.StringView.from("atlas.normal"),
+            .usage = wgpu.TextureUsage_TextureBinding | wgpu.TextureUsage_CopyDst,
+            .dimension = wgpu.TextureDimension_2D,
+            .size = .{ .width = w, .height = h },
+            .format = wgpu.TextureFormat_RGBA8Unorm,
+        }) orelse return false;
+        const view = wgpu.wgpuTextureCreateView(tex, null) orelse {
+            wgpu.wgpuTextureRelease(tex);
+            return false;
+        };
+        {
+            const dst = wgpu.TexelCopyTextureInfo{ .texture = tex };
+            const layout = wgpu.TexelCopyBufferLayout{ .bytesPerRow = w * 4, .rowsPerImage = h };
+            const size = wgpu.Extent3D{ .width = w, .height = h };
+            const data_len = @min(pixels.len, @as(usize, w) * @as(usize, h) * 4);
+            wgpu.wgpuQueueWriteTexture(self.queue, &dst, pixels.ptr, data_len, &layout, &size);
+        }
+
+        const bind_group = createBindGroup(self.device, self.sprite_bgl, &[_]wgpu.BindGroupEntry{
+            .{ .binding = 0, .buffer = self.sprite_uniform_buf, .offset = 0, .size = SpriteUniformBytes },
+            .{ .binding = 1, .textureView = slot.view },
+            .{ .binding = 2, .sampler = @ptrCast(self.sampler) },
+            .{ .binding = 3, .textureView = view },
+        }, "atlas.bg") catch {
+            wgpu.wgpuTextureViewRelease(view);
+            wgpu.wgpuTextureRelease(tex);
+            return false;
+        };
+
+        wgpu.wgpuBindGroupRelease(slot.bind_group);
+        if (slot.normal_view) |v| wgpu.wgpuTextureViewRelease(v);
+        if (slot.normal_texture) |t| wgpu.wgpuTextureRelease(t);
+        slot.bind_group = bind_group;
+        slot.normal_texture = tex;
+        slot.normal_view = view;
+        self.stats_data.resources_created_total += 3;
+        return true;
     }
 
     // ── Atlas bridge (M3) ──────────────────────────────────────────────────
@@ -4344,6 +4419,11 @@ fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopa
 
         const handle = createTexture(ptr, manager.width, manager.height, manager.getPagePixels()) orelse return null;
         manager.setTextureHandle(manager.getCurrentPageIndex(), handle);
+        // The authored normal page, if this atlas has one. Same rects, same
+        // size, so the sprite shader reuses the albedo uv unchanged.
+        if (manager.getPageNormalPixels()) |norm| {
+            _ = setAtlasNormal(ptr, handle, manager.width, manager.height, norm);
+        }
         manager.markUploaded();
         return handle;
     }
@@ -4406,10 +4486,50 @@ fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopa
 
         _ = render.atlas_bridge.refreshAtlas(self, manager, createTexture, writeTexture) catch return null;
 
+        // A reload can be the first time a normal page exists (the artist just
+        // added one), so the attach runs here as well as on a first upload.
+        const page_handle = manager.getTextureHandle(manager.getCurrentPageIndex());
+        if (manager.getPageNormalPixels()) |norm| {
+            _ = setAtlasNormal(ptr, page_handle, manager.width, manager.height, norm);
+        }
+
         // The handle the caller wants is the one for the page it is drawing from,
         // which is not necessarily the page that just changed — a multi-page
         // atlas reloads whichever page the edited image lives on.
         return manager.getTextureHandle(manager.getCurrentPageIndex());
+    }
+
+    /// Phase 2: packs an authored normal map beside the albedo it belongs to
+    /// and binds it to the page's texture.
+    ///
+    /// The atlas key is the ALBEDO path; the normal is stored at that image's
+    /// rect so the sprite shader can reuse the uv. If the page has not reached
+    /// the GPU yet the map is packed and the upload attaches it — a caller that
+    /// reloads before the first upload still ends up with it bound.
+    fn setNormalInAtlas(
+        ptr: *anyopaque,
+        atlas: ?*anyopaque,
+        path: []const u8,
+        width: u32,
+        height: u32,
+        pixels: []const u8,
+        roughness: f32,
+    ) bool {
+        const self: *Backend = @ptrCast(@alignCast(ptr));
+        const manager = self.atlasManagerOf(atlas) orelse return false;
+        const image = assets.Image{
+            .width = width,
+            .height = height,
+            .channels = 4,
+            .pixels = @constCast(pixels),
+        };
+        manager.setNormalImage(self.atlas_managers_allocator, path, image, roughness) catch return false;
+
+        const page = manager.pageOf(path) orelse return false;
+        // Not uploaded yet: the normal page rides along with the next upload.
+        const handle = manager.getTextureHandle(page) orelse return true;
+        const norm = manager.getPageNormalPixelsOf(page) orelse return true;
+        return setAtlasNormal(ptr, handle, manager.width, manager.height, norm);
     }
 
     /// The manager behind a handle, or null for 0, a stale index, or a handle
@@ -4471,6 +4591,8 @@ fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopa
         wgpu.wgpuBindGroupRelease(self.white_bind_group);
         wgpu.wgpuTextureViewRelease(self.white_view);
         wgpu.wgpuTextureRelease(self.white_tex);
+        wgpu.wgpuTextureViewRelease(self.white_normal_view);
+        wgpu.wgpuTextureRelease(self.white_normal_tex);
         wgpu.wgpuRenderPipelineRelease(self.sprite_pipeline_textured);
         wgpu.wgpuRenderPipelineRelease(self.sprite_pipeline_solid);
         wgpu.wgpuRenderPipelineRelease(self.sprite_pipeline_additive);
@@ -4480,12 +4602,6 @@ fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopa
         wgpu.wgpuBufferRelease(self.sprite_uniform_buf);
         wgpu.wgpuBufferRelease(self.sprite_instance_buf);
         // 3D-ready mesh pipeline
-        wgpu.wgpuRenderPipelineRelease(self.mesh_pipeline);
-        wgpu.wgpuBindGroupRelease(self.mesh_bind_group);
-        wgpu.wgpuPipelineLayoutRelease(self.mesh_layout);
-        wgpu.wgpuBindGroupLayoutRelease(self.mesh_bgl);
-        wgpu.wgpuShaderModuleRelease(self.mesh_shader);
-        wgpu.wgpuBufferRelease(self.mesh_instance_buf);
         // M9: the GPU particle resources.
         wgpu.wgpuBindGroupRelease(self.particle_sim_bind_group);
         wgpu.wgpuBindGroupRelease(self.particle_draw_bind_group);

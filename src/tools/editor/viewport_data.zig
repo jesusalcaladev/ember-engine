@@ -251,6 +251,11 @@ const Box = struct {
     light_angle: f32 = 0,
     /// A spot's full opening, radians.
     light_cone: f32 = 0,
+    /// A sun's 0..1 ELEVATION dial, or a lamp's height above the floor in world
+    /// units. The gizmo uses it to draw a sun's arrow at the length of the
+    /// shadow it casts, which is the one cue that makes the dial feel like a
+    /// sun rather than a number.
+    light_height: f32 = 0,
 };
 
 /// One read of the selection's light components, normalized so the gizmo and
@@ -263,6 +268,9 @@ pub const LightInfo = struct {
     angle: f32,
     cone: f32,
     cast_shadows: bool,
+    /// Directional: the 0..1 elevation dial. Point/spot: height above the
+    /// floor in world units. Zero for a legacy `Light2D`.
+    height: f32 = 0,
 };
 
 pub fn readLight(world: *ecs.World, e: Entity) ?LightInfo {
@@ -274,6 +282,7 @@ pub fn readLight(world: *ecs.World, e: Entity) ?LightInfo {
         .angle = l.angle,
         .cone = 0,
         .cast_shadows = l.base.cast_shadows,
+        .height = l.height,
     };
     if (world.get(e, ecs.components.SpotLight2D)) |l| return .{
         .shape = .spot,
@@ -283,6 +292,7 @@ pub fn readLight(world: *ecs.World, e: Entity) ?LightInfo {
         .angle = l.angle,
         .cone = @abs(l.cone_angle),
         .cast_shadows = l.base.cast_shadows,
+        .height = l.height,
     };
     if (world.get(e, ecs.components.PointLight2D)) |l| return .{
         .shape = .point,
@@ -292,6 +302,7 @@ pub fn readLight(world: *ecs.World, e: Entity) ?LightInfo {
         .angle = 0,
         .cone = 0,
         .cast_shadows = l.base.cast_shadows,
+        .height = l.height,
     };
     if (world.get(e, ecs.components.Light2D)) |l| return .{
         .shape = switch (l.kind) {
@@ -1294,6 +1305,7 @@ pub const Viewport = struct {
             .light_radius = if (light) |l| l.radius * vp.cam.zoom else 0,
             .light_angle = light_angle_screen,
             .light_cone = if (light) |l| l.cone else 0,
+            .light_height = if (light) |l| l.height else 0,
         };
     }
 
@@ -1446,6 +1458,9 @@ pub const Viewport = struct {
         light_radius: f32 = 0,
         light_angle: f32 = 0,
         light_cone: f32 = 0,
+        /// A sun's elevation dial, carried through so the gizmo can draw its
+        /// arrow at the length of the shadow it casts.
+        light_height: f32 = 0,
     };
 
     pub fn overlayGeometry(vp: *Viewport, ed: *Editor) ?Overlay {
@@ -1478,6 +1493,7 @@ pub const Viewport = struct {
             .light_radius = box.light_radius,
             .light_angle = box.light_angle,
             .light_cone = box.light_cone,
+            .light_height = box.light_height,
         };
         vp.fillReadout(&out, box, ed);
         return out;

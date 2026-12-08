@@ -13,16 +13,27 @@ pub const Element = u64;
 extern fn ember_rmlui_update(ctx: ?*Context, dt: f32) void;
 extern fn ember_rmlui_element_at(ctx: ?*Context, x: c_int, y: c_int) ?[*:0]const u8;
 extern fn ember_rmlui_element(ctx: ?*Context, doc: Document, id: [*:0]const u8) Element;
+extern fn ember_rmlui_release(el: Element) void;
 extern fn ember_rmlui_set_style(ctx: ?*Context, el: Element, prop: [*:0]const u8, value: [*:0]const u8) void;
 extern fn ember_rmlui_get_value(ctx: ?*Context, el: Element) ?[*:0]const u8;
 extern fn ember_rmlui_set_value(ctx: ?*Context, el: Element, value: [*:0]const u8) void;
 extern fn ember_rmlui_get_text(ctx: ?*Context, el: Element) ?[*:0]const u8;
 extern fn ember_rmlui_set_text(ctx: ?*Context, el: Element, text: [*:0]const u8) void;
+extern fn ember_rmlui_text_by_id(ctx: ?*Context, doc: Document, id: [*:0]const u8, text: [*:0]const u8) c_int;
+extern fn ember_rmlui_value_by_id(ctx: ?*Context, doc: Document, id: [*:0]const u8, value: [*:0]const u8) c_int;
+extern fn ember_rmlui_class_by_id(ctx: ?*Context, doc: Document, id: [*:0]const u8, class: [*:0]const u8, on: c_int) c_int;
+extern fn ember_rmlui_visible_by_id(ctx: ?*Context, doc: Document, id: [*:0]const u8, visible: c_int) c_int;
+extern fn ember_rmlui_set_scroll_top_by_id(ctx: ?*Context, doc: Document, id: [*:0]const u8, top: f32) c_int;
+extern fn ember_rmlui_scroll_top_by_id(ctx: ?*Context, doc: Document, id: [*:0]const u8) f32;
+extern fn ember_rmlui_text_writes() u64;
+extern fn ember_rmlui_text_skips() u64;
 extern fn ember_rmlui_set_class(ctx: ?*Context, el: Element, class: [*:0]const u8, on: c_int) void;
 extern fn ember_rmlui_set_visible(ctx: ?*Context, el: Element, visible: c_int) void;
 extern fn ember_rmlui_set_checked(ctx: ?*Context, el: Element, checked: c_int) void;
 extern fn ember_rmlui_get_checked(ctx: ?*Context, el: Element) c_int;
 extern fn ember_rmlui_set_focus(ctx: ?*Context, el: Element) void;
+extern fn ember_rmlui_focus_id(ctx: ?*Context, out: [*]u8, capacity: c_int) void;
+extern fn ember_rmlui_clear_focus(ctx: ?*Context) void;
 extern fn ember_rmlui_get_style(ctx: ?*Context, el: Element, prop: [*:0]const u8) ?[*:0]const u8;
 extern fn ember_rmlui_element_box(ctx: ?*Context, el: Element, x: *f32, y: *f32, w: *f32, h: *f32) void;
 extern fn ember_rmlui_create(ctx: ?*Context, doc: Document, tag: [*:0]const u8, id: [*:0]const u8) Element;
@@ -48,32 +59,54 @@ pub const DocumentView = struct {
 
     /// Accepts borrowed slices (including DOM markup) and terminates them in
     /// a bounded buffer before crossing the C ABI.
+    /// Id-keyed write: the shim skips identical text and keeps the DOM parse
+    /// out of an idle frame. It is also allocation-free on the caller side.
     pub fn setText(self: DocumentView, id: [*:0]const u8, text: []const u8) void {
         var buf: [8192:0]u8 = undefined;
         const n = @min(text.len, buf.len - 1);
         @memcpy(buf[0..n], text[0..n]);
         buf[n] = 0;
-        if (self.element(id)) |el| ember_rmlui_set_text(self.ctx, el, &buf);
+        _ = ember_rmlui_text_by_id(self.ctx, self.doc, id, &buf);
+    }
+
+    /// Operational counters for the redundant-write regression test.
+    pub fn textWrites(_: DocumentView) u64 {
+        return ember_rmlui_text_writes();
+    }
+
+    pub fn textSkips(_: DocumentView) u64 {
+        return ember_rmlui_text_skips();
     }
 
     pub fn getText(self: DocumentView, id: [*:0]const u8) ?[]const u8 {
         const el = self.element(id) orelse return null;
+        defer ember_rmlui_release(el);
         const text = ember_rmlui_get_text(self.ctx, el) orelse return null;
+        // The shim copies into a static string, so it outlives the handle.
         return std.mem.span(text);
     }
 
     pub fn getValue(self: DocumentView, id: [*:0]const u8) ?[]const u8 {
         const el = self.element(id) orelse return null;
+        defer ember_rmlui_release(el);
         const value = ember_rmlui_get_value(self.ctx, el) orelse return null;
         return std.mem.span(value);
     }
 
     pub fn setValue(self: DocumentView, id: [*:0]const u8, value: [*:0]const u8) void {
-        if (self.element(id)) |el| ember_rmlui_set_value(self.ctx, el, value);
+        _ = ember_rmlui_value_by_id(self.ctx, self.doc, id, value);
     }
 
     pub fn setClass(self: DocumentView, id: [*:0]const u8, class: [*:0]const u8, enabled: bool) void {
-        if (self.element(id)) |el| ember_rmlui_set_class(self.ctx, el, class, @intFromBool(enabled));
+        _ = ember_rmlui_class_by_id(self.ctx, self.doc, id, class, @intFromBool(enabled));
+    }
+
+    /// Id of the element that owns the keyboard, or `""` when nothing is
+    /// focused. Lets a shortcut tell "Enter in the find box" from any other
+    /// Enter without guessing.
+    pub fn focusId(self: DocumentView, out: *[32:0]u8) []const u8 {
+        ember_rmlui_focus_id(self.ctx, out, @intCast(out.len));
+        return std.mem.sliceTo(out[0..], 0);
     }
 
     /// Binds a DOM event to a typed Zig callback. `user` must outlive the doc.
@@ -91,7 +124,19 @@ pub const DocumentView = struct {
     }
 
     pub fn setVisible(self: DocumentView, id: [*:0]const u8, visible: bool) void {
-        if (self.element(id)) |el| ember_rmlui_set_visible(self.ctx, el, @intFromBool(visible));
+        _ = ember_rmlui_visible_by_id(self.ctx, self.doc, id, @intFromBool(visible));
+    }
+
+    /// Programmatic vertical scroll of a clipped container. `overflow: hidden`
+    /// keeps RmlUI's hit-testing intact (scrollable overflow breaks it here),
+    /// and the content still moves: this is what the content browser's wheel
+    /// drives.
+    pub fn setScrollTop(self: DocumentView, id: [*:0]const u8, top: f32) void {
+        _ = ember_rmlui_set_scroll_top_by_id(self.ctx, self.doc, id, top);
+    }
+
+    pub fn scrollTop(self: DocumentView, id: [*:0]const u8) f32 {
+        return ember_rmlui_scroll_top_by_id(self.ctx, self.doc, id);
     }
 
     /// A raw RCSS property. Used for dock geometry: the same numbers that size
@@ -106,11 +151,13 @@ pub const DocumentView = struct {
 
     pub fn getChecked(self: DocumentView, id: [*:0]const u8) bool {
         const el = self.element(id) orelse return false;
+        defer ember_rmlui_release(el);
         return ember_rmlui_get_checked(self.ctx, el) != 0;
     }
 
     pub fn getStyle(self: DocumentView, id: [*:0]const u8, prop: [*:0]const u8) ?[]const u8 {
         const el = self.element(id) orelse return null;
+        defer ember_rmlui_release(el);
         const value = ember_rmlui_get_style(self.ctx, el, prop) orelse return null;
         return std.mem.span(value);
     }
@@ -138,6 +185,14 @@ pub const DocumentView = struct {
         return ember_rmlui_set_attr(self.ctx, self.doc, el, name, value) != 0;
     }
 
+    /// Attribute write by element id: the handle is opened and released here,
+    /// so a caller never owns a raw element pointer.
+    pub fn setAttributeById(self: DocumentView, id: [*:0]const u8, name: [*:0]const u8, value: [*:0]const u8) bool {
+        const el = self.element(id) orelse return false;
+        defer ember_rmlui_release(el);
+        return ember_rmlui_set_attr(self.ctx, self.doc, el, name, value) != 0;
+    }
+
     pub fn update(self: DocumentView) void {
         ember_rmlui_update(self.ctx, 0);
     }
@@ -148,13 +203,21 @@ pub const DocumentView = struct {
 
     pub fn box(self: DocumentView, id: [*:0]const u8) ?Box {
         const el = self.element(id) orelse return null;
+        defer ember_rmlui_release(el);
         var b: Box = .{ .x = 0, .y = 0, .w = 0, .h = 0 };
         ember_rmlui_element_box(self.ctx, el, &b.x, &b.y, &b.w, &b.h);
         return b;
     }
 
+    /// Blur whatever owns the keyboard (overlay closing, focus traps).
+    pub fn clearFocus(self: DocumentView) void {
+        ember_rmlui_clear_focus(self.ctx);
+    }
+
     pub fn focus(self: DocumentView, id: [*:0]const u8) void {
-        if (self.element(id)) |el| ember_rmlui_set_focus(self.ctx, el);
+        const el = self.element(id) orelse return;
+        defer ember_rmlui_release(el);
+        ember_rmlui_set_focus(self.ctx, el);
     }
 };
 

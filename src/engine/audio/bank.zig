@@ -103,6 +103,11 @@ pub const Bank = struct {
     budget_bytes: usize = 0,
     /// Monotonic LRU clock. The owner advances it once per frame.
     current_tick: u64 = 0,
+    /// Optional byte reader: when set, the bank reads a sound through it
+    /// (the runtime points it at its VFS) and decodes from memory. The audio
+    /// layer never learns what a VFS is.
+    read_file: ?*const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) anyerror![]u8 = null,
+    read_file_ctx: ?*anyopaque = null,
 
     const Self = @This();
 
@@ -135,6 +140,27 @@ pub const Bank = struct {
         self.current_tick += 1;
     }
 
+    /// Serve sounds from `read` (with `ctx`) instead of the backend opening
+    /// the path itself. The runtime installs its VFS here for an export.
+    pub fn setFileReader(
+        self: *Self,
+        ctx: ?*anyopaque,
+        read: *const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) anyerror![]u8,
+    ) void {
+        self.read_file_ctx = ctx;
+        self.read_file = read;
+    }
+
+    /// Decode through the reader when one is installed, else from the path.
+    fn decode(self: *Self, device: audio.Device, path: []const u8, out: *Pcm) audio.DecodeError!void {
+        if (self.read_file) |read| {
+            const bytes = read(self.read_file_ctx, self.allocator, path) catch return error.FileNotFound;
+            defer self.allocator.free(bytes);
+            return device.decodeMemory(self.allocator, bytes, out);
+        }
+        return device.decode(self.allocator, path, out);
+    }
+
     /// Returns the bank slot for `path`, decoding it if it is not resident.
     ///
     /// Evicts LRU slots until the decoded sound fits. Returns
@@ -152,7 +178,7 @@ pub const Bank = struct {
         // Decode BEFORE evicting: a file that fails to decode must not cost us
         // a resident sound.
         var pcm = Pcm{};
-        try device.decode(self.allocator, path, &pcm);
+        try self.decode(device, path, &pcm);
         errdefer self.allocator.free(pcm.samples);
         if (pcm.isEmpty()) return error.UnsupportedFormat;
 
@@ -250,7 +276,7 @@ pub const Bank = struct {
     pub fn replace(self: *Self, slot: SlotId, device: audio.Device, path: []const u8) !void {
         if (slot >= self.slots.len) return error.OutOfRange;
         var pcm = Pcm{};
-        try device.decode(self.allocator, path, &pcm);
+        try self.decode(device, path, &pcm);
         errdefer self.allocator.free(pcm.samples);
         if (pcm.isEmpty()) return error.UnsupportedFormat;
 
@@ -307,7 +333,14 @@ pub const Bank = struct {
         }
 
         var info = audio.StreamInfo{};
-        const handle = try device.streamOpen(path, &info);
+        // With a reader installed (the runtime's VFS) the whole entry is read
+        // once and the backend decodes from memory: a pak is resident anyway,
+        // so streaming from it is still a bounded window on the mixer side.
+        const handle = if (self.read_file) |read| blk: {
+            const bytes = read(self.read_file_ctx, self.allocator, path) catch return error.FileNotFound;
+            defer self.allocator.free(bytes);
+            break :blk try device.streamOpenMemory(bytes, &info);
+        } else try device.streamOpen(path, &info);
         errdefer device.streamClose(handle);
         if (info.channels == 0) return error.UnsupportedFormat;
 
@@ -550,6 +583,13 @@ const FakeBackend = struct {
         out.* = .{ .frames = frames, .channels = 1, .sample_rate = 48000 };
         return @ptrCast(s);
     }
+    fn streamOpenMemory(bytes: []const u8, out: *audio.StreamInfo) audio.StreamError!?*anyopaque {
+        const s = std.heap.c_allocator.create(FakeStream) catch return error.OutOfMemory;
+        s.* = .{ .frames = @intCast(bytes.len) };
+        out.* = .{ .frames = s.frames, .channels = 1, .sample_rate = 48000 };
+        return @ptrCast(s);
+    }
+
     fn streamRead(handle: ?*anyopaque, buf: [*]f32, frames: u32) u32 {
         const s: *FakeStream = @ptrCast(@alignCast(handle.?));
         if (s.cursor >= s.frames) return 0;
@@ -571,6 +611,15 @@ const FakeBackend = struct {
         std.heap.c_allocator.destroy(@as(*FakeStream, @ptrCast(@alignCast(handle.?))));
     }
 
+    fn decodeMemory(allocator: std.mem.Allocator, bytes: []const u8, out: *audio.Pcm) audio.DecodeError!void {
+        // The byte count IS the frame count: distinct from the path decoder,
+        // which reads the `:frames` suffix.
+        const frames: u32 = @intCast(bytes.len);
+        const samples = allocator.alloc(f32, frames) catch return error.OutOfMemory;
+        @memset(samples, 0);
+        out.* = .{ .frames = frames, .channels = 1, .sample_rate = 48000, .samples = samples };
+    }
+
     const vtable = audio.VTable{
         .createDevice = createDevice,
         .destroyDevice = destroyDevice,
@@ -578,7 +627,9 @@ const FakeBackend = struct {
         .stopDevice = stopDevice,
         .stats = stats,
         .decode = decode,
+        .decodeMemory = decodeMemory,
         .streamOpen = streamOpen,
+        .streamOpenMemory = streamOpenMemory,
         .streamRead = streamRead,
         .streamSeek = streamSeek,
         .streamClose = streamClose,
@@ -607,6 +658,30 @@ test "the bank never hands out slot 0, the 'nothing loaded' sentinel" {
     // Slot 0 stayed empty, so `Slot.isFree` still reports it as such and the
     // sentinel keeps its meaning after the bank has been full and evicted.
     try testing.expect(bank.slots[0].isFree());
+}
+
+test "an installed reader serves the sound, not the path" {
+    const alloc = testing.allocator;
+    var bank = try Bank.init(alloc, 4, 1 << 20);
+    defer bank.deinit();
+
+    const Reader = struct {
+        var calls: usize = 0;
+        fn read(_: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) anyerror![]u8 {
+            calls += 1;
+            return allocator.dupe(u8, path);
+        }
+    };
+    Reader.calls = 0;
+    bank.setFileReader(null, Reader.read);
+
+    const path = "unused-path:123";
+    const slot = try bank.getOrLoad(FakeBackend.device(), path);
+    try testing.expect(slot != no_slot);
+    try testing.expectEqual(@as(usize, 1), Reader.calls);
+    // The memory decoder counts BYTES (the path length); the path decoder
+    // would have produced the 123 frames the suffix names.
+    try testing.expectEqual(@as(u32, @intCast(path.len)), bank.slots[slot].pcm.frames);
 }
 
 test "a sound is decoded once and re-read from the bank" {
@@ -675,6 +750,23 @@ test "remove frees the bytes and the path" {
     try testing.expect(bank.remove("gone:40"));
     try testing.expectEqual(@as(usize, 0), bank.bytesUsed());
     try testing.expect(!bank.remove("gone:40")); // already gone
+}
+
+test "a stream opened through the reader takes its length from the bytes" {
+    const alloc = testing.allocator;
+    var bank = try Bank.init(alloc, 4, 1 << 20);
+    defer bank.deinit();
+
+    const Reader = struct {
+        fn read(_: ?*anyopaque, allocator: std.mem.Allocator, _: []const u8) anyerror![]u8 {
+            return allocator.alloc(u8, 40);
+        }
+    };
+    bank.setFileReader(null, Reader.read);
+    // The path says 1000 frames; the memory stream only sees 40 bytes.
+    const slot = try bank.openStream(FakeBackend.device(), "song:1000", 8);
+    try testing.expect(bank.isStream(slot));
+    try testing.expectEqual(@as(u32, 40), bank.peek(slot).?.frames);
 }
 
 test "a stream keeps only a window, and the window follows the cursor" {

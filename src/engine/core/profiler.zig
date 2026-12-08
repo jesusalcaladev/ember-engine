@@ -150,6 +150,20 @@ pub const Counters = struct {
     audio_bank_bytes: u64 = 0,
     audio_bank_budget: u64 = 0,
 
+    // --- parallel Lua (opt-in) ---
+    /// Real worker threads active for the parallel Lua host (0 = disabled).
+    lua_parallel_workers: u32 = 0,
+    /// Behavior groups dispatched this frame.
+    lua_parallel_jobs: u32 = 0,
+    /// Commands applied to the world after the worker fence.
+    lua_parallel_applied: u64 = 0,
+    /// Commands rejected (stale generation / dead entity).
+    lua_parallel_rejected: u64 = 0,
+    /// Worker/script errors observed (never silently dropped).
+    lua_parallel_errors: u64 = 0,
+    /// Wall time of the whole parallel phase (snapshot + dispatch + apply).
+    lua_parallel_ns: u64 = 0,
+
     // --- threads (from the sampler) ---
     cpu_ticks_total: u64 = 0,
     cpu_ticks_main: u64 = 0,
@@ -169,6 +183,12 @@ pub const Counters = struct {
         self.gpu_ns = 0;
         self.gpu_resources_created = 0;
         self.allocs_in_frame = 0;
+        self.lua_parallel_workers = 0;
+        self.lua_parallel_jobs = 0;
+        self.lua_parallel_applied = 0;
+        self.lua_parallel_rejected = 0;
+        self.lua_parallel_errors = 0;
+        self.lua_parallel_ns = 0;
         self.alloc_bytes_in_frame = 0;
     }
 };

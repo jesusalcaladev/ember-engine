@@ -14,7 +14,6 @@ const std = @import("std");
 const engine = @import("engine");
 const physics = engine.physics;
 const core = engine.core;
-const math3d = engine.math3d;
 const platform = engine.platform;
 const render = engine.render;
 const render2d = engine.render2d;
@@ -447,8 +446,7 @@ const UiRuntime = struct {
 /// Reads a whole file, with the 8 MiB limit the font tests use: a `.ttf` bigger
 /// than that is not a font anyone wants rasterized at runtime.
 fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(8 << 20));
+    return readAssetAlloc(allocator, path, 8 << 20);
 }
 
 const Args = struct {
@@ -479,14 +477,17 @@ const Args = struct {
     /// The scene to load: a `.zson` file, relative to the project root. Empty
     /// = the built-in canonical scene.
     scene: []const u8 = "",
+    /// The `.pak` to mount as the asset filesystem. Empty = `game.pak` when it
+    /// exists, else the working directory (development).
+    pak: []const u8 = "",
     /// M14R: an optional .rml document to load into the GameContext.
     ui: []const u8 = "",
-    /// Attach an editor-style undo Model to the LIVE gameplay world so Lua's
-    /// `actor.spawn3d` acts can be replayed every frame (headless demo).
-    undo_demo: bool = false,
-    /// Drive the 3D-ready resolver + Camera3D from the REAL frame loop and
-    /// draw with it. Opt-in: 2D stays the default, the 3D door stays open.
-    camera3d: bool = false,
+    /// OPT-IN: run scripts marked `-- @ember-parallel` on real worker threads
+    /// instead of the shared Lua VM. Off by default: the fixed-step contract
+    /// must stay byte-identical for every existing project.
+    parallel_lua: bool = false,
+    parallel_workers: usize = 4,
+    parallel_workers_explicit: bool = false,
 };
 
 fn parseArgs(init: std.process.Init.Minimal) Args {
@@ -525,12 +526,15 @@ fn parseArgs(init: std.process.Init.Minimal) Args {
             if (it.next()) |v| args.sort = parseSort(v);
         } else if (std.mem.eql(u8, arg, "--scene")) {
             if (it.next()) |v| args.scene = v;
+        } else if (std.mem.eql(u8, arg, "--pak")) {
+            if (it.next()) |v| args.pak = v;
         } else if (std.mem.eql(u8, arg, "--ui")) {
             if (it.next()) |v| args.ui = v;
-        } else if (std.mem.eql(u8, arg, "--camera3d")) {
-            args.camera3d = true;
-        } else if (std.mem.eql(u8, arg, "--undo-demo")) {
-            args.undo_demo = true;
+        } else if (std.mem.eql(u8, arg, "--parallel-lua")) {
+            args.parallel_lua = true;
+        } else if (std.mem.eql(u8, arg, "--parallel-workers")) {
+            args.parallel_workers_explicit = true;
+            if (it.next()) |n| args.parallel_workers = std.fmt.parseInt(usize, n, 10) catch 4;
         }
     }
     return args;
@@ -613,176 +617,6 @@ var lighting_hooks = script.context.LightingHooks{
             return @intCast(n);
         }
     }.f,
-};
-
-/// The 3D-ready camera driver — a REAL runtime frame path, not a parked type.
-///
-/// `zig build run -- --camera3d --headless --frames 3` resolves a two-node
-/// scene every frame, derives the view-projection from the parented Camera3D,
-/// counts what its frustum sees and draws with that camera. The 2D path is
-/// untouched unless the flag is given: 3D is a door, not a default.
-const Camera3DDriver = struct {
-    resolver: ecs.transform3d_system.Resolver,
-    nodes: [2]ecs.transform3d_system.Node,
-    camera: components.Camera3D,
-    tick: u64 = 0,
-    visible_points: usize = 0,
-    /// Scene marker: an entity named `camera3d` opts the SCENE into this path.
-    /// Found once at load (`findByName` is O(n)); the frame only does an O(1)
-    /// liveness check, so a 50k-actor level pays nothing per frame.
-    marker: ?ecs.Entity = null,
-    from_scene: bool = false,
-    /// Computed once per frame by `step`, reused by the draw call. Stepping at
-    /// draw time as well would advance the orbit twice and derive a SECOND
-    /// camera from a different tick — exactly the cull/draw divergence the
-    /// runtime's camera contract exists to prevent.
-    last_camera: render.Camera = .{},
-    /// Boot-sized stack of mesh instances for the 3D scene preview. No frame
-    /// allocation: the array lives in the driver for the whole session.
-    mesh_instances: [256]render.Mesh3DInstance = undefined,
-    meshes_drawn_total: u64 = 0,
-
-    fn init(allocator: std.mem.Allocator, aspect: f32) !Camera3DDriver {
-        var self = Camera3DDriver{
-            .resolver = try ecs.transform3d_system.Resolver.init(allocator, 2),
-            .nodes = undefined,
-            .camera = .{},
-        };
-        errdefer self.resolver.deinit();
-        self.nodes[0] = .{ .transform = .{ .position = .{ .x = 0, .y = 0, .z = 10 } } };
-        self.nodes[1] = .{ .transform = .{}, .parent = 0 };
-        self.camera.setPerspective(@as(f32, std.math.pi) / 3, aspect, 0.1, 1000);
-        return self;
-    }
-
-    fn deinit(self: *Camera3DDriver) void {
-        self.resolver.deinit();
-    }
-
-    /// Called once, after the scene is loaded. The marker's Transform is the
-    /// camera's world anchor: a level opts in through SCENE DATA, not a dev
-    /// flag, which is what makes this a first-class scene path.
-    fn bindScene(self: *Camera3DDriver, world: *ecs.World) void {
-        // PRIMARY: a registered `Camera3D` component — scene DATA, typed and
-        // serialized, not a magic name. The first camera in slot order wins,
-        // the same rule `Camera2D` uses.
-        var q = world.query(.{components.Camera3D});
-        if (q.next()) |row| {
-            const entity = row.entity();
-            self.marker = entity;
-            self.camera = world.get(entity, components.Camera3D).?.*;
-            self.from_scene = self.camera.enabled;
-            if (world.get(entity, components.Transform3D)) |t3| {
-                self.nodes[0].transform = t3.*;
-            } else if (world.get(entity, components.Transform)) |t2| {
-                self.nodes[0].transform.position.x = t2.position.x;
-                self.nodes[0].transform.position.y = t2.position.y;
-            }
-            if (self.from_scene) log.info("camera3d: scene declares a Camera3D component; 3D-ready path is active", .{});
-            return;
-        }
-        // COMPATIBILITY: scenes written before the component was registered
-        // can still opt in with an entity named `camera3d`.
-        self.marker = world.findByName("camera3d");
-        self.from_scene = self.marker != null;
-        if (self.from_scene) log.info("camera3d: scene declares a legacy 'camera3d' marker; 3D-ready path is active", .{});
-    }
-
-    /// Advances the scene, resolves the parent chain, and returns the camera
-    /// the frame will DRAW with. The frustum count goes into the frame report
-    /// so a headless run proves the camera really sees something.
-    fn step(self: *Camera3DDriver, world: *ecs.World, width: u32, height: u32) render.Camera {
-        if (self.marker) |e| {
-            if (world.isAlive(e)) {
-                if (world.get(e, components.Transform3D)) |t| {
-                    self.nodes[0].transform.position.x = t.position.x;
-                    self.nodes[0].transform.position.y = t.position.y;
-                } else if (world.get(e, components.Transform)) |t| {
-                    self.nodes[0].transform.position.x = t.position.x;
-                    self.nodes[0].transform.position.y = t.position.y;
-                }
-                self.from_scene = true;
-            } else {
-                self.from_scene = false;
-            }
-        }
-        self.tick += 1;
-        const angle = @as(f32, @floatFromInt(self.tick % 240)) * (std.math.pi / 120.0);
-        self.nodes[0].transform.position.x = @sin(angle) * 6.0;
-        _ = self.resolver.resolve(&self.nodes);
-
-        const cam = render.makeCamera3D(&self.camera, self.resolver.worldMatrix(1), width, height);
-        const planes = math3d.frustumPlanes(.{ .m = cam.vp });
-        const probes = [_]math3d.Vec3{ .{}, .{ .x = 2, .y = 0, .z = 0 }, .{ .x = 500, .y = 0, .z = 0 } };
-        var visible: usize = 0;
-        for (probes) |point| {
-            var inside = true;
-            for (planes) |plane| {
-                if (plane.signedDistance(point) < 0) {
-                    inside = false;
-                    break;
-                }
-            }
-            if (inside) visible += 1;
-        }
-        self.visible_points = visible;
-        self.last_camera = cam;
-        return cam;
-    }
-
-    /// Draws the scene's registered Transform3D rows as boxes through the
-    /// real mesh pipeline. Only called for a scene that opted into 3D via a
-    /// Camera3D component, so every existing 2D scene is unaffected.
-    fn drawMeshes(self: *Camera3DDriver, renderer: render.Renderer, world: *ecs.World) void {
-        // Scene lighting: the first enabled Light3D rows feed the lambert term.
-        var lights: [8]render.lighting3d.Directional = undefined;
-        var light_count: usize = 0;
-        var lq = world.query(.{components.Light3D});
-        while (lq.next()) |row| {
-            const light = row.get(components.Light3D);
-            if (!light.enabled or light_count >= lights.len) continue;
-            lights[light_count] = .{
-                .direction = light.direction,
-                .color = light.color,
-                .intensity = light.intensity,
-            };
-            light_count += 1;
-        }
-        var count: usize = 0;
-        var q = world.query(.{components.Transform3D});
-        while (q.next()) |row| {
-            if (count >= self.mesh_instances.len) break;
-            const entity = row.entity();
-            const t = world.get(entity, components.Transform3D).?;
-            const base = if (world.get(entity, components.Camera3D) != null)
-                [4]u8{ 255, 190, 60, 255 }
-            else
-                [4]u8{ 70, 150, 255, 255 };
-            const color = if (light_count == 0)
-                base
-            else
-                render.lighting3d.shade(
-                    t.rotation.rotate(math3d.Vec3.up),
-                    .{ .x = 0.15, .y = 0.15, .z = 0.2 },
-                    lights[0..light_count],
-                );
-            self.mesh_instances[count] = render.mesh3DFromTransform(t, color);
-            count += 1;
-        }
-        if (count > 0) {
-            renderer.drawMeshes3D(self.mesh_instances[0..count], count);
-            self.meshes_drawn_total += count;
-        }
-    }
-
-    /// The same camera, with the viewport fields patched for a framebuffer
-    /// that differs from the logical view. Matrices are NOT recomputed here.
-    fn cameraFor(self: *const Camera3DDriver, width: u32, height: u32) render.Camera {
-        var cam = self.last_camera;
-        cam.viewport_w = width;
-        cam.viewport_h = height;
-        return cam;
-    }
 };
 
 fn sceneCamera(view: ?ecs.camera.View, width: u32, height: u32) render.Camera {
@@ -1328,10 +1162,7 @@ fn mountGlobalScripts(
     alloc: std.mem.Allocator,
 ) void {
     for (cfg.scripts.global) |path| {
-        // One async-io handle for the whole section: boot-time file reads,
-        // where the threaded engine costs nothing this early.
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(assets.script_asset.default_max_bytes)) catch {
+        const bytes = readAssetAlloc(alloc, path, assets.script_asset.default_max_bytes) catch {
             log.warn("global script '{s}': file not found, skipping it", .{path});
             continue;
         };
@@ -1410,18 +1241,35 @@ fn loadTileMaps(
     }
 }
 
+/// True when `path` names an existing file (the export's `game.pak` probe).
+fn fileExists(path: []const u8) bool {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
+    file.close(io);
+    return true;
+}
+
 fn loadScene(
     behaviors: *script.Behaviors,
     world: *ecs.World,
     physics_sys: *physics.System,
+    vfs: ?*assets.VFS,
     scene_path: []const u8,
     alloc: std.mem.Allocator,
 ) void {
-    // 1. The scene itself.
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const text = std.Io.Dir.cwd().readFileAlloc(io, scene_path, alloc, .limited(64 * 1024 * 1024)) catch |err| {
-        log.warn("scene '{s}': {s}", .{ scene_path, @errorName(err) });
-        return;
+    // 1. The scene itself, through the VFS: the same read works from the
+    //    working directory in development and from the export's `.pak`.
+    const text = if (vfs) |v|
+        v.readFileAlloc(alloc, scene_path) catch |err| {
+            log.warn("scene '{s}': {s}", .{ scene_path, @errorName(err) });
+            return;
+        }
+    else blk: {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        break :blk std.Io.Dir.cwd().readFileAlloc(io, scene_path, alloc, .limited(64 * 1024 * 1024)) catch |err| {
+            log.warn("scene '{s}': {s}", .{ scene_path, @errorName(err) });
+            return;
+        };
     };
     defer alloc.free(text);
     // `replace`, not `apply`: `apply` is the PREFAB applier (it patches an
@@ -1471,14 +1319,102 @@ fn loadScene(
 /// scene file's `Script {script: 1}` and a script's `actor.spawn(x, y,
 /// { script = 1 })` both mean. The ids live in the behaviors, so the scene
 /// loader and the spawn path cannot disagree about what "script 1" is.
+/// A behavior that opted into the real-thread path with `-- @ember-parallel`.
+/// The source is owned (boot allocation) because the loader's file buffer is
+/// freed as soon as the script is compiled.
+const ParallelScript = struct {
+    id: u32,
+    source: []const u8,
+};
+
+const parallel_marker = "-- @ember-parallel";
+
+/// Builds the opt-in parallel host: scene actors whose behavior carries the
+/// marker are detached from the shared VM and handed to real worker threads.
+/// Retains the fixed-step contract — the host's `step()` is called in the same
+/// slot `behaviors.fixedUpdate` used to occupy, before physics.
+fn setupParallelHost(
+    out: *?*script.parallel_behaviors.Host,
+    allocator: std.mem.Allocator,
+    behaviors: *script.Behaviors,
+    world: *ecs.World,
+    parallel_scripts: []const ParallelScript,
+    workers: usize,
+) void {
+    if (parallel_scripts.len == 0) return;
+    var entities: std.ArrayListUnmanaged(ecs.Entity) = .empty;
+    var script_ids: std.ArrayListUnmanaged(u32) = .empty;
+    defer entities.deinit(allocator);
+    defer script_ids.deinit(allocator);
+
+    for (0..world.slotCount()) |slot| {
+        const entity = world.entityAtSlot(slot) orelse continue;
+        const component = world.get(entity, components.Script) orelse continue;
+        for (parallel_scripts) |ps| {
+            if (ps.id != component.script) continue;
+            entities.append(allocator, entity) catch return;
+            script_ids.append(allocator, ps.id) catch return;
+            break;
+        }
+    }
+    if (entities.items.len == 0) return;
+
+    var groups: std.ArrayListUnmanaged(script.parallel_behaviors.Group) = .empty;
+    defer groups.deinit(allocator);
+    var i: usize = 0;
+    while (i < entities.items.len) {
+        const id = script_ids.items[i];
+        var j = i + 1;
+        while (j < entities.items.len and
+            script_ids.items[j] == id and
+            entities.items[j].index == entities.items[j - 1].index + 1) : (j += 1) {}
+        var source: ?[]const u8 = null;
+        for (parallel_scripts) |ps| {
+            if (ps.id == id) {
+                source = ps.source;
+                break;
+            }
+        }
+        const script_source = source orelse return;
+        groups.append(allocator, .{ .source = script_source, .entities = entities.items[i..j] }) catch return;
+        i = j;
+    }
+
+    const host = allocator.create(script.parallel_behaviors.Host) catch return;
+    host.init(allocator, world, groups.items, workers) catch |err| {
+        log.warn("parallel Lua host not started ({s}); using the shared VM", .{@errorName(err)});
+        allocator.destroy(host);
+        return;
+    };
+    // Only after the host owns the actors do they leave the main VM: a failed
+    // init must never silently disable a behavior.
+    for (entities.items) |entity| behaviors.detach(entity);
+    out.* = host;
+    log.info("parallel Lua: {d} worker(s), {d} group(s), {d} actor(s)", .{
+        host.stats.workers, host.stats.jobs, entities.items.len,
+    });
+}
+
+const LoadedScript = struct {
+    path: []const u8,
+    source: []u8,
+    index: usize,
+};
+
 fn loadBehaviorScripts(
     behaviors: *script.Behaviors,
     cfg: *const project.config.Config,
     alloc: std.mem.Allocator,
+    parallel_scripts: *std.ArrayListUnmanaged(ParallelScript),
 ) void {
+    var loaded: std.ArrayListUnmanaged(LoadedScript) = .empty;
+    defer {
+        for (loaded.items) |item| alloc.free(item.source);
+        loaded.deinit(alloc);
+    }
+
     for (cfg.scripts.behavior, 0..) |path, i| {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .limited(assets.script_asset.default_max_bytes)) catch {
+        const bytes = readAssetAlloc(alloc, path, assets.script_asset.default_max_bytes) catch {
             log.warn("behavior script '{s}': file not found, skipping it", .{path});
             continue;
         };
@@ -1487,14 +1423,65 @@ fn loadBehaviorScripts(
             log.warn("behavior script '{s}' rejected ({s}), skipping it", .{ path, @errorName(err) });
             continue;
         };
-        const id = behaviors.load(path, v.source) catch |err| {
-            log.warn("behavior script '{s}' failed to compile ({s})", .{ path, @errorName(err) });
+        const owned = alloc.dupe(u8, v.source) catch {
+            log.warn("behavior script '{s}': out of memory", .{path});
             continue;
         };
-        // 1-based: 0 means "no script" in the component and in the spawn
-        // options, and a list that starts at 0 would make the first entry
-        // unreachable.
-        behaviors.setBehaviorId(@intCast(i + 1), id);
+        loaded.append(alloc, .{ .path = path, .source = owned, .index = i }) catch {
+            alloc.free(owned);
+            continue;
+        };
+    }
+
+    // Parallel syntax precheck (real threads, isolated VMs). The actual load
+    // still happens on the main VM in deterministic order.
+    if (loaded.items.len > 1) {
+        if (alloc.alloc(script.lua_parallel.Job, loaded.items.len)) |job_list| {
+            defer alloc.free(job_list);
+            if (alloc.alloc([:0]u8, loaded.items.len)) |name_list| {
+                var made: usize = 0;
+                var ok = true;
+                for (loaded.items, 0..) |item, j| {
+                    name_list[j] = std.fmt.allocPrintSentinel(alloc, "{s}", .{item.path}, 0) catch {
+                        ok = false;
+                        break;
+                    };
+                    made = j + 1;
+                }
+                if (ok) {
+                    for (loaded.items, 0..) |item, j| {
+                        job_list[j] = .{ .name = name_list[j], .source = item.source };
+                    }
+                    if (script.lua_parallel.validateAll(alloc, job_list, @min(loaded.items.len, 4)) catch null) |results| {
+                        defer script.lua_parallel.deinitResults(alloc, results);
+                        for (results) |r| {
+                            if (r.message) |msg| log.warn("behavior script precheck: {s}", .{msg});
+                        }
+                    }
+                }
+                for (name_list[0..made]) |n| alloc.free(n);
+                alloc.free(name_list);
+            } else |_| {}
+        } else |_| {}
+    }
+
+    for (loaded.items) |item| {
+        const id = behaviors.load(item.path, item.source) catch |err| {
+            log.warn("behavior script '{s}' failed to compile ({s})", .{ item.path, @errorName(err) });
+            continue;
+        };
+        behaviors.setBehaviorId(@intCast(item.index + 1), id);
+        if (std.mem.indexOf(u8, item.source, parallel_marker) != null) {
+            parallel_scripts.append(alloc, .{
+                .id = id,
+                .source = alloc.dupe(u8, item.source) catch {
+                    log.warn("behavior script '{s}': could not cache source for the parallel path", .{item.path});
+                    return;
+                },
+            }) catch |err| {
+                log.warn("behavior script '{s}': parallel registration failed ({s})", .{ item.path, @errorName(err) });
+            };
+        }
     }
     if (behaviors.behaviorCount() != 0) {
         log.info("behaviors: {d} script(s) declared", .{behaviors.behaviorCount()});
@@ -1508,11 +1495,7 @@ fn loadBehaviorScripts(
 /// standing answer to "you allocated in the frame". A game that needs more
 /// raises this.
 const spawn_reserve = 4096;
-/// The 3D slice's ground: a finite box so a sphere can land and slide on it.
-const ground3d = [_]math3d.Aabb3{.{
-    .min = .{ .x = -200, .y = -10, .z = -200 },
-    .max = .{ .x = 200, .y = 0, .z = 200 },
-}};
+
 
 /// Everything that has to be re-established when the scene changes.
 ///
@@ -1529,20 +1512,6 @@ const SceneWiring = struct {
     behaviors: *script.Behaviors,
     physics: *physics.System,
     nav: *engine.script.nav.Grid,
-    /// Optional editor Model attached to the live world (--undo-demo).
-    model: ?*session.model.Model = null,
-    spawn_hooks: ?script.context.Spawn3DHooks = null,
-
-    fn spawnThroughModel(ctx: ?*anyopaque, x: f32, y: f32, z: f32, name: []const u8, with_camera: bool) ?u64 {
-        const m: *session.model.Model = @ptrCast(@alignCast(ctx orelse return null));
-        const position = math3d.Vec3{ .x = x, .y = y, .z = z };
-        const e = if (with_camera)
-            m.spawnCamera3D(position, name, .{}) catch return null
-        else
-            m.spawn3D(position, name) catch return null;
-        return @bitCast(ecs.Entity.toBits(e));
-    }
-
     fn reload(ctx: ?*anyopaque, world: *ecs.World) void {
         const self: *SceneWiring = @ptrCast(@alignCast(ctx orelse return));
 
@@ -1562,32 +1531,6 @@ const SceneWiring = struct {
         world.reserve(.{components.Transform, components.Name, components.Script}, spawn_reserve) catch |err| {
             log.warn("scene: could not reserve the scripted archetype ({s})", .{@errorName(err)});
         };
-        // `actor.spawn3d` has TWO fixed shapes: a 3D transform, optionally with
-        // a Camera3D. Reserved here so a Lua spawn during Play cannot allocate.
-        world.reserve(.{components.Transform3D, components.Name}, spawn_reserve) catch |err| {
-            log.warn("scene: could not reserve the 3D spawn archetype ({s})", .{@errorName(err)});
-        };
-        world.reserve(.{components.Transform3D, components.Name, components.Camera3D}, spawn_reserve) catch |err| {
-            log.warn("scene: could not reserve the 3D camera spawn archetype ({s})", .{@errorName(err)});
-        };
-        // The 3D gameplay slice: Lua-spawned actors carry Motion3D too.
-        world.reserve(.{components.Transform3D, components.Name, components.Motion3D}, spawn_reserve) catch |err| {
-            log.warn("scene: could not reserve the 3D motion spawn archetype ({s})", .{@errorName(err)});
-        };
-        world.reserve(.{components.Transform3D, components.Name, components.Camera3D, components.Motion3D}, spawn_reserve) catch |err| {
-            log.warn("scene: could not reserve the 3D camera+motion archetype ({s})", .{@errorName(err)});
-        };
-        // Scene validation is a LOAD-TIME report, never a frame cost: a broken
-        // light or a camera with no transform would silently draw nothing.
-        var problems: [16]session.scene_validation.Problem = undefined;
-        const bad = session.scene_validation.validate(world, &problems);
-        if (bad.len > 0) log.warn("scene validation: {d} problem(s), first kind {s}", .{ bad.len, @tagName(bad[0].kind) });
-
-        if (self.model) |m| {
-            // Route Lua 3D spawns through the editor's act stack.
-            self.spawn_hooks = .{ .ctx = m, .spawn = SceneWiring.spawnThroughModel };
-            self.behaviors.ctx.spawn3d_hooks = &self.spawn_hooks.?;
-        }
         // The archetypes `actor.add_component` can need: adding a component to
         // an actor that does not have it yet means a NEW archetype, and a new
         // archetype is an allocation the frame is not allowed to make.
@@ -1635,6 +1578,42 @@ const FadeSignal = struct {
     amount: f32 = 0,
 };
 
+/// The asset VFS for this process, set once at boot. Load-time readers that
+/// are not methods of a subsystem (fonts, scripts, project.config) go through
+/// it, so an export serves them from its `.pak` like any other asset.
+var boot_vfs: ?*assets.VFS = null;
+
+/// Reads `path` through the boot VFS: the `.pak` in an export, the working
+/// directory in development.
+extern fn ember_rmlui_set_file_reader(
+    reader: *const fn (ctx: ?*anyopaque, path: [*:0]const u8, out_data: *?[*]u8, out_size: *usize) callconv(.c) c_int,
+    ctx: ?*anyopaque,
+) void;
+
+/// RmlUI's own file access (documents, font faces), served by the VFS: in an
+/// export the `.rml` and the fonts come from the `.pak`, not from stdio. The
+/// buffer is malloc-compatible because RmlUI frees it with `free()`.
+fn rmlFileRead(ctx: ?*anyopaque, path: [*:0]const u8, out_data: *?[*]u8, out_size: *usize) callconv(.c) c_int {
+    const v: *assets.VFS = @ptrCast(@alignCast(ctx orelse return 0));
+    const bytes = v.readFileAlloc(std.heap.c_allocator, std.mem.span(path)) catch return 0;
+    out_data.* = bytes.ptr;
+    out_size.* = bytes.len;
+    return 1;
+}
+
+/// The bank's byte reader: the boot VFS, so audio is served from the `.pak`
+/// in an export like every other asset.
+fn vfsReadFile(ctx: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) anyerror![]u8 {
+    const v: *assets.VFS = @ptrCast(@alignCast(ctx orelse return error.FileNotFound));
+    return v.readFileAlloc(allocator, path);
+}
+
+fn readAssetAlloc(allocator: std.mem.Allocator, path: []const u8, limit: usize) ![]u8 {
+    if (boot_vfs) |v| return v.readFileAlloc(allocator, path);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(limit));
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     const args = parseArgs(init);
 
@@ -1642,6 +1621,45 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // the frame arena (spec §3.1).
     var tracker = core.tracker.TrackedAllocator{ .child = std.heap.c_allocator };
     const boot_alloc = tracker.allocator();
+
+    // ── The asset VFS, and the export's pak ────────────────────────────────
+    // One file access point for everything below: the scene document, sprite
+    // images, tile maps. In development its root is the working directory; an
+    // export mounts its `.pak` and sets pak-only, so a missing asset is an
+    // error instead of a silent read from the tree it was built from.
+    var asset_vfs: ?assets.VFS = assets.VFS.init(
+        boot_alloc,
+        std.Io.Threaded.global_single_threaded.io(),
+        "",
+        4096,
+    ) catch |err| blk: {
+        log.warn("asset vfs init failed ({s}); asset loading is disabled", .{@errorName(err)});
+        break :blk null;
+    };
+    defer if (asset_vfs) |*v| v.deinit();
+    {
+        const pak_path = if (args.pak.len != 0)
+            args.pak
+        else if (fileExists("game.pak"))
+            "game.pak"
+        else
+            "";
+        if (pak_path.len != 0) {
+            if (asset_vfs) |*v| {
+                v.openPak(pak_path) catch |err| {
+                    log.err("cannot mount {s}: {s}", .{ pak_path, @errorName(err) });
+                    return err;
+                };
+                v.setPakOnly(true);
+                log.info("assets: mounted {s} (pak-only)", .{pak_path});
+            }
+        }
+    }
+
+    boot_vfs = if (asset_vfs) |*v| v else null;
+    // RmlUI's file interface, installed before it initialises: its documents
+    // and font faces then resolve through the same VFS as every other asset.
+    if (asset_vfs) |*v| ember_rmlui_set_file_reader(rmlFileRead, v);
 
     var frame_arena = try core.arena.FrameArena.init(boot_alloc, 8 * 1024 * 1024);
     defer frame_arena.deinit(boot_alloc);
@@ -1946,8 +1964,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
     behaviors.ctx.physics_debug = &physics_debug;
 
     if (!args.headless) {
-        // Load config (or defaults if file doesn't exist)
-        const loaded = project.config.load(boot_alloc, project.config.default_path);
+        // Load config (or defaults if file doesn't exist), through the VFS:
+        // an export carries it in the `.pak` like every other project file.
+        const loaded = blk: {
+            if (asset_vfs) |*v| {
+                if (v.readFileAlloc(boot_alloc, project.config.default_path)) |text| {
+                    defer boot_alloc.free(text);
+                    break :blk project.config.loadText(boot_alloc, text, null);
+                } else |_| {}
+            }
+            break :blk project.config.load(boot_alloc, project.config.default_path);
+        };
         if (loaded) |cfg| {
             project_config = cfg.*;
             log.info("loaded project.config: {s}", .{project_config.project});
@@ -1997,6 +2024,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
         log.warn("audio unavailable: {s} — running silent", .{@errorName(err)});
         break :blk null;
     };
+    // Sounds are assets too: with a VFS (and a pak in an export) the bank
+    // reads through it and decodes from memory, so a packaged game needs no
+    // loose audio files.
+    if (audio_system) |sys| {
+        if (asset_vfs) |*v| sys.bank.setFileReader(v, vfsReadFile);
+    }
     if (audio_system) |sys| {
         log.info("audio: {s} backend, {d} Hz, {d} frames ({d:.1} ms), {d} voices, {d} MiB PCM budget", .{
             sys.device.name,
@@ -2020,8 +2053,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // The project's BEHAVIOR scripts, at boot for the same reason the globals
     // are: the scene may not exist, and `actor.spawn` needs the table either
-    // way.
-    if (!args.headless) loadBehaviorScripts(&behaviors, &project_config, boot_alloc);
+    // way. Scripts carrying `-- @ember-parallel` are cached for the host below.
+    var parallel_scripts: std.ArrayListUnmanaged(ParallelScript) = .empty;
+    defer {
+        for (parallel_scripts.items) |ps| boot_alloc.free(ps.source);
+        parallel_scripts.deinit(boot_alloc);
+    }
+    if (!args.headless) loadBehaviorScripts(&behaviors, &project_config, boot_alloc, &parallel_scripts);
 
     // ── Lua script hot-reload (inotify on the scripts' directories) ─────────
     // Installed AFTER the boot load above, for the same reason the audio and
@@ -2100,29 +2138,29 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // This is the ONE place that knows the list. It is registered once, here,
     // and the world's reload path runs it every time — so there is no "did you
     // remember to re-wire it?" left to get wrong.
-    // A borrowed Model records the same world the runtime draws — the editor
-    // and gameplay see ONE document, not two copies of it.
-    var editor_model: ?session.model.Model = if (args.undo_demo)
-        session.model.Model.initBorrowed(boot_alloc, &world)
-    else
-        null;
-    defer if (editor_model) |*m| m.deinit();
-    var wiring = SceneWiring{
-        .behaviors = &behaviors,
-        .physics = &physics_sys,
-        .nav = &nav_grid,
-        .model = if (editor_model) |*m| m else null,
-    };
-    world.onReload(.{ .ctx = @ptrCast(&wiring), .run = SceneWiring.reload }) catch |err| {
-        log.warn("could not register the scene reload hook: {s}", .{@errorName(err)});
-    };
-    // The world is replaced by the scene load below, so the hook runs right
-    // after it. Running it once here as well is harmless (it is idempotent) and
-    // covers the case of no scene at all: the built-in one needs the wiring too.
-    SceneWiring.reload(&wiring, &world);
 
     if (args.scene.len != 0) {
-        loadScene(&behaviors, &world, &physics_sys, args.scene, boot_alloc);
+        loadScene(&behaviors, &world, &physics_sys, if (asset_vfs) |*v| v else null, args.scene, boot_alloc);
+    }
+
+    // OPT-IN real-thread Lua. Off unless asked: the host replaces the shared
+    // VM only for scripts that explicitly carry `-- @ember-parallel`.
+    var parallel_host: ?*script.parallel_behaviors.Host = null;
+    defer if (parallel_host) |h| {
+        h.deinit();
+        boot_alloc.destroy(h);
+    };
+    const parallel_enabled = args.parallel_lua or project_config.scripts.parallel;
+    const parallel_workers: usize = if (args.parallel_workers_explicit)
+        @max(1, args.parallel_workers)
+    else blk: {
+        const cfg_w = project_config.scripts.parallel_workers;
+        break :blk if (cfg_w > 0) @intCast(@min(cfg_w, @as(i32, 64))) else 4;
+    };
+    if (parallel_enabled) {
+        setupParallelHost(&parallel_host, boot_alloc, &behaviors, &world, parallel_scripts.items, parallel_workers);
+    } else if (parallel_scripts.items.len != 0) {
+        log.info("parallel Lua: {d} script(s) marked @ember-parallel; enable scripts.parallel or pass --parallel-lua", .{parallel_scripts.items.len});
     }
 
     // The world is REBUILT by the scene load (`zson.replace`), so the
@@ -2379,10 +2417,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // The manager `sprite.set_image` loads through. 4096 slots and a 256 MB
     // decoded budget are the M6 numbers, and the same ones the asset suite
     // exercises, so a scene that fits the tests fits here.
-    var asset_manager = assets.AssetManager.init(boot_alloc, 4096, 256 << 20) catch |err| blk: {
-        log.warn("asset manager init failed ({s}); sprite.set_image is disabled", .{@errorName(err)});
-        break :blk null;
-    };
+    var asset_manager: ?assets.AssetManager = if (asset_vfs) |*v|
+        assets.AssetManager.init(boot_alloc, 4096, 256 << 20, v) catch |err| blk: {
+            log.warn("asset manager init failed ({s}); sprite.set_image is disabled", .{@errorName(err)});
+            break :blk null;
+        }
+    else
+        null;
     defer if (asset_manager) |*am| am.deinit();
     if (asset_manager) |*am| behaviors.ctx.assets = am;
 
@@ -2409,15 +2450,21 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // handle can be null on the null backend, and a sink built with a snapshot
     // of it would be wrong for every frame after a backend without atlases.
     const image_io = std.Io.Threaded.global_single_threaded.io();
-    var asset_hot = assets.HotReload.init(boot_alloc, image_io, &asset_registry);
-    defer asset_hot.deinit();
+    // The reload reads through the same VFS as the manager: no path reader
+    // outside it. Without a VFS (only on OOM) there is nothing to reload
+    // through, so the feature is off rather than falling back to direct I/O.
+    var asset_hot: ?assets.HotReload = if (asset_vfs) |*v|
+        assets.HotReload.init(boot_alloc, image_io, v, &asset_registry)
+    else
+        null;
+    defer if (asset_hot) |*hr| hr.deinit();
     // `sprite.set_image` registers each packed path here, which is the only way
     // the watcher below learns what to re-check.
-    behaviors.ctx.hot_reload = &asset_hot;
+    behaviors.ctx.hot_reload = if (asset_hot) |*hr| hr else null;
 
     var image_sink = render.asset_reload.ImageSink.forRenderer(renderer, &behaviors.ctx.atlas_manager);
     var image_reloader = render.asset_reload.Reloader{ .sink = image_sink.sink() };
-    image_reloader.attach(&asset_hot);
+    if (asset_hot) |*hr| image_reloader.attach(hr);
 
     // A missing directory is not an error, exactly as for audio: a project with
     // no sprites yet, or one that ships its images inside a `.pak`, has nothing
@@ -2531,16 +2578,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // `null` means the scene has no enabled Camera2D, and that is not an error:
     // the culler then draws everything, exactly as it did before M4.5.
     var camera_view: ?ecs.camera.View = null;
-    var stats3d: physics.system3d.Stats = .{};
     // Optional 3D-ready driver. Allocated at boot, stepped inside the frame,
     // and deallocated with the runtime — no frame-loop allocation.
-    // FIRST-CLASS: the 3D scene graph is part of every runtime scene, not a
-    // debug flag. It is constructed, resolved and reported each frame; a scene
-    // opts into drawing with it by declaring an entity named "camera3d".
-    var camera3d_driver = try Camera3DDriver.init(boot_alloc, @as(f32, @floatFromInt(view_w)) / @as(f32, @floatFromInt(view_h)));
-    defer camera3d_driver.deinit();
-    camera3d_driver.bindScene(&world);
-    if (args.camera3d) camera3d_driver.from_scene = true; // headless override
 
     // ── M14: the UI button → Lua signal sink.
     // A completed click reaches Lua as `on_signal("ui_pressed", { id, entity })`
@@ -2661,7 +2700,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // The same placement and the same reason as the audio poll above: the
         // reload decodes a file and writes a texture, and blocking I/O plus a GPU
         // upload both belong outside the frame the profiler is measuring.
-        if (image_watcher) |*w| reloadChangedImages(&asset_hot, w);
+        if (image_watcher) |*w| {
+            if (asset_hot) |*hr| reloadChangedImages(hr, w);
+        }
 
         // ── Lua script hot-reload: poll the script directories.
         // Same placement, same reason: recompiling a chunk does I/O and Lua
@@ -2857,7 +2898,22 @@ pub fn main(init: std.process.Init.Minimal) !void {
             behaviors.tickTweens(fixed_dt);
             // M3: behaviors run at the fixed 60 Hz tick. `startAll` already ran,
             // so this is the gameplay itself: Lua -> actor.* bindings -> ECS.
-            if (!script.debug.paused) behaviors.fixedUpdate(fixed_dt);
+            // A parallel host (opt-in) owns the actors that opted into real
+            // worker threads: it snapshots, runs workers, and applies command
+            // buffers on this thread in index order — deterministic, before
+            // physics.
+            if (!script.debug.paused) {
+                if (parallel_host) |ph| {
+                    const rep = ph.step(fixed_dt);
+                    prof.counters.lua_parallel_workers = @intCast(@min(rep.workers, std.math.maxInt(u32)));
+                    prof.counters.lua_parallel_jobs +%= @intCast(@min(rep.jobs, std.math.maxInt(u32)));
+                    prof.counters.lua_parallel_applied +%= rep.applied;
+                    prof.counters.lua_parallel_rejected +%= rep.rejected;
+                    prof.counters.lua_parallel_errors +%= rep.errors;
+                    prof.counters.lua_parallel_ns +%= rep.ns;
+                }
+                behaviors.fixedUpdate(fixed_dt);
+            }
             // An edge belongs to ONE fixed step. A hitch can run several steps
             // in this frame; without clearing, a single key press fires every
             // step and a jump becomes a trampoline. Held state is untouched.
@@ -2887,7 +2943,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // Actor.worldPosition() in a parented scene reads uninitialised scratch
         // and the renderer ignores the chain entirely.
         if (steps > 0 and world.hierarchy.enabled) world.hierarchy.resolve(&world);
-        if (steps > 0) physics.system3d.step(&world, fixed_dt * @as(f32, @floatFromInt(steps)), &ground3d, &stats3d);
         // ── M4.5: the Camera2D system, once per fixed window (not per step).
         // The camera is what the player LOOKS at, so it belongs to the rendered
         // frame, and stepping it once per sub-step would advance follow and
@@ -2898,7 +2953,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
             @floatFromInt(view_w),
             @floatFromInt(view_h),
         );
-        _ = camera3d_driver.step(&world, view_w, view_h);
         // The physics FOCUS: the camera's centre. The activity tiers decide
         // how much physics a body gets from its distance to the focus, so a
         // focus that never moves tiers the whole world by its distance to the
@@ -3080,10 +3134,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
         if (has_window) {
             const fb = window.framebufferSize();
-            const draw_camera = if (camera3d_driver.from_scene) camera3d_driver.cameraFor(fb.w, fb.h) else sceneCamera(camera_view, fb.w, fb.h);
+            const draw_camera = sceneCamera(camera_view, fb.w, fb.h);
             renderer.beginScene(target, draw_camera);
             r2d.submit(renderer);
-            if (camera3d_driver.from_scene) camera3d_driver.drawMeshes(renderer, &world);
             // The GPU particles are their own pass, between the sprites and
             // the light: the light has to reach them, or they would glow.
             gpu_particles.draw();
@@ -3093,10 +3146,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
         } else {
             // Headless: still exercise the whole M2 path against the null
             // backend so CI measures draw calls and batching for real.
-            const draw_camera = if (camera3d_driver.from_scene) camera3d_driver.cameraFor(view_w, view_h) else sceneCamera(camera_view, view_w, view_h);
+            const draw_camera = sceneCamera(camera_view, view_w, view_h);
             renderer.beginScene(target, draw_camera);
             r2d.submit(renderer);
-            if (camera3d_driver.from_scene) camera3d_driver.drawMeshes(renderer, &world);
             gpu_particles.draw();
             lighting_drawn = lighting.render(&world, &r2d, renderer, lighting_env, frame_index);
             pumpUi(ui_context, real_dt);
@@ -3118,14 +3170,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
         frame_arena.endFrame();
         tracker.endFrame(); // end of the forbidden zone
-        if (editor_model) |*m| {
-            // Editor-runtime-gameplay loop on the SAME document: every act a
-            // Lua behavior recorded through `spawn3d` is undone and redone.
-            const acts = m.historyLen();
-            while (m.canUndo()) _ = m.undo();
-            while (m.canRedo()) _ = m.redo();
-            if (frame_count == 0) log.info("undo-demo: replayed {d} Lua-authored acts", .{acts});
-        }
         z.end(); // close the zone that wraps the frame
         prof.endFrame(); // records duration and drains zones
         if (has_window) window.input.endFrame();
@@ -3138,12 +3182,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // ── Acceptance report (M2)
     const st = renderer.stats();
     core.log.info("frames rendered: {d}", .{frame_count});
-    if (stats3d.bodies > 0) {
-        core.log.info("3d sim: {d} bodies, {d} contacts, {d} grounded", .{ stats3d.bodies, stats3d.contacts, stats3d.grounded });
-    }
-    if (camera3d_driver.from_scene) {
-        core.log.info("camera3d: {d} mesh instances drawn through the render pipeline", .{camera3d_driver.meshes_drawn_total});
-    }
     // The sprite count was a literal `0` with a TODO beside it, printed in a line
     // that reads as a measurement. So the canonical scene reported "0 sprites ->
     // N draw calls" and nobody could tell from the output whether the world had

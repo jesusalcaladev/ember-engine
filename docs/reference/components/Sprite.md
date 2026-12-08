@@ -18,7 +18,7 @@
 | `blend` | `Blend` | `.alpha` | `solid` (no blending, early-Z), `alpha` (source-over), `additive` (glows) |
 | `visible` | `bool` | `true` | Draw nothing without despawning |
 | `coverage_index` | `i32` | `-1` | The lighting system's sprite-coverage slot, or −1 for none |
-| `normal_strength` | `f32` | `1` | Per-sprite normal-lighting strength: `0` is flat/legacy, `1` full (matches the scene dial), up to `2` stylized. Rides in the instance's normal byte |
+| `normal_strength` | `f32` | `1` | Per-sprite normal-lighting strength: `0` is flat/legacy, `1` full (matches the scene dial), up to `2` stylized. Rides in the instance's normal byte. The normal comes from the atlas page's authored normal map when it has one, and from the sprite's own alpha otherwise |
 
 **Driven by:** `render/2d.zig` — `collectFiltered`, **per frame**. It queries `(Transform, Sprite)`, skips invisible sprites, applies residency and frustum culling, interpolates the transform, and writes a 36-byte GPU instance.
 

@@ -198,6 +198,86 @@ const char* ember_audio_backend(const ember_audio* a)
  * 3 = out of memory — the same three cases the port's `DecodeError` names. The
  * returned buffer belongs to the caller and MUST go through `ember_audio_free`.
  */
+/* The half both decoders share: resolve rate/channels, read every frame into
+ * a growing buffer and release the decoder. Returns the same 0/1/2/3 codes. */
+static int ember_audio_finish_decode(ma_decoder* decoder, float** out_samples,
+                                     ma_uint64* out_frames, ma_uint32* out_rate,
+                                     ma_uint32* out_channels)
+{
+    /* Asked for rate 0 and 0 channels, the decoder resolves both to the file's
+     * own values and reports them back — which is exactly the "native" answer
+     * the mixer wants, so no guessing is needed. */
+    ma_uint32 rate = decoder->outputSampleRate;
+    ma_uint32 channels = decoder->outputChannels;
+    if (rate == 0) {
+        rate = 48000;
+    }
+    if (channels == 0) {
+        channels = 1;
+    }
+
+    /* The length is a HINT, not a fact: Vorbis reports nothing, MP3 reports the
+     * compressed estimate, and the asset layer this replaces allocated for the
+     * hint and read once — which silently truncated every longer file. So the
+     * buffer grows while reading, and a known length merely starts it right. */
+    ma_uint64 capacity = 0;
+    if (ma_decoder_get_length_in_pcm_frames(decoder, &capacity) != MA_SUCCESS || capacity == 0) {
+        capacity = 4096;
+    }
+    capacity += 1;
+
+    const size_t stride = (size_t)channels;
+    float* buffer = (float*)malloc((size_t)capacity * stride * sizeof(float));
+    if (buffer == NULL) {
+        ma_decoder_uninit(decoder);
+        return 3;
+    }
+
+    ma_uint64 total = 0;
+    for (;;) {
+        if (total + 4096 > capacity) {
+            ma_uint64 next = capacity * 2;
+            float* grown = (float*)realloc(buffer, (size_t)next * stride * sizeof(float));
+            if (grown == NULL) {
+                free(buffer);
+                ma_decoder_uninit(decoder);
+                return 3;
+            }
+            buffer = grown;
+            capacity = next;
+        }
+
+        ma_uint64 want = capacity - total;
+        if (want > 4096) {
+            want = 4096;
+        }
+
+        ma_uint64 got = 0;
+        ma_result result = ma_decoder_read_pcm_frames(decoder, buffer + total * stride, want, &got);
+        total += got;
+
+        if (result == MA_AT_END || got == 0) {
+            break;
+        }
+        if (result != MA_SUCCESS) {
+            /* Exactly one free path per error, which is the bug the asset layer
+             * it replaces had twice. */
+            free(buffer);
+            ma_decoder_uninit(decoder);
+            return 2;
+        }
+    }
+
+    ma_decoder_uninit(decoder);
+
+    *out_samples  = buffer;
+    *out_frames   = total;
+    *out_rate     = rate;
+    *out_channels = channels;
+    return 0;
+}
+
+
 int ember_audio_decode(const char* path, float** out_samples, ma_uint64* out_frames,
                        ma_uint32* out_rate, ma_uint32* out_channels)
 {
@@ -216,78 +296,29 @@ int ember_audio_decode(const char* path, float** out_samples, ma_uint64* out_fra
         }
         return 2;
     }
+    return ember_audio_finish_decode(&decoder, out_samples, out_frames, out_rate, out_channels);
+}
 
-    /* Asked for rate 0 and 0 channels, the decoder resolves both to the file's
-     * own values and reports them back — which is exactly the "native" answer
-     * the mixer wants, so no guessing is needed. */
-    ma_uint32 rate = decoder.outputSampleRate;
-    ma_uint32 channels = decoder.outputChannels;
-    if (rate == 0) {
-        rate = 48000;
-    }
-    if (channels == 0) {
-        channels = 1;
-    }
+/* The same decode from bytes the caller already has (a `.pak` entry read
+ * through the VFS): no path is opened here. */
+int ember_audio_decode_memory(const void* data, size_t size, float** out_samples,
+                              ma_uint64* out_frames, ma_uint32* out_rate,
+                              ma_uint32* out_channels)
+{
+    ma_decoder_config config = ma_decoder_config_init(ma_format_f32, 0, 0);
+    ma_decoder decoder;
 
-    /* The length is a HINT, not a fact: Vorbis reports nothing, MP3 reports the
-     * compressed estimate, and the asset layer this replaces allocated for the
-     * hint and read once — which silently truncated every longer file. So the
-     * buffer grows while reading, and a known length merely starts it right. */
-    ma_uint64 capacity = 0;
-    if (ma_decoder_get_length_in_pcm_frames(&decoder, &capacity) != MA_SUCCESS || capacity == 0) {
-        capacity = 4096;
+    if (data == NULL || size == 0) {
+        return 1;
     }
-    capacity += 1;
-
-    const size_t stride = (size_t)channels;
-    float* buffer = (float*)malloc((size_t)capacity * stride * sizeof(float));
-    if (buffer == NULL) {
-        ma_decoder_uninit(&decoder);
-        return 3;
-    }
-
-    ma_uint64 total = 0;
-    for (;;) {
-        if (total + 4096 > capacity) {
-            ma_uint64 next = capacity * 2;
-            float* grown = (float*)realloc(buffer, (size_t)next * stride * sizeof(float));
-            if (grown == NULL) {
-                free(buffer);
-                ma_decoder_uninit(&decoder);
-                return 3;
-            }
-            buffer = grown;
-            capacity = next;
+    ma_result init_result = ma_decoder_init_memory(data, size, &config, &decoder);
+    if (init_result != MA_SUCCESS) {
+        if (init_result == MA_DOES_NOT_EXIST || init_result == MA_IO_ERROR) {
+            return 1;
         }
-
-        ma_uint64 want = capacity - total;
-        if (want > 4096) {
-            want = 4096;
-        }
-
-        ma_uint64 got = 0;
-        ma_result result = ma_decoder_read_pcm_frames(&decoder, buffer + total * stride, want, &got);
-        total += got;
-
-        if (result == MA_AT_END || got == 0) {
-            break;
-        }
-        if (result != MA_SUCCESS) {
-            /* Exactly one free path per error, which is the bug the asset layer
-             * it replaces had twice. */
-            free(buffer);
-            ma_decoder_uninit(&decoder);
-            return 2;
-        }
+        return 2;
     }
-
-    ma_decoder_uninit(&decoder);
-
-    *out_samples  = buffer;
-    *out_frames   = total;
-    *out_rate     = rate;
-    *out_channels = channels;
-    return 0;
+    return ember_audio_finish_decode(&decoder, out_samples, out_frames, out_rate, out_channels);
 }
 
 void ember_audio_free(void* p)
@@ -315,6 +346,9 @@ typedef struct ember_stream
 {
     ma_decoder decoder;
     ma_uint32 channels;
+    /* The bytes a memory-backed stream decodes from: the decoder borrows
+     * them, so the stream owns them until close. NULL for a file stream. */
+    void* owned;
 } ember_stream;
 
 typedef struct ember_stream_info
@@ -323,6 +357,22 @@ typedef struct ember_stream_info
     ma_uint32 rate;
     ma_uint32 channels;
 } ember_stream_info;
+
+/* The tail both openers share: resolve the stream's own numbers and report
+ * them. */
+static ember_stream* ember_audio_stream_finish(ember_stream* s, ember_stream_info* out)
+{
+    s->channels = s->decoder.outputChannels ? s->decoder.outputChannels : 1;
+    ma_uint64 frames = 0;
+    /* A hint, not a fact: a format that cannot report a length leaves it 0. */
+    (void)ma_decoder_get_length_in_pcm_frames(&s->decoder, &frames);
+    if (out != NULL) {
+        out->frames = frames;
+        out->rate = s->decoder.outputSampleRate ? s->decoder.outputSampleRate : 48000;
+        out->channels = s->channels;
+    }
+    return s;
+}
 
 ember_stream* ember_audio_stream_open(const char* path, ember_stream_info* out)
 {
@@ -338,16 +388,36 @@ ember_stream* ember_audio_stream_open(const char* path, ember_stream_info* out)
         free(s);
         return NULL;
     }
-    s->channels = s->decoder.outputChannels ? s->decoder.outputChannels : 1;
-    ma_uint64 frames = 0;
-    /* A hint, not a fact: a format that cannot report a length leaves it 0. */
-    (void)ma_decoder_get_length_in_pcm_frames(&s->decoder, &frames);
-    if (out != NULL) {
-        out->frames = frames;
-        out->rate = s->decoder.outputSampleRate ? s->decoder.outputSampleRate : 48000;
-        out->channels = s->channels;
+    return ember_audio_stream_finish(s, out);
+}
+
+/* The same stream from bytes the caller already has (a `.pak` entry read
+ * through the VFS): the stream keeps its own copy because the decoder only
+ * borrows the buffer. */
+ember_stream* ember_audio_stream_open_memory(const void* data, size_t size,
+                                             ember_stream_info* out)
+{
+    if (data == NULL || size == 0) {
+        return NULL;
     }
-    return s;
+    ma_decoder_config config = ma_decoder_config_init(ma_format_f32, 0, 0);
+    ember_stream* s = (ember_stream*)calloc(1, sizeof(ember_stream));
+    if (s == NULL) {
+        return NULL;
+    }
+    void* copy = malloc(size);
+    if (copy == NULL) {
+        free(s);
+        return NULL;
+    }
+    memcpy(copy, data, size);
+    if (ma_decoder_init_memory(copy, size, &config, &s->decoder) != MA_SUCCESS) {
+        free(copy);
+        free(s);
+        return NULL;
+    }
+    s->owned = copy;
+    return ember_audio_stream_finish(s, out);
 }
 
 /* Reads up to `frames` frames of interleaved f32. Returns how many it produced;
@@ -376,5 +446,6 @@ void ember_audio_stream_close(ember_stream* s)
         return;
     }
     ma_decoder_uninit(&s->decoder);
+    free(s->owned);
     free(s);
 }

@@ -21,7 +21,12 @@ const AssetSlot = types.AssetSlot;
 // TileSet decoding lives in `assets/tilemap_data.zig` (the .tilemap file),
 // not in `asset_types.zig`: a grid does not fit in a fixed-size payload.
 const tilemap_data = @import("tilemap_data.zig");
-const ImageDecode = @import("image.zig");
+// The import pipeline: content detection, validation and the memory-based
+// image decode, all from bytes.
+const import = @import("import.zig");
+// The VFS is the single file access point: a path load reads the bytes
+// through it, never through the path.
+const VFS = @import("vfs.zig").VFS;
 
 pub const AssetError = error{
     FileNotFound,
@@ -39,6 +44,8 @@ pub const AssetError = error{
 
 pub const AssetManager = struct {
     allocator: std.mem.Allocator,
+    /// The VFS every path load goes through (the single file access point).
+    vfs: *VFS,
     slots: []AssetSlot,
     /// Maximum bytes of decoded payload the manager may hold.
     budgetBytes: usize,
@@ -49,11 +56,17 @@ pub const AssetManager = struct {
 
     const Self = @This();
 
-    pub fn init(allocator: std.mem.Allocator, slotCount: usize, budgetBytes: usize) !AssetManager {
+    pub fn init(
+        allocator: std.mem.Allocator,
+        slotCount: usize,
+        budgetBytes: usize,
+        vfs: *VFS,
+    ) !AssetManager {
         const slots = try allocator.alloc(AssetSlot, slotCount);
         for (slots) |*s| s.* = .{};
         return .{
             .allocator = allocator,
+            .vfs = vfs,
             .slots = slots,
             .budgetBytes = budgetBytes,
         };
@@ -85,7 +98,12 @@ pub const AssetManager = struct {
 
     /// Look up or load an asset by path. Returns the slot index.
     ///
-    /// Supports images and tilesets. Audio is handled by the audio bank.
+    /// The load is BYTES: the path is resolved through the injected VFS
+    /// (the single file access point), then decoded from the bytes. Images
+    /// go through the import pipeline (content detection + decode via
+    /// `decodeMemory`); tile maps go through `tilemap_data.decodeMemory`.
+    /// Audio, scripts and fonts are validated by the import pipeline but
+    /// not cached here (one cache per resource).
     pub fn getOrLoad(self: *Self, path: []const u8) AssetError!usize {
         // 1. Cache hit.
         for (self.slots, 0..) |*s, i| {
@@ -102,16 +120,35 @@ pub const AssetManager = struct {
         const is_tileset = isTilesetExtension(ext);
         const is_tilemap = isTilemapExtension(ext);
         if (!is_image and !is_tileset and !is_tilemap) return error.UnsupportedFormat;
+        // Tilesets are still blocked (D1): the TileSet decoder is not a
+        // module of `assets_mod` yet.
+        if (is_tileset) return error.InvalidTileset;
 
-        // 3. Decode first, then make room. Decoding before eviction means a
-        //    file that turns out to be corrupt never costs us a resident asset.
+        // 3. Read the bytes through the VFS: the single file access point.
+        //    A file the VFS cannot find is `AssetError.FileNotFound`.
+        const file_bytes = try self.readAssetBytes(path);
+        // The import BORROWS this buffer (it keeps a copy of what it decodes,
+        // not the bytes), so the manager owns and releases it.
+        defer self.allocator.free(file_bytes);
+
+        // 4. Decode from the bytes, never from the path.
         var payload: ?*anyopaque = null;
         var bytes: usize = 0;
         var kind: types.AssetKind = .image;
 
         if (is_image) {
-            const img = try ImageDecode.decode(self.allocator, path);
-            errdefer self.allocator.free(img.pixels);
+            // The import detects the format by content and decodes the
+            // image from the bytes (image.decodeMemory). The decoded image
+            // is transferred into the slot; nothing else of the import is
+            // cached here.
+            const asset = import.importOne(self.allocator, path, file_bytes) catch |err| switch (err) {
+                error.UnknownFormat, error.EmptyFile => return error.InvalidImage,
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidImage => return error.InvalidImage,
+                else => return error.UnsupportedFormat,
+            };
+            if (asset.kind != .image) return error.UnsupportedFormat;
+            const img = asset.image orelse return error.InvalidImage;
             if (img.isEmpty()) return error.FileNotFound;
             bytes = img.pixels.len;
             if (bytes > self.budgetBytes) return error.OutOfMemory;
@@ -119,16 +156,16 @@ pub const AssetManager = struct {
             p.* = img;
             payload = p;
             kind = .image;
-        } else if (is_tileset) {
-            return error.InvalidTileset;
         } else if (is_tilemap) {
+            // Tile maps have no import.Format, so they decode directly
+            // from the bytes.
             // The file errors are MAPPED ✓: the manager's error set is the
-            // engine's vocabulary ✓, and "the file is not there" and "the file
-            // is broken" are the two things a caller can do something about ✓.
-            var map = tilemap_data.decode(self.allocator, path) catch |err| switch (err) {
+            // engine's vocabulary ✓, and "the file is not there" and "the
+            // file is broken" are the two things a caller can do something
+            // about ✓.
+            var map = tilemap_data.decodeMemory(self.allocator, file_bytes) catch |err| switch (err) {
                 error.InvalidTilemap => return error.InvalidTilemap,
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return error.FileNotFound,
             };
             errdefer map.deinit(self.allocator);
             bytes = map.tiles.items.len * @sizeOf(types.TileMapData.Tile);
@@ -139,7 +176,7 @@ pub const AssetManager = struct {
             kind = .tilemap;
         }
 
-        // 4. Make room: free slots first, then LRU.
+        // 5. Make room: free slots first, then LRU.
         const idx = self.pickSlot();
         self.freeSlot(idx);
         while (self.bytesUsed + bytes > self.budgetBytes) {
@@ -148,7 +185,7 @@ pub const AssetManager = struct {
             self.freeSlot(victim);
         }
 
-        // 5. Publish.
+        // 6. Publish.
         self.slots[idx].kind = kind;
         self.slots[idx].setPath(path);
         self.slots[idx].payload = payload;
@@ -157,6 +194,17 @@ pub const AssetManager = struct {
         self.slots[idx].generation +%= 1;
         self.bytesUsed += bytes;
         return idx;
+    }
+
+    /// Reads the file's bytes through the VFS: the single file access
+    /// point. `error.FileNotFound` maps to `AssetError.FileNotFound`.
+    fn readAssetBytes(self: *Self, path: []const u8) AssetError![]u8 {
+        return self.vfs.readFileAlloc(self.allocator, path) catch |err| switch (err) {
+            error.FileNotFound => return error.FileNotFound,
+            error.OutOfMemory => return error.OutOfMemory,
+            // A pak payload that does not inflate is an invalid asset.
+            else => return error.InvalidImage,
+        };
     }
 
     /// The slot to reuse: a free one if any, otherwise the LRU.
@@ -289,7 +337,9 @@ fn isTilesetExtension(ext: []const u8) bool {
 const testing = std.testing;
 
 test "an audio path is refused rather than decoded into a second PCM cache" {
-    var mgr = try AssetManager.init(testing.allocator, 2, 1 << 20);
+    var vfs = try VFS.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), ".", 4096);
+    defer vfs.deinit();
+    var mgr = try AssetManager.init(testing.allocator, 2, 1 << 20, &vfs);
     defer mgr.deinit();
     try testing.expectError(error.UnsupportedFormat, mgr.getOrLoad("boom.wav"));
     try testing.expectError(error.UnsupportedFormat, mgr.getOrLoad("song.ogg"));

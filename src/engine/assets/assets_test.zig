@@ -103,7 +103,11 @@ test "the byte budget holds with the real decoder, evicting the LRU entry" {
 
     // A 1x1 RGBA image is 4 bytes, so a 4-byte budget admits exactly one: the
     // second load must evict the first rather than overflow the budget.
-    var mgr = try assets.AssetManager.init(testing.allocator, 4, 4);
+    // The manager reads through a VFS; the test's root is the working
+    // directory the temp files were just written to.
+    var vfs = try assets.VFS.init(testing.allocator, io, "", 4096);
+    defer vfs.deinit();
+    var mgr = try assets.AssetManager.init(testing.allocator, 4, 4, &vfs);
     defer mgr.deinit();
 
     _ = try mgr.getOrLoad(a);

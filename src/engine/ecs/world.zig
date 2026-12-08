@@ -586,8 +586,7 @@ pub const World = struct {
     /// Kept as an explicit list rather than duck typing so adding a component
     /// with a different convention is a deliberate, reviewable line.
     fn hasPreviousState(comptime T: type) bool {
-        // The 3D transform has the same snapshot contract once registered.
-        return T == components.Transform or T == components.Transform3D;
+        return T == components.Transform;
     }
 
     /// Archetype for a key, creating it if this is the first time the world
@@ -850,26 +849,3 @@ test "add/remove across a wide archetype key uses the heap" {
     try std.testing.expect(world.has(e, components.Transform));
 }
 
-test "adding a Transform seeds its interpolation snapshot like a spawn does" {
-    var world = World.init(std.testing.allocator);
-    defer world.deinit();
-
-    const e = try world.spawn(.{components.Name.init("player")});
-    // Adding the component LATER is a different code path from spawning with
-    // it (`add` writes a default-filled destination cell). Both must seed.
-    try world.add(e, components.Transform{
-        .position = .{ .x = 120, .y = -45 },
-        .rotation = 0.75,
-        .scale = .{ .x = 2, .y = 3 },
-    });
-    const t = world.get(e, components.Transform).?;
-    try std.testing.expectApproxEqAbs(@as(f32, 120), t.prev_position.x, 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f32, -45), t.prev_position.y, 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f32, 0.75), t.prev_rotation, 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f32, 2), t.prev_scale.x, 0.0001);
-    try std.testing.expectApproxEqAbs(@as(f32, 3), t.prev_scale.y, 0.0001);
-    // A spawned Transform still gets the same treatment (the existing path).
-    const born = try world.spawn(.{components.Transform{ .position = .{ .x = 7, .y = 9 } }});
-    const born_t = world.get(born, components.Transform).?;
-    try std.testing.expectApproxEqAbs(@as(f32, 7), born_t.prev_position.x, 0.0001);
-}

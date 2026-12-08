@@ -44,6 +44,12 @@ extern fn stbi_image_free(data: ?*anyopaque) void;
 
 /// Decodes `path` into RGBA8. The returned `pixels` are allocated with
 /// `allocator` and owned by the caller (the asset manager frees them).
+///
+/// Path-based decoding is a LOAD-TIME convenience kept for tools that have
+/// a path and no bytes (it hands stbi a NUL-terminated C string). The asset
+/// pipeline never calls it: it reads the bytes first (through the VFS) and
+/// decodes with `decodeMemory`, so no decoder in the pipeline needs
+/// filesystem access.
 pub fn decode(allocator: std.mem.Allocator, path: []const u8) !Image {
     // stbi_load takes a C string; a Zig slice is not NUL-terminated and reading
     // past it is undefined behaviour, not a failed load.

@@ -17,16 +17,85 @@
 #include <RmlUi/Core/Log.h>
 #include <RmlUi/Core/ElementDocument.h>
 #include <RmlUi/Core/EventListener.h>
+#include <RmlUi/Core/FileInterface.h>
 #include <RmlUi/Core/Elements/ElementFormControlInput.h>
 #include <RmlUi/Core/Elements/ElementFormControlTextArea.h>
 #include <RmlUi/Core/RenderInterface.h>
 #include <RmlUi/Lua/Lua.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+/* The host's file reader (see the header). When installed, RmlUI loads its
+ * documents and fonts through the host's VFS instead of stdio. */
+static EmberRmlFileReader g_file_reader = nullptr;
+static void* g_file_reader_ctx = nullptr;
+
+class EmberFileInterface : public Rml::FileInterface {
+public:
+    Rml::FileHandle Open(const Rml::String& path) override
+    {
+        if (!g_file_reader) return {};
+        unsigned char* data = nullptr;
+        size_t size = 0;
+        if (!g_file_reader(g_file_reader_ctx, path.c_str(), &data, &size)) return {};
+        return reinterpret_cast<Rml::FileHandle>(new Handle{data, size, 0});
+    }
+    void Close(Rml::FileHandle file) override
+    {
+        auto* handle = reinterpret_cast<Handle*>(file);
+        if (!handle) return;
+        free(handle->data);
+        delete handle;
+    }
+    size_t Read(void* buffer, size_t size, Rml::FileHandle file) override
+    {
+        auto* handle = reinterpret_cast<Handle*>(file);
+        if (!handle) return 0;
+        const size_t left = handle->size - handle->pos;
+        const size_t n = size < left ? size : left;
+        memcpy(buffer, handle->data + handle->pos, n);
+        handle->pos += n;
+        return n;
+    }
+    bool Seek(Rml::FileHandle file, long offset, int origin) override
+    {
+        auto* handle = reinterpret_cast<Handle*>(file);
+        if (!handle) return false;
+        const long base = origin == SEEK_CUR ? (long)handle->pos
+                        : origin == SEEK_END ? (long)handle->size
+                                            : 0;
+        const long next = base + offset;
+        if (next < 0 || (size_t)next > handle->size) return false;
+        handle->pos = (size_t)next;
+        return true;
+    }
+    size_t Tell(Rml::FileHandle file) override
+    {
+        auto* handle = reinterpret_cast<Handle*>(file);
+        return handle ? handle->pos : 0;
+    }
+
+private:
+    struct Handle {
+        unsigned char* data;
+        size_t size;
+        size_t pos;
+    };
+};
+
+static EmberFileInterface g_file_interface;
+
+extern "C" void ember_rmlui_set_file_reader(EmberRmlFileReader reader, void* ctx)
+{
+    g_file_reader = reader;
+    g_file_reader_ctx = ctx;
+    if (reader) Rml::SetFileInterface(&g_file_interface);
+}
 
 /* stb_image is compiled once by the assets module (assets/stb_image_impl.c);
  * declare the two calls we need instead of compiling a second copy. */
@@ -77,7 +146,41 @@ static std::vector<Rml::String> g_click_queue;
 
 /* ── Opaque types ─────────────────────────────────────────────────────────── */
 
-struct EmberUiDocument { Rml::ElementDocument* doc = nullptr; };
+struct EmberUiDocument {
+    Rml::ElementDocument* doc = nullptr;
+    /* Per-id caches owned by the document, not by a handle. Two reasons:
+     *  - writing the same markup every frame re-parses it and rebuilds child
+     *    nodes (the console/outliner/file grids did this at 60 Hz);
+     *  - `display` must survive between the hide and the show call, and the
+     *    element handle is a short-lived lookup result. */
+    std::unordered_map<std::string, Rml::String> text;
+    std::unordered_map<std::string, Rml::String> display;
+    /* Last requested visibility (1 = shown). Repeating it is a no-op, so a
+     * visible panel is not re-styled every frame. */
+    std::unordered_map<std::string, int> shown;
+    /* Id -> element. RmlUI's GetElementById is a breadth-first walk of the
+     * WHOLE document (and allocates a queue per call), while the editor asks
+     * for hundreds of ids per frame. Invalidated whenever the DOM can change:
+     * create/append/remove, changed markup and attribute writes. */
+    std::unordered_map<std::string, Rml::Element*> by_id;
+};
+
+static Rml::Element* elementById(EmberUiDocument* wrapper, const char* id)
+{
+    if (!wrapper || !id) return nullptr;
+    auto it = wrapper->by_id.find(id);
+    if (it != wrapper->by_id.end()) return it->second;
+    Rml::Element* el = wrapper->doc->GetElementById(id);
+    if (el) wrapper->by_id.emplace(id, el);
+    return el;
+}
+
+/* Real DOM writes, for the redundant-write regression test. */
+static uint64_t g_text_writes = 0;
+static uint64_t g_text_skips = 0;
+
+extern "C" uint64_t ember_rmlui_text_writes(void) { return g_text_writes; }
+extern "C" uint64_t ember_rmlui_text_skips(void) { return g_text_skips; }
 struct EmberUiElement {
     Rml::Element* element = nullptr;
     /* Saved so a hide/show cycle restores `flex` or `inline-block` instead of
@@ -392,13 +495,19 @@ void ember_rmlui_lua_attach(lua_State* L)
     Rml::Initialise();
     // The editor may be launched from a project subdirectory; try the repo
     // paths in order so text is never silently dropped.
-    for (const char* path : {
-        "libs/fonts/Inter-Regular.ttf",
-        "../libs/fonts/Inter-Regular.ttf",
-        "../../libs/fonts/Inter-Regular.ttf",
-    }) {
-        if (Rml::LoadFontFace(path)) break;
-    }
+    auto load_face = [](const char* file, bool fallback, Rml::Style::FontWeight weight) {
+        for (const char* dir : {"libs/fonts/", "../libs/fonts/", "../../libs/fonts/"}) {
+            const std::string path = std::string(dir) + file;
+            if (Rml::LoadFontFace(path, fallback, weight)) return true;
+        }
+        return false;
+    };
+    load_face("Inter-Regular.ttf", true, Rml::Style::FontWeight::Normal);
+    // The code view is a monospace surface: JetBrains Mono keeps the gutter,
+    // the indentation guides and every column of a table literal aligned.
+    // A missing file degrades to Inter (fallback above) instead of blank text.
+    load_face("JetBrainsMono-Regular.ttf", false, Rml::Style::FontWeight::Normal);
+    load_face("JetBrainsMono-Bold.ttf", false, Rml::Style::FontWeight::Bold);
     g_renderer.reserve(4096);
 }
 
@@ -467,14 +576,17 @@ EmberUiElementId ember_rmlui_create(EmberUiContext* /*ctx*/, EmberUiDocId doc,
     if (!owned) return 0;
     Rml::Element* raw = owned.get();
     raw->SetAttribute("id", id);
+    // A new id exists now: the index must not answer "not found" from before.
+    wrapper->by_id.clear();
     auto* box = new EmberUiElement{raw, Rml::String(), std::move(owned)};
     return reinterpret_cast<EmberUiElementId>(box);
 }
 
-int ember_rmlui_append(EmberUiContext* /*ctx*/, EmberUiDocId /*doc*/,
+int ember_rmlui_append(EmberUiContext* /*ctx*/, EmberUiDocId doc,
                        EmberUiElementId parent, EmberUiElementId child)
 {
     if (!parent || !child) return 0;
+    if (doc != 0) reinterpret_cast<EmberUiDocument*>(doc)->by_id.clear();
     auto* p = reinterpret_cast<EmberUiElement*>(parent);
     auto* c = reinterpret_cast<EmberUiElement*>(child);
     if (!p->element || !c->element) return 0;
@@ -491,10 +603,12 @@ int ember_rmlui_append(EmberUiContext* /*ctx*/, EmberUiDocId /*doc*/,
     return 1;
 }
 
-int ember_rmlui_remove(EmberUiContext* /*ctx*/, EmberUiDocId /*doc*/,
+int ember_rmlui_remove(EmberUiContext* /*ctx*/, EmberUiDocId doc,
                        EmberUiElementId child)
 {
     if (!child) return 0;
+    // The node (and its descendants) are about to die: drop every cached pointer.
+    if (doc != 0) reinterpret_cast<EmberUiDocument*>(doc)->by_id.clear();
     auto* c = reinterpret_cast<EmberUiElement*>(child);
     if (!c->element) return 0;
     if (Rml::Element* parent = c->element->GetParentNode())
@@ -505,12 +619,14 @@ int ember_rmlui_remove(EmberUiContext* /*ctx*/, EmberUiDocId /*doc*/,
     return 1;
 }
 
-int ember_rmlui_set_attr(EmberUiContext* /*ctx*/, EmberUiDocId /*doc*/,
+int ember_rmlui_set_attr(EmberUiContext* /*ctx*/, EmberUiDocId doc,
                          EmberUiElementId el, const char* name, const char* value)
 {
     if (!el || !name || !value) return 0;
     auto* box = reinterpret_cast<EmberUiElement*>(el);
     if (!box->element) return 0;
+    // `id` is an indexed attribute: any write may move it.
+    if (doc != 0) reinterpret_cast<EmberUiDocument*>(doc)->by_id.clear();
     box->element->SetAttribute(name, value);
     return 1;
 }
@@ -527,7 +643,7 @@ EmberUiElementId ember_rmlui_element(EmberUiContext* /*ctx*/, EmberUiDocId doc,
 {
     if (doc == 0 || !id) return 0;
     auto* wrapper = reinterpret_cast<EmberUiDocument*>(doc);
-    Rml::Element* found = wrapper->doc->GetElementById(id);
+    Rml::Element* found = elementById(wrapper, id);
     if (!found) return 0;
     return reinterpret_cast<EmberUiElementId>(new EmberUiElement{ found });
 }
@@ -587,6 +703,12 @@ void ember_rmlui_set_style(EmberUiContext* /*ctx*/, EmberUiElementId el,
     if (el == 0 || !prop || !value) return;
     auto* wrapper = reinterpret_cast<EmberUiElement*>(el);
     wrapper->element->SetProperty(prop, value);
+}
+
+void ember_rmlui_release(EmberUiElementId el)
+{
+    if (el == 0) return;
+    delete reinterpret_cast<EmberUiElement*>(el);
 }
 
 void ember_rmlui_set_visible(EmberUiContext* /*ctx*/, EmberUiElementId el, int visible)
@@ -671,7 +793,7 @@ void ember_rmlui_dispatch_click(EmberUiContext* /*ctx*/, EmberUiDocId doc,
 {
     if (doc == 0 || !element_id) return;
     auto* wrapper = reinterpret_cast<EmberUiDocument*>(doc);
-    Rml::Element* el = wrapper->doc->GetElementById(element_id);
+    Rml::Element* el = elementById(wrapper, element_id);
     if (el) el->DispatchEvent("click", Rml::Dictionary());
 }
 
@@ -679,17 +801,91 @@ static EmberUiElementId findElement(EmberUiDocId doc, const char* id)
 {
     if (doc == 0 || !id) return 0;
     auto* wrapper = reinterpret_cast<EmberUiDocument*>(doc);
-    Rml::Element* el = wrapper->doc->GetElementById(id);
+    Rml::Element* el = elementById(wrapper, id);
     return el ? reinterpret_cast<EmberUiElementId>(new EmberUiElement{ el }) : 0;
 }
 
-int ember_rmlui_text_by_id(EmberUiContext* ctx, EmberUiDocId doc, const char* id, const char* text)
+int ember_rmlui_text_by_id(EmberUiContext* /*ctx*/, EmberUiDocId doc, const char* id,
+                           const char* text)
 {
-    const auto el = findElement(doc, id);
+    if (doc == 0 || !id || !text) return 0;
+    auto* wrapper = reinterpret_cast<EmberUiDocument*>(doc);
+    Rml::Element* el = elementById(wrapper, id);
     if (!el) return 0;
-    ember_rmlui_set_text(ctx, el, text);
-    delete reinterpret_cast<EmberUiElement*>(el);
+    /* The editor re-derives every row each frame. Writing the same markup
+     * again makes RmlUI re-parse it and rebuild its children, which was the
+     * single biggest cost of an idle frame. Identical text is a no-op. */
+    auto it = wrapper->text.find(id);
+    if (it != wrapper->text.end() && it->second == text) {
+        ++g_text_skips;
+        return 1;
+    }
+    wrapper->text[id] = text;
+    ++g_text_writes;
+    // Markup can add or drop children with ids: the index is stale now.
+    wrapper->by_id.clear();
+    el->SetInnerRML(text);
     return 1;
+}
+
+int ember_rmlui_visible_by_id(EmberUiContext* /*ctx*/, EmberUiDocId doc, const char* id,
+                              int visible)
+{
+    if (doc == 0 || !id) return 0;
+    auto* wrapper = reinterpret_cast<EmberUiDocument*>(doc);
+    Rml::Element* el = elementById(wrapper, id);
+    if (!el) return 0;
+    /* Unlike text, visibility has no cheap read-back that matches what the
+     * last call asked for, so it keeps its own one-bit state. */
+    const int want = visible ? 1 : 0;
+    auto state = wrapper->shown.find(id);
+    if (state != wrapper->shown.end() && state->second == want) return 1;
+    /* First "show" on an element that is already laid out must not stamp
+     * `block` over its own `flex`/`inline-block`: leave the computed display
+     * alone unless the element is actually hidden. */
+    if (want == 1 && state == wrapper->shown.end()) {
+        const Rml::Property* prop = el->GetProperty("display");
+        if (prop && prop->ToString() != "none") {
+            wrapper->shown[id] = want;
+            return 1;
+        }
+    }
+    wrapper->shown[id] = want;
+    auto& saved = wrapper->display[id];
+    if (!visible) {
+        if (saved.empty()) {
+            const Rml::Property* prop = el->GetProperty("display");
+            /* A placeholder hidden by its class must not teach the restore
+             * path that `none` is its display, or it can never appear. */
+            if (prop) {
+                Rml::String shown = prop->ToString();
+                if (shown != "none") saved = shown;
+            }
+        }
+        el->SetProperty("display", "none");
+    } else {
+        el->SetProperty("display", saved.empty() ? Rml::String("block") : saved);
+    }
+    return 1;
+}
+
+int ember_rmlui_set_scroll_top_by_id(EmberUiContext* /*ctx*/, EmberUiDocId doc, const char* id, float top)
+{
+    if (doc == 0 || !id) return 0;
+    auto* wrapper = reinterpret_cast<EmberUiDocument*>(doc);
+    Rml::Element* el = elementById(wrapper, id);
+    if (!el) return 0;
+    el->SetScrollTop(top);
+    return 1;
+}
+
+float ember_rmlui_scroll_top_by_id(EmberUiContext* /*ctx*/, EmberUiDocId doc, const char* id)
+{
+    if (doc == 0 || !id) return 0.0f;
+    auto* wrapper = reinterpret_cast<EmberUiDocument*>(doc);
+    Rml::Element* el = elementById(wrapper, id);
+    if (!el) return 0.0f;
+    return el->GetScrollTop();
 }
 
 int ember_rmlui_value_by_id(EmberUiContext* ctx, EmberUiDocId doc, const char* id, const char* value)
@@ -738,7 +934,7 @@ void ember_rmlui_dispatch_event(EmberUiContext* /*ctx*/, EmberUiDocId doc,
 {
     if (doc == 0 || !element_id || !kind) return;
     auto* wrapper = reinterpret_cast<EmberUiDocument*>(doc);
-    Rml::Element* el = wrapper->doc->GetElementById(element_id);
+    Rml::Element* el = elementById(wrapper, element_id);
     if (el) el->DispatchEvent(kind, Rml::Dictionary());
 }
 
@@ -748,7 +944,7 @@ void ember_rmlui_on(EmberUiContext* /*ctx*/, EmberUiDocId doc,
 {
     if (doc == 0 || !element_id || !kind || !fn) return;
     auto* wrapper = reinterpret_cast<EmberUiDocument*>(doc);
-    Rml::Element* el = wrapper->doc->GetElementById(element_id);
+    Rml::Element* el = elementById(wrapper, element_id);
     if (!el) return;
     // Listeners live for the session; freed with Rml::Shutdown at exit.
     auto* listener = new EmberEventListener(
@@ -805,6 +1001,25 @@ int ember_rmlui_pointer_over_ui(EmberUiContext* ctx)
 int ember_rmlui_keyboard_captured(EmberUiContext* ctx)
 {
     return ctx && ctx->context && ctx->context->GetFocusElement() ? 1 : 0;
+}
+
+void ember_rmlui_clear_focus(EmberUiContext* ctx)
+{
+    if (!ctx || !ctx->context) return;
+    if (Rml::Element* el = ctx->context->GetFocusElement()) el->Blur();
+}
+
+void ember_rmlui_focus_id(EmberUiContext* ctx, char* out, int capacity)
+{
+    if (!out || capacity <= 0) return;
+    out[0] = '\0';
+    if (!ctx || !ctx->context) return;
+    Rml::Element* el = ctx->context->GetFocusElement();
+    if (!el) return;
+    const Rml::String& id = el->GetId();
+    const size_t n = std::min(id.size(), static_cast<size_t>(capacity - 1));
+    std::memcpy(out, id.data(), n);
+    out[n] = '\0';
 }
 
 void ember_rmlui_update(EmberUiContext* ctx, float dt_seconds)

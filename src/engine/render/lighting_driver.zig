@@ -16,24 +16,23 @@
 //! # The order, and why it is this order
 //!
 //! ```
-//!   reserve -> collect -> rasterize -> updateSdf -> buildShadowMaps -> submit
+//!   reserve -> collect -> rasterize -> buildShadowMaps -> buildDirectionalShadows -> submit
 //! ```
 //!
 //! Every step is an input to a later one, and the two that allocate
 //! (`reserve`, `resize`) are first, because spec §3.1 forbids allocating once a
 //! frame has started. `collect` before `rasterize` because the occluder set is
-//! what the mask is made of; `updateSdf` after `rasterize` because the distance
-//! field is the mask's transform and there is nothing to transform until the
-//! mask exists; `buildShadowMaps` last because it needs both the mask and the
-//! light channels `collect` granted.
+//! what the mask is made of; `buildShadowMaps` after `rasterize` because it
+//! needs both the mask and the channels `collect` granted; the directional
+//! masks last because they need the height field `rasterize` wrote.
 //!
 //! # What is amortized and what is not
 //!
-//! `updateSdf` rebuilds the distance field on its own cadence and the GI pyramid
-//! only when the field changed, so `giDirty` is usually false and the upload is
-//! usually skipped. The shadow maps sweep per channel and skip any channel whose
-//! light has not moved and whose mask has not changed. Both are measured in
-//! `Stats`, and `bench-light` reports them rather than asserting them.
+//! Both shadow passes skip what did not change. The angular sweep skips a
+//! channel whose light has not moved and whose mask is not stale; a directional
+//! mask is rebuilt only when its hash (occluders, azimuth, elevation) changes.
+//! A resting scene therefore sweeps nothing and builds nothing, and both facts
+//! are counters in `Stats` rather than claims in this comment.
 
 const std = @import("std");
 const light_mod = @import("light.zig");
@@ -65,7 +64,6 @@ fn driverNow() u64 {
 }
 
 const Lighting = light_mod.Lighting;
-const Radiance = light_mod.Radiance;
 const MaskRect = light_mod.MaskRect;
 
 /// How far the mask reaches beyond the viewport, in world units. See
@@ -80,13 +78,14 @@ pub const Driver = struct {
     /// halving `scale` doubles the texels along each axis.
     scale: f32 = 1,
 
-    /// The sky radiance the GI cascades measure against. Zero means "no sky",
-    /// which makes an enclosed room genuinely dark rather than dimly lit by a
-    /// default nobody asked for.
-    sky: [3]f32 = .{ 0, 0, 0 },
 
     /// Bumped by `resize` so the caller's `reserve` can happen before a frame.
     needs_resize: bool = false,
+
+    /// The directional mask revision each GPU layer last received. Zero means
+    /// "nothing uploaded", and `DirectionalShadow.revision` starts at 1, so a
+    /// boot-time upload cannot be mistaken for an already-current layer.
+    dir_uploaded: [4]u64 = @as([4]u64, @splat(0)),
 
     /// The sprite coverage the automatic occluders rasterize from.
     ///
@@ -125,6 +124,9 @@ pub const Driver = struct {
     bleed: f32 = 0,
     ao_strength: f32 = 0,
     normal_strength: f32 = 1,
+    /// Phase 2's specular amplitude. Zero keeps every pre-Phase-2 scene
+    /// pixel-identical, which is why the default is off rather than a number.
+    specular: f32 = 0,
 
     /// Whether the quality tier follows the measured sweep cost. On by default:
     /// a top-down world with a moving camera should not fall below 60 fps just
@@ -346,6 +348,10 @@ pub const Driver = struct {
         // `collect` already computed the answer.
         if (l.mask_changed) l.rasterize();
         l.buildShadowMaps();
+        // The sun's projected masks. After `buildShadowMaps` because they read
+        // the height field `rasterize` wrote, and after `collect` because the
+        // channels they are built for only exist then.
+        l.buildDirectionalShadows();
 
         // Fake bounce. One flat, unshadowed, tinted ambient per key light, built
         // from the lights `collect` just gathered. It is CPU work only: the GPU
@@ -438,12 +444,18 @@ pub const Driver = struct {
         self.bleed = @max(0, @min(c.bleed, 1));
         self.ao_strength = @max(0, @min(c.ao_strength, 1));
         self.normal_strength = @max(0, @min(c.normal_strength, 2));
+        self.specular = @max(0, @min(c.specular, 2));
+        // The 2.5D model's two scene-wide constants. They are inputs to the
+        // occluder hash, so changing either rebuilds the masks on the next frame
+        // instead of waiting for a wall to move.
+        self.lighting.default_occluder_height = @max(c.default_occluder_height, 0);
+        self.lighting.max_shadow_length = @max(c.max_shadow_length, 1);
     }
 
     /// The `LightFrame` for `Renderer2D.submitLights`.
     pub fn frame(self: *Driver, env: render_mod.SceneEnvironment) Renderer2D.LightFrame {
         const l = &self.lighting;
-        return .{
+        var f: Renderer2D.LightFrame = .{
             .lights = l.lights.items,
             .shadow = l.shadow,
             .angles = l.angles,
@@ -457,6 +469,7 @@ pub const Driver = struct {
                 .bleed = self.bleed,
                 .ao_strength = self.ao_strength,
                 .normal_strength = self.normal_strength,
+                .specular = self.specular,
                 // Fog, bloom, tonemap, fade, tint and grade still come from the
                 // scene Environment and must survive this copy.
                 .fog = env.fog,
@@ -472,6 +485,22 @@ pub const Driver = struct {
                 .chromatic = env.chromatic,
             },
         };
+
+        // The projected sun masks: one slice per layer, EMPTY unless that layer
+        // was rebuilt since the GPU last saw it. A resting scene with a fixed
+        // sun therefore uploads nothing, which is the same amortization the
+        // angular map gets — and a moving sun uploads only the layer it moved.
+        f.mask_min = .{ l.rect.min.x, l.rect.min.y };
+        f.mask_size = .{ l.rect.max.x - l.rect.min.x, l.rect.max.y - l.rect.min.y };
+        for (&l.directional, 0..) |*d, i| {
+            if (!d.built or d.mask.len == 0) continue;
+            if (self.dir_uploaded[i] == d.revision) continue;
+            self.dir_uploaded[i] = d.revision;
+            f.directional[i] = d.mask;
+            f.directional_w = d.w;
+            f.directional_h = d.h;
+        }
+        return f;
     }
 
     /// Updates and submits in one call — the path the runtime uses.
@@ -600,6 +629,13 @@ test "render light driver: a scene with four lights reaches the backend, lit" {
     // The shadow map was uploaded, and the occluder made it non-empty. A
     // zero-length upload would mean the map never reached the GPU.
     try testing.expect(nb.shadow_upload_bytes > 0);
+
+    // And the SUN's projected mask reached the backend, with the world
+    // rectangle the shader needs to index it. The CPU building a mask nobody
+    // uploads is the same failure as no mask at all, one layer down.
+    try testing.expect(d.lighting.stats.directional_masks >= 1);
+    try testing.expect(nb.directional_uploads >= 1);
+    try testing.expect(nb.light_mask_rect[2] > 0 and nb.light_mask_rect[3] > 0);
 
     // The Environment reached the backend with its energy applied: the default
     // ambient is 0.09 and the test set energy 2, so 0.18 is the only correct
@@ -1086,9 +1122,17 @@ test "render light driver: a project's `lighting` section actually reaches the d
     var d = try Driver.init(testing.allocator, .medium);
     defer d.deinit();
 
-    try d.applyLightingConfig(.{ .shadow_resolution = 512 });
+    try d.applyLightingConfig(.{ .shadow_resolution = 512, .specular = 1.5 });
 
     try testing.expectEqual(@as(u32, 512), d.shadow_resolution);
+
+    // Phase 2's specular dial: it must reach the frame's Environment, because
+    // the backend reads the amplitude from there and a dial that only lives on
+    // the driver is a dial that renders nothing. Clamped to 2 like the rest of
+    // the look dials.
+    try testing.expectApproxEqAbs(@as(f32, 1.5), d.frame(.{}).env.specular, 1e-6);
+    try d.applyLightingConfig(.{ .shadow_resolution = 512, .specular = 9 });
+    try testing.expectApproxEqAbs(@as(f32, 2), d.frame(.{}).env.specular, 1e-6);
 
     // The field itself, not just the knob that sizes it: a GI resolution the
     // driver remembered but never applied would pass every assertion above.
