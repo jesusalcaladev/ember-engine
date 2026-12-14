@@ -3170,6 +3170,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
         frame_arena.endFrame();
         tracker.endFrame(); // end of the forbidden zone
+        // Feed the §3.1 tally into the budget counters before the
+        // report reads them (release builds count instead of panicking).
+        prof.noteFrameAllocs(tracker.frame_allocs, tracker.frame_alloc_bytes);
         z.end(); // close the zone that wraps the frame
         prof.endFrame(); // records duration and drains zones
         if (has_window) window.input.endFrame();

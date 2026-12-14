@@ -428,6 +428,32 @@ test "a fast run passes the frame budget" {
     try std.testing.expectEqual(@as(usize, 0), rep.failCount());
 }
 
+test "one in-frame allocation fails the allocs-in-frame budget" {
+    // Regression pin: `allocs_in_frame` used to be reset per frame and
+    // never set by anyone, so this row passed vacuously forever. The
+    // runtime now copies the tracker tally in via `noteFrameAllocs`;
+    // a non-zero counter must FAIL here, or the gate is decorative.
+    var prof = Profiler{};
+    var ctr = Counters{};
+    var i: usize = 0;
+    while (i < 3) : (i += 1) {
+        prof.beginFrame(true);
+        prof.endFrame();
+    }
+    ctr.rss_bytes = 30 * 1024 * 1024;
+    ctr.allocs_in_frame = 1;
+
+    const rep = evaluate(Budget{}, &prof, &ctr, .game);
+    var found = false;
+    for (rep.results[0..rep.count]) |r| {
+        if (std.mem.eql(u8, r.name, "allocs in frame")) {
+            found = true;
+            try std.testing.expectEqual(Status.fail, r.status);
+        }
+    }
+    try std.testing.expect(found);
+}
+
 test "a slow zone fails its per-system budget" {
     const b = Budget{};
     var prof = Profiler{};

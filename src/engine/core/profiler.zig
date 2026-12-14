@@ -291,6 +291,17 @@ pub const Profiler = struct {
         self.depth = 0;
     }
 
+    /// Copies the tracked allocator's in-frame tally for this frame into
+    /// the counters the budget gate reads. Called by the runtime right
+    /// after `tracker.endFrame()` (which disarms the guard; the tally
+    /// survives until the next `beginFrame` resets it). Until this wiring
+    /// existed `allocs_in_frame` was reset per frame and never set, so
+    /// the §3.1 budget row passed vacuously.
+    pub fn noteFrameAllocs(self: *Profiler, allocs: u64, bytes: u64) void {
+        self.counters.allocs_in_frame = allocs;
+        self.counters.alloc_bytes_in_frame = bytes;
+    }
+
     fn pushFrame(self: *Profiler, ns: u64) void {
         self.ring[self.ring_next] = ns;
         self.ring_next = (self.ring_next + 1) % RING_CAP;
