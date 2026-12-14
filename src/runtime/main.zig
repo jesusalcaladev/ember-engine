@@ -3168,6 +3168,27 @@ pub fn main(init: std.process.Init.Minimal) !void {
         const st = renderer.stats();
         if (st.draw_calls > draw_calls_max) draw_calls_max = @intCast(st.draw_calls);
 
+        // FrameStats' own contract (render.zig) is that the runtime copies
+        // these into the profiler counters — it never did, so the §4 draw
+        // call / upload / GPU-object budget rows read permanent zeros and
+        // passed vacuously. Wire them (and the arena/tracker memory
+        // counters the report prints) every frame, before the arena resets.
+        prof.counters.draw_calls = st.draw_calls;
+        prof.counters.render_passes = st.render_passes;
+        prof.counters.pipeline_changes = st.pipeline_changes;
+        prof.counters.bind_group_changes = st.bind_group_changes;
+        prof.counters.vertex_count = st.vertex_count;
+        prof.counters.upload_bytes = st.upload_bytes;
+        prof.counters.gpu_ns = st.gpu_ns;
+        prof.counters.gpu_pass_count = st.gpu_passes;
+        prof.counters.gpu_resources_created = st.resources_created_frame;
+        prof.counters.arena_used_bytes = @intCast(frame_arena.usedNow());
+        prof.counters.arena_high_water_bytes = @intCast(frame_arena.high_water);
+        prof.counters.live_bytes = tracker.live_bytes;
+        prof.counters.peak_live_bytes = @intCast(tracker.peak_live_bytes);
+        prof.counters.alloc_allocs = tracker.count_allocs;
+        prof.counters.alloc_frees = tracker.count_frees;
+
         frame_arena.endFrame();
         tracker.endFrame(); // end of the forbidden zone
         // Feed the §3.1 tally into the budget counters before the

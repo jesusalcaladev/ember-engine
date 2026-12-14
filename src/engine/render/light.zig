@@ -1006,6 +1006,11 @@ pub const Lighting = struct {
     /// record per (channel, angle). `angles * 4` u16 texels per row, four rows —
     /// which is exactly an Rg16Unorm texture of `angles` x 4.
     shadow: []u8 = &.{},
+    /// Bytes owned by `shadow` (the slice IS the capacity: `reserve`
+    /// allocates the maximum tier's size once, `setAngles` only re-slices
+    /// the used prefix — so an auto-quality tier change mid-frame never
+    /// allocates; see `setAngles`).
+    shadow_cap: usize = 0,
     angles: u16 = 128,
     /// Per channel: the light the map was built for, and where it was when the
     /// map was built — the second is what makes a static scene free.
@@ -1191,11 +1196,18 @@ pub const Lighting = struct {
     }
 
     fn setAngles(self: *Lighting, n: u16) !void {
-        if (n == self.angles and self.shadow.len != 0) return;
-        if (self.shadow.len != 0) self.allocator.free(self.shadow);
+        if (n == self.angles and self.shadow_cap != 0) return;
         // Four bytes per (angle, channel): two u16 intervals.
-        self.shadow = try self.allocator.alloc(u8, @as(usize, n) * 4 * 4);
-        @memset(self.shadow, 0);
+        const needed: usize = @as(usize, n) * 4 * 4;
+        if (self.shadow_cap < needed) {
+            // Unreserved path (tests, first use): grow the owned buffer.
+            // After `reserve` this never happens in a frame — the buffer
+            // already holds the maximum tier (256 angles).
+            if (self.shadow.len != 0) self.allocator.free(self.shadow);
+            self.shadow = try self.allocator.alloc(u8, needed);
+            self.shadow_cap = needed;
+        }
+        @memset(self.shadow[0..needed], 0);
         // A fresh map has never been written; clearing `channel_built` is what
         // makes the next sweep fill it instead of skipping it as unchanged.
         self.channel_built = @as([4]bool, @splat(false));
@@ -1268,6 +1280,16 @@ pub const Lighting = struct {
         try self.channel_of.ensureUnusedCapacity(self.allocator, lights);
         try self.reach_of.ensureUnusedCapacity(self.allocator, lights);
         try self.owner_of.ensureUnusedCapacity(self.allocator, lights);
+        // Size the shadow buffer for the highest tier (256 angles) ONCE,
+        // here at load: `setAngles` then never allocates, so the driver's
+        // automatic-quality tier change is frame-safe (spec §3.1).
+        const max_shadow_bytes: usize = 256 * 4 * 4;
+        if (self.shadow_cap < max_shadow_bytes) {
+            if (self.shadow.len != 0) self.allocator.free(self.shadow);
+            self.shadow = try self.allocator.alloc(u8, max_shadow_bytes);
+            @memset(self.shadow, 0);
+            self.shadow_cap = max_shadow_bytes;
+        }
         // One coverage descriptor per possible occluder. Freed and regrown only
         // when the budget grows, which is a scene change and not a frame.
         if (self.coverage_pool.len < occluders) {
