@@ -3142,6 +3142,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // outside the tracker, and RSS is the backstop for the C/C++ heaps.
     prof.counters.lua_heap_live_bytes = @intCast(behaviors.vm.heapLiveBytes());
     prof.counters.lua_heap_peak_bytes = @intCast(behaviors.vm.heapPeakBytes());
+    const phys_stats = physics.box2d.allocStats();
+    prof.counters.physics_live_bytes = @intCast(phys_stats.live_bytes);
+    prof.counters.physics_peak_bytes = @intCast(phys_stats.peak_bytes);
     prof.counters.rss_bytes = readRssBytes();
     if (args.report_json.len > 0) {
         var path_buf: [512]u8 = undefined;

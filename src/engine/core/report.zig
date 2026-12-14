@@ -334,6 +334,12 @@ pub fn writeJson(w: *json.Writer, prof: *const Profiler, ctr: *const Counters, o
     w.field("lua_heap_peak_bytes");
     w.num(ctr.lua_heap_peak_bytes);
     w.raw(",");
+    w.field("physics_live_bytes");
+    w.num(ctr.physics_live_bytes);
+    w.raw(",");
+    w.field("physics_peak_bytes");
+    w.num(ctr.physics_peak_bytes);
+    w.raw(",");
 
     // audio (M8). Every value is a measurement, not an estimate: the mixer
     // counts its own overruns and the device reports the period it negotiated,

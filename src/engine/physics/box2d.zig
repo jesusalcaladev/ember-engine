@@ -22,6 +22,92 @@ const b2 = @import("box2d_c.zig").c;
 
 const Vec2 = physics.Vec2;
 
+// ── Counting allocator (spec §3.1 layer accounting) ──────────────────────────
+// Box2D allocates its pools through b2AllocFcn and, by default, those bytes
+// are invisible mallocs. Installing counted callbacks makes the physics
+// layer reportable like Lua's heap: live/peak bytes at exit, wired into
+// the profiler counters by the runtime. The callbacks must satisfy
+// b2AllocFcn's alignment contract, so each block carries its size in a
+// header just before the returned pointer (and the exact header length,
+// so free can find the base at any alignment).
+
+pub const AllocStats = struct {
+    live_bytes: usize = 0,
+    peak_bytes: usize = 0,
+    allocs: u64 = 0,
+    frees: u64 = 0,
+};
+
+var alloc_live: std.atomic.Value(usize) = .init(0);
+var alloc_peak: std.atomic.Value(usize) = .init(0);
+var alloc_count: std.atomic.Value(u64) = .init(0);
+var free_count: std.atomic.Value(u64) = .init(0);
+var allocator_installed: std.atomic.Value(u8) = .init(0);
+
+pub fn allocStats() AllocStats {
+    return .{
+        .live_bytes = alloc_live.load(.monotonic),
+        .peak_bytes = alloc_peak.load(.monotonic),
+        .allocs = alloc_count.load(.monotonic),
+        .frees = free_count.load(.monotonic),
+    };
+}
+
+extern "c" fn aligned_alloc(alignment: usize, size: usize) ?*anyopaque;
+extern "c" fn free(ptr: ?*anyopaque) void;
+
+fn countingAlloc(size: c_uint, alignment: c_int) callconv(.c) ?*anyopaque {
+    const align_bytes: usize = @max(@as(usize, @intCast(@max(alignment, 1))), 16);
+    const mask = align_bytes - 1;
+    const hdr: usize = (16 + mask) & ~mask; // header sized up to the alignment itself
+    const total = (hdr + size + mask) & ~mask;
+    const base = aligned_alloc(align_bytes, total) orelse return null;
+    const base_bytes: [*]u8 = @ptrCast(base);
+    // [size: u64][hdr: u64] immediately before the returned pointer.
+    @as(*u64, @ptrCast(@alignCast(base_bytes + hdr - 16))).* = size;
+    @as(*u64, @ptrCast(@alignCast(base_bytes + hdr - 8))).* = hdr;
+    const live = alloc_live.fetchAdd(size, .monotonic) + size;
+    var peak = alloc_peak.load(.monotonic);
+    while (live > peak) {
+        peak = alloc_peak.swap(live, .monotonic);
+    }
+    _ = alloc_count.fetchAdd(1, .monotonic);
+    return base_bytes + hdr;
+}
+
+fn countingFree(ptr: ?*anyopaque) callconv(.c) void {
+    const p = ptr orelse return;
+    const bytes: [*]u8 = @ptrCast(p);
+    const hdr = @as(*u64, @ptrCast(@alignCast(bytes - 8))).*;
+    const size = @as(*u64, @ptrCast(@alignCast(bytes - 16))).*;
+    const base = bytes - hdr;
+    _ = alloc_live.fetchSub(@as(usize, @intCast(size)), .monotonic);
+    _ = free_count.fetchAdd(1, .monotonic);
+    free(base);
+}
+
+/// Installs the counting allocator process-wide. Box2D keeps the function
+/// pointers in globals, so this is once-only and must run before the first
+/// world is created; later calls are no-ops.
+pub fn installCountingAllocator() void {
+    if (allocator_installed.fetchAdd(1, .monotonic) != 0) return;
+    b2.b2SetAllocator(&countingAlloc, &countingFree);
+}
+
+test "counting allocator round-trips size and alignment" {
+    installCountingAllocator();
+    const raw = countingAlloc(100, 16).?;
+    const bytes: [*]u8 = @ptrCast(raw);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(raw) % 16);
+    @memset(bytes[0..100], 0xAB);
+    countingFree(raw);
+    const wide = countingAlloc(24, 64).?;
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(wide) % 64);
+    countingFree(wide);
+    const st = allocStats();
+    try std.testing.expect(st.allocs >= 2 and st.frees >= 2);
+}
+
 /// The backend's private state. One per world.
 const WorldCtx = struct {
     world: b2.b2WorldId,
@@ -118,6 +204,7 @@ fn validShapeId(w: *WorldCtx, id: physics.ShapeId) ?b2.b2ShapeId {
 // ── World lifecycle ──────────────────────────────────────────────────────────
 
 fn createWorld(gravity: physics.Gravity) ?*anyopaque {
+    installCountingAllocator();
     const allocator = std.heap.c_allocator;
     const w = allocator.create(WorldCtx) catch return null;
 

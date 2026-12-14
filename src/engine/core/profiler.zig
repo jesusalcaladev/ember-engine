@@ -134,6 +134,10 @@ pub const Counters = struct {
     /// once at exit by the runtime, not per frame (hence not reset).
     lua_heap_live_bytes: u64 = 0,
     lua_heap_peak_bytes: u64 = 0,
+    /// Box2D heap live/peak bytes at exit (counting b2AllocFcn), same
+    /// per-layer accounting as the Lua heap. Set once at exit.
+    physics_live_bytes: u64 = 0,
+    physics_peak_bytes: u64 = 0,
 
     // --- audio (M8; filled by the runtime from `Audio.stats()`) ---
     /// Peak simultaneous voices over the run. The M8 criterion is "64
