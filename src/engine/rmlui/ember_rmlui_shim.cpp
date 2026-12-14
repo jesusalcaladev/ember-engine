@@ -484,6 +484,15 @@ extern "C" const char* ember_rmlui_version(void)
     return version.c_str();
 }
 
+// Allocation layering (spec §3.1): RmlUi allocates on its own C++ heap —
+// the vendored version exposes no public custom-allocator hook (only its
+// internal stack/robin-hood pools and malloc), and replacing the global
+// operator new to count it would conflate RmlUi with every other C++
+// subsystem in the process. So RmlUi bytes are deliberately outside the
+// Zig tracked allocator: the shell is budgeted by TIME in the editor
+// (<= 2 ms overlay, spec §2) and its heap growth surfaces in process RSS.
+// "0 allocations in frame" describes the Zig core only; do not "fix"
+// RmlUi allocations by routing them through the tracker.
 void ember_rmlui_lua_attach(lua_State* L)
 {
     Rml::Lua::Options opts;
