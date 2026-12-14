@@ -14,7 +14,9 @@ Milestone **M2 — 2D Renderer** is closed on top of M1 and M0 (see
 - **Instanced sprites**: 32 bytes per sprite (pos, half-extents, atlas uv as
   unorm16x4, tint as unorm8x4, texture slot), quad corners derived from
   `vertex_index` in a triangle-strip pipeline. 50k sprites = **1.6 MB/frame**
-  (spec §4 ceiling: 2 MB) in **1 draw call**.
+  (spec §4 ceiling: 2 MB) in **1 draw call for the sprite pass** (4 total in
+  the measured frame once the 3 SMAA passes run; the frame budget is ≤64
+  with lights + GI, spec §4).
 - **Always offscreen**: the game renders into an offscreen color+depth target and
   composes to the swapchain, which is what Play-in-editor needs (spec §7).
 - **SMAA 1x**: subpixel morphological anti-aliasing in 3 passes, the first two at

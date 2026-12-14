@@ -362,12 +362,27 @@ The determinism contract is verified by tests that run in CI:
 | Simulation at fixed 60 Hz, max 1 catch-up step | `FixedLoop` |
 | `real_dt` clamped to 0.1 s | `FixedLoop.addTime` |
 | Gameplay only uses `engine.time`, never wall-clock | `core/time.zig` |
-| Same seed → same sequence, every platform | `Rng` (PCG-XSH-RR, pinned) |
+| Same seed → same sequence, every platform | `Rng` (PCG-XSH-RR, pinned; integer arithmetic only, so this one genuinely is portable) |
 | RNG state serializes byte-exact | `randomState()` / `setState()` |
+| Simulation trajectory identity | **Same binary/platform/build only** — see "Cross-platform limits" below |
+| User Lua float arithmetic in simulation | May diverge by last ulps across platforms/VMs; use engine-owned `math`/`rand`/`noise` for anything that must replay |
+| `pairs` traversal / stock `math.random` / wall-clock in simulation | Forbidden for deterministic code: iteration order and host RNG differ between LuaJIT and Lua 5.4; sort keys or use `rand` |
 | Same world → same bytes → same hash | `.zson` canonical encoding |
 | Floats round-trip every bit | `{d}` format + `parseDecimalFloat` |
 | Stable signal order by spawn | `Signals.on` sorts by scene id |
 | Play→Stop snapshot is bit-exact | `.zson` hash test in CI |
+
+---
+
+## Cross-platform limits (what "same binary" excludes)
+
+The contract above is **per binary, platform and build**. It does not promise that a desktop run (LuaJIT, x86_64) and a web run (Lua 5.4, WASM) produce bit-identical trajectories from the same inputs, for concrete reasons:
+
+- **LuaJIT ≠ Lua 5.4 semantically**: FFI exists only on LuaJIT; `//` integer division exists only on 5.4; `pairs` iteration order depends on each VM's hash seed; stock `math.round` (banker's rounding in 5.4) is exactly why the engine registers its own `math` module from Zig.
+- **Floating point**: `+ - * /` are correctly rounded IEEE-754 and agree everywhere, but transcendentals (`sin`, `cos`, `atan2` via libm), possible FMA contraction, and Box2D's f32 accumulation can differ in the last ulp between x86_64, ARM and WASM — enough to desync a hash after many steps.
+- **What stays portable**: `.zson` bytes for a given world state, the PCG sequence (pure integer arithmetic), and engine-owned `math`/`rand`/`noise` semantics (implemented in Zig). A saved world loads identically everywhere; its *future* trajectory may diverge per platform.
+
+Rule for deterministic gameplay: drive simulation from engine-owned APIs (`rand`, `noise`, `math`, `engine.time`), never from host randomness, wall-clock, unordered table traversal, or float-to-string formatting as state. Hash tests in CI run per target and are never compared across targets.
 
 ---
 
@@ -391,8 +406,10 @@ The determinism contract is verified by tests that run in CI:
    └──────────────┘     └──────────────┘     └──────────────┘
 ```
 
-Every arrow in this diagram is deterministic: the simulation tick is fixed,
-the PRNG is seeded, the signal order is by spawn, and the serialization is
-canonical. The result is a world where "same inputs" always means "same
-outputs" — the property that makes replays, rollbacks, and Play-in-editor
-safe.
+Within one binary/platform/build, every arrow in this diagram is
+deterministic: the simulation tick is fixed, the PRNG is seeded, the signal
+order is by spawn, and the serialization is canonical. The result is a world
+where "same inputs" always means "same outputs" — the property that makes
+replays, rollbacks, and Play-in-editor safe. Across platforms only the
+format-level pieces carry over (see "Cross-platform limits" above); a replay
+recorded on desktop is not guaranteed to reproduce bit-for-bit on web.

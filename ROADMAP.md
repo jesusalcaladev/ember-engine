@@ -557,6 +557,8 @@ Docs: [asset-pipeline](docs/reference/asset-pipeline.md).
 
 **Criteria**: demo with 20 lights + GI active within budget (GPU ≤ 6 ms on iGPU); auto/manual SDF toggle works; GI cost ≤ 1.5 ms GPU/frame amortized.
 
+**Status: planned, not implemented.** The cascade compute pass was removed (see the note in `src/engine/render/backend_dawn.zig`); the shipped GI today is the interim fake bounce (`Lighting.addBounceLights`) over the 1D shadow path. The criteria above are the reintroduction gate: a real cascade pass (Dawn compute, half-resolution, amortized — the GPU particle compute path is the precedent) lands only when measured within budget on the reference iGPU, and no doc may present it as present tense until then.
+
 ### M8 — Audio
 - miniaudio on its own thread (RT-safe); `SoundEmitter2D` with panning and 2D attenuation.
 - Buses + per-bus volume; audio events → Signals.
@@ -662,7 +664,7 @@ Instead of three small samples, v1.0 ships **one complete game** that exercises 
 | Subsystem | What Pin-Pon proves |
 |---|---|
 | **Physics (M4)** | Ball as `RigidBody2D` with restitution/linear damping; paddles as kinematic bodies or sensor colliders; wall sensors for score zones; collision events → Signals for sound/FX. |
-| **2D Lighting + GI (M7)** | Arena lit by 2–3 `Light2D` (spot for score flash, point for ball trail, directional for ambient); automatic occluder SDFs on paddle/sprite geometry; Radiance Cascades amortized ≤ 1.5 ms/frame. |
+| **2D Lighting + GI (M7)** | Arena lit by 2–3 `Light2D` (spot for score flash, point for ball trail, directional for ambient); automatic occluder SDFs on paddle/sprite geometry; GI is the interim fake bounce today — Radiance Cascades amortized ≤ 1.5 ms/frame is the pending M7 reintroduction gate, not a shipped feature. |
 | **Input (M3/M5)** | Action-based mapping (keyboard + gamepad); latency from event → Lua `on_input` ≤ 1 frame; multi-device handled by the input system. |
 | **Audio by sector (M8)** | `SoundEmitter2D` on ball hit (panning + attenuation by arena side); per-bus volume (SFX / music / ambient); miniaudio RT thread, zero main-thread spikes. |
 | **Renderer (M2)** | 60 FPS @ 1080p on reference iGPU; offscreen target → editor viewport composition; batched sprites (ball, paddles, particles, UI) in ≤ 4 draw calls. |

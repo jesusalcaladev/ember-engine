@@ -58,7 +58,10 @@ on gameplay: 0.015 % of the frame budget.
 - **Editor**: adds ≤ 2.0 ms (overlay + composition). Its cost never appears in the exported game.
 
 ## 3. Anti-spike (hard rules against CPU spikes)
-1. **Zero allocations in the frame loop**: per-frame arena with O(1) reset; assert in debug builds. Structural ECS growth (slots, archetypes, rows) is locked during the frame: it must be reserved at load time, and a spike is not allowed to hide behind a reallocation.
+1. **Zero allocations through the tracked Zig allocator in the engine frame loop** — per layer, because "the frame" has several heaps and only one of them is zero:
+   - **Core Zig**: per-frame arena with O(1) reset; the tracked allocator panics on an in-frame allocation in debug builds and counts it in release (CI gate, §9). Structural ECS growth (slots, archetypes, rows) is locked during the frame: it must be reserved at load time, and a spike is not allowed to hide behind a reallocation.
+   - **Lua**: never routed through the frame-locked tracker. Lua has its own tracked heap (`LuaHeap`, live/peak via `vm.heapStats()`) and is budgeted by the GC step, not by zero: incremental only, ≤ 0.4 ms/frame (§3.2). Lua allocations during gameplay (tables, strings, closures) are expected and accounted, never a spec violation by themselves.
+   - **C/C++ subsystems** (RmlUi editor/game shell, Box2D, Dawn internals): own heaps outside the Zig tracker. The editor shell is additionally budgeted by **time** (≤ 2.0 ms, §2), and C/C++ heap growth surfaces in process RSS and the memory report (§5). "0 allocations in frame" never describes these layers — claiming it would make the metric vacuous.
 2. **LuaJIT GC**: incremental step only, ≤ 0.4 ms/frame; full GC forbidden during play.
 3. **Physics**: max 1 catch-up step per frame (no death spirals); mandatory physics→render interpolation.
 4. **Blocking I/O in the frame: forbidden** (preload or async VFS).
@@ -69,10 +72,10 @@ on gameplay: 0.015 % of the frame budget.
 10. Workers: spin only within the frame window; parked after 2 idle frames.
 
 ## 4. GPU
-- **Draw calls ≤ 32** in a typical frame (batching per material/atlas); ≤ 64 with lights + GI (compute passes count).
+- **Draw calls ≤ 32** in a typical frame, **frame total across all passes** (batching per material/atlas); ≤ 64 with lights + GI (compute passes count). The sprite pass alone is 1 draw call when instanced — that number never describes the whole frame once SMAA, lights or post passes run.
   *M2 measured: 4 for the 50k-sprite canonical scene (1 sprite pass + 3 SMAA passes).*
 - **GPU frame ≤ 6 ms @ 1080p** on the reference iGPU, canonical scene (50k sprites + 20 lights + GI).
-- **Radiance Cascades (GI)**: amortized update ≤ 1.5 ms GPU/frame; full bake only at load/light editing, asynchronous.
+- **Radiance Cascades (GI) — planned budget, not yet implemented**: when the cascade pass lands, amortized update ≤ 1.5 ms GPU/frame; full bake only at load/light editing, asynchronous. Until then the shipped GI is the interim fake bounce (`Lighting.addBounceLights`) over the shadow path; no doc may present cascades as present tense.
 - Occluder SDFs: baked at import; incremental async re-bake.
 - Persistent buffers with suballocation (ring); staging uploads ≤ 2 MB/frame in steady state (outside loading screens).
   *This is why sprites are INSTANCED at 32 B each and not 6 vertices x 36 B: the vertex form needs 10.8 MB/frame at 50k sprites, the instance form 1.6 MB. M2 measured: 1 600 096 B/frame.*
@@ -89,6 +92,7 @@ on gameplay: 0.015 % of the frame budget.
 | Web (total) | ≤ 200 MB |
 
 Rules:
+- **Heaps are layered and reported per layer** (§3.1): tracked Zig live/peak bytes, Lua heap live/peak (`vm.heapStats()`), and process RSS as the backstop that also catches C/C++ heaps (RmlUi, Box2D, Dawn) the Zig tracker cannot see. A layer with no exposed stats is still bounded by the RSS row.
 - **Every cache has a byte-budget + eviction** and shows up in the memory report.
 - 8 h soak test: memory drift ≤ 2%.
 - Compressed textures in export; atlas mandatory.
@@ -115,7 +119,8 @@ cosmetic one: it is the audio equivalent of a dropped frame.
 
 ## 6. Determinism
 - Physics at a fixed 60 Hz; gameplay only uses `engine.time` (never wall-clock).
-- Same binary + same inputs → same final state (hash test in CI).
+- Same binary + same inputs → same final state (hash test in CI). **Per binary/platform/build**: trajectory identity across platforms is *not* guaranteed — user Lua float arithmetic, libm last-ulp differences, FMA contraction and Box2D f32 accumulation may diverge between x86_64, ARM and WASM, and LuaJIT vs Lua 5.4 are not semantically identical languages (FFI, `//`, iteration order). Live examples: desktop LuaJIT and web Lua 5.4 run the same API, not the same float trajectory.
+- What *is* portable across platforms: the `.zson` bytes for a given world state, the PCG sequence (integer arithmetic), and the semantics of engine-owned `math`/`rand`/`noise` (implemented in Zig, not delegated to the host Lua). Gameplay that must replay identically must use those engine APIs and avoid platform-defined constructs in simulation (unordered `pairs` traversal affecting order, stock `math.random`, string formatting of floats as state).
 - Stable signal order (by spawn order).
 - Play→Stop snapshot is **bit-exact** (hash test in CI) — that is what makes editing during play safe.
 - Scene serialization is canonical and **bit-exact**: same world → same bytes → same hash (`.zson`), float formatting round-trips every bit.
@@ -141,7 +146,7 @@ cosmetic one: it is the audio equivalent of a dropped frame.
 - Every feature PR ships **sample + benchmark**; without them it does not merge.
 
 ## 10. Forbidden (explicit list)
-- `malloc/free` (or equivalents) in the frame loop.
+- `malloc/free` (or equivalents) through the tracked Zig allocator in the engine frame loop. Lua and C/C++ subsystem heaps follow their own layer budgets (§3.1) — they are accounted, not zero, and never routed through the frame guard.
 - Synchronous I/O inside the frame.
 - Creating/destroying GPU resources per frame.
 - Full GC during play.
