@@ -27,17 +27,13 @@
 //! - `ember_time()` is game time in seconds (the fixed-step clock), never
 //!   wall clock — determinism (spec §6) depends on it.
 
-layout(std140) uniform Globals {
-    mat4 vp;
-    vec2 texel;
-    vec2 inverse;
-    float ember_time_v;
-    float _pad0;
-    vec2 _pad1;
-};
-layout(std140) uniform EmberMaterial {
-    float ember_p[16];
-};
+uniform mat4 vp;
+uniform vec2 texel;
+uniform vec2 inverse;
+uniform float ember_time_v;
+uniform float _pad0;
+uniform vec2 _pad1;
+uniform float ember_p[16];
 uniform sampler2D atlas_tex;
 uniform sampler2D atlas_normal_tex;
 uniform sampler2D ember_tex1;

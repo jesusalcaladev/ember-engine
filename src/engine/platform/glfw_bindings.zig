@@ -49,9 +49,15 @@ pub const REPEAT: c_int = 2;
 
 pub const CLIENT_API: c_int = 0x00022001;
 pub const NO_API: c_int = 0;
+pub const OPENGL_API: c_int = 0x00030001;
+pub const CONTEXT_VERSION_MAJOR: c_int = 0x00022002;
+pub const CONTEXT_VERSION_MINOR: c_int = 0x00022003;
+pub const OPENGL_PROFILE: c_int = 0x00022008;
+pub const OPENGL_FORWARD_COMPAT: c_int = 0x00022006;
+pub const OPENGL_CORE_PROFILE: c_int = 0x00032001;
 pub const RESIZABLE: c_int = 0x00022003;
 pub const VISIBLE: c_int = 0x00022004;
-pub const MAXIMIZED: c_int = 0x00022008;
+pub const MAXIMIZED: c_int = 0x00020008;
 
 pub const PLATFORM_X11: c_int = 0x00060004;
 pub const PLATFORM_WAYLAND: c_int = 0x00060003;
@@ -239,6 +245,8 @@ pub extern fn glfwGetVideoMode(monitor: *GLFWmonitor) ?*const GLFWvidmode;
 /// `monitor = null` restores windowed mode; a real monitor makes it fullscreen.
 pub extern fn glfwSetWindowMonitor(window: *GLFWwindow, monitor: ?*GLFWmonitor, xpos: c_int, ypos: c_int, width: c_int, height: c_int, refreshRate: c_int) void;
 pub extern fn glfwSwapInterval(interval: c_int) void;
+pub extern fn glfwMakeContextCurrent(window: ?*GLFWwindow) void;
+pub extern fn glfwSwapBuffers(window: *GLFWwindow) void;
 // Joystick 1 is the first gamepad. GLFW exposes the buttons in XInput order
 // for a standard pad, which is the same numbering `project.config` uses for
 // `JOY_A`..`JOY_START`, so no name translation is needed on the frame path.

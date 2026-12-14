@@ -29,7 +29,7 @@ const tint_mod = engine.tint;
 const particles_mod = engine.particles;
 const batcher_mod = engine.batcher;
 const backend_null = engine.render.backend_null;
-const backend_dawn = engine.render.backend_dawn;
+const backend_sokol = engine.render.backend_sokol;
 const ecs = engine.ecs;
 const script = engine.script;
 const project = engine.project;
@@ -587,7 +587,7 @@ fn createAtlasWithCoverage(
     // The handle is `idx + 1` (0 means "none"); the Dawn backend keeps the real
     // managers in a public list. Decode it here rather than add a renderer API
     // for this single consumer — see the TODO above.
-    const backend: *backend_dawn.Backend = @ptrCast(@alignCast(dh));
+    const backend: *backend_sokol.Backend = @ptrCast(@alignCast(dh));
     const raw = @intFromPtr(handle);
     const idx = raw - 1;
     if (idx >= backend.atlas_managers.items.len) {
@@ -777,7 +777,7 @@ fn applyCliPrecedence(args: *const Args, c: *ConfigApplyCtx) void {
 /// outside-the-frame guard as the config callbacks, not from the frame loop.
 fn applyVsyncToBackend(dawn_handle: ?*anyopaque, enabled: bool) void {
     const opaque_ptr = dawn_handle orelse return;
-    const backend: *backend_dawn.Backend = @ptrCast(@alignCast(opaque_ptr));
+    const backend: *backend_sokol.Backend = @ptrCast(@alignCast(opaque_ptr));
     backend.setVsync(enabled);
 }
 
@@ -1543,30 +1543,30 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (!args.headless) platform.deinit();
     }
 
-    // Renderer: Dawn with a window, null in headless mode.
+    // Renderer: Sokol (OpenGL) with a window, null in headless mode.
     var null_backend = backend_null.Backend{};
     var renderer: render.Renderer = undefined;
     // Kept so the smoke gate can reach the device the backend made. Null in
     // headless, where the smoke gate refuses to claim a verdict it cannot earn.
-    var dawn_device: ?backend_dawn.wgpu.WGPUDevice = null;
+    var sokol_backend: ?*backend_sokol.Backend = null;
     var dawn_handle: ?*anyopaque = null;
     if (args.headless) {
         renderer = null_backend.renderer();
     } else {
-        const dawn = try backend_dawn.Backend.create(
+        const sokol = try backend_sokol.Backend.create(
             boot_alloc,
-            window.nativeHandle(),
+            &window,
             window.fb_width,
             window.fb_height,
-            backend_dawn.Options{
+            .{
                 .vsync = args.vsync,
                 .smaa = args.smaa,
                 .max_sprites = args.sprites,
             },
         );
-        dawn_device = dawn.gpuDevice();
-        dawn_handle = @ptrCast(dawn);
-        renderer = dawn.renderer();
+        sokol_backend = sokol;
+        dawn_handle = @ptrCast(sokol);
+        renderer = sokol.renderer();
     }
     defer renderer.deinit();
 
@@ -3123,11 +3123,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // muted -- but a VALIDATION ERROR is not slowness. It is the driver saying
     // "I did not build that pipeline", and the frame that follows is drawn with
     if (args.gpu_smoke) {
-        if (dawn_device != null) {
-            const shader_failures = if (dawn_device) |d| backend_dawn.Backend.checkShaders(d) else 0;
-            const gpu_errors = backend_dawn.gpu_error_count;
+        if (sokol_backend) |sb| {
+            const shader_failures = sb.shaderFailures();
+            const gpu_errors = backend_sokol.Backend.gpuErrorCount();
             core.log.info("== GPU SMOKE ==", .{});
-            core.log.info("  shaders refused by the device: {d} of 6", .{shader_failures});
+            core.log.info("  pipelines refused by the device (of 11 boot pipelines): {d}", .{shader_failures});
             core.log.info("  uncaptured GPU errors this run: {d}", .{gpu_errors});
             core.log.info("  frames rendered: {d}", .{frame_count});
             if (shader_failures != 0 or gpu_errors != 0) {

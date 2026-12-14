@@ -172,8 +172,10 @@ echo "box2d installed: $(ls "$LIBS/box2d/install/lib" 2>/dev/null | tr '\n' ' ')
 # bindings then reference Lua 5.2+ symbols LuaJIT does not have.
 RMLPIN="$(tr -d '[:space:]' < "$LIBS/rmlui.commit")"
 FTPIN="$(tr -d '[:space:]' < "$LIBS/freetype.commit")"
+SOKPIN="$(tr -d '[:space:]' < "$LIBS/sokol.commit")"
 for entry in "rmlui https://github.com/mikke89/RmlUi $RMLPIN" \
-             "freetype https://github.com/freetype/freetype $FTPIN"; do
+             "freetype https://github.com/freetype/freetype $FTPIN" \
+             "sokol https://github.com/floooh/sokol $SOKPIN"; do
   set -- $entry
   name="$1"; url="$2"; pin="$3"
   if [ ! -d "$LIBS/$name/.git" ]; then

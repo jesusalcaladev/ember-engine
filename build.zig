@@ -115,6 +115,25 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .extra_args = &.{"-I./libs/box2d/install/include"},
     });
+
+    // ── Sokol (graphics backend, replaces Dawn/WebGPU) ─────────────────────
+    // Single-header C library vendored in `libs/sokol/` (pin:
+    // `libs/sokol.commit`), translated like Box2D so every struct layout —
+    // canary fields included — is the C compiler's, never hand-copied. The
+    // hand-written Dawn bindings this replaces are the cautionary tale in
+    // `webgpu.zig`: three layout bugs that looked right in Zig.
+    const sokol_all_h = b.addWriteFiles().add("sokol_all.h",
+        \\#define SOKOL_GLCORE 1
+        \\#include "sokol_gfx.h"
+        \\
+    );
+    const sokol_c_mod = Translator.init(tc_dep, .{
+        .name = "sokol_c",
+        .c_source_file = sokol_all_h,
+        .target = target,
+        .optimize = optimize,
+        .extra_args = &.{"-I./libs/sokol"},
+    });
     // The miniaudio decoder ABI is declared by hand in `assets/audio.zig`:
     // translating the full 4 MB header crashed the 0.17 compiler, and a shim
     // module added nothing over eight `extern fn` declarations.
@@ -226,6 +245,7 @@ render_mod.addImport("platform", platform_mod);
 // The atlas bridge borrows `assets.Image`, so the renderer sees the image type
 // as a module rather than a second copy of the file.
 render_mod.addImport("assets", assets_mod);
+render_mod.addImport("sokol_c", sokol_c_mod.mod);
 
     // ── M3 scripting module (LuaJIT; depends on core + ecs, no Dawn) ─────────
     // Declared before the engine because the engine imports it by module name,
@@ -412,6 +432,10 @@ render_mod.addImport("assets", assets_mod);
     engine_mod.addRPath(b.path("libs/dawn/build/src/dawn"));
     engine_mod.addRPath(b.path("libs/dawn/build/src/dawn/native"));
     engine_mod.linkSystemLibrary("X11", .{});
+    // Sokol implementation TU (see src/engine/render/sokol_impl.c). Declared
+    // on engine_mod — the one module every windowed binary already imports —
+    // so the C file compiles once per binary, like the Dawn libraries did.
+    addSokolImpl(b, engine_mod);
 
     // Dawn (WebGPU C API): shared libs from the bootstrap build tree.
     // Linked directly and exposed via runpath so the binary finds them at
@@ -675,6 +699,9 @@ render_mod.addImport("assets", assets_mod);
     light_bench_mod.addLibraryPath(b.path("libs/dawn/build/src/dawn/native"));
     light_bench_mod.linkSystemLibrary("dawn_proc", .{});
     light_bench_mod.linkSystemLibrary("dawn_native", .{});
+    // The light bench links the render module without the engine boundary,
+    // so it needs the Sokol TU on its own root (see addSokolImpl).
+    addSokolImpl(b, light_bench_mod);
     const light_bench = b.addExecutable(.{
         .name = "ember-bench-light",
         .root_module = light_bench_mod,
@@ -1258,6 +1285,11 @@ render_mod.addImport("assets", assets_mod);
     // again to avoid this import would also remove the only check that caught
     // the original `backend`/`gi_backend` mismatch.
     render_test_mod.addImport("project", project_mod);
+    // `render.zig` re-exports both graphics backends; in this compilation
+    // they resolve their module imports against THIS module's imports.
+    render_test_mod.addImport("platform", platform_mod);
+    render_test_mod.addImport("physics", physics_mod);
+    render_test_mod.addImport("sokol_c", sokol_c_mod.mod);
 
     const render_only_tests = b.addTest(.{
         .root_module = render_test_mod,
@@ -1291,6 +1323,22 @@ render_mod.addImport("assets", assets_mod);
         m.addImport("type_info", compat_mod);
         m.addImport("fmt_compat", fmt_compat_mod);
     }
+}
+
+/// The Sokol implementation TU + its system libraries, for a module rooting
+/// a windowed binary. One translation unit (`sokol_impl.c`: `SOKOL_IMPL`
+/// over the vendored header in `libs/sokol/`) — the same shape as the
+/// miniaudio and stb_image units. The GL backend wants libGL at link time;
+/// `dl`/`pthread` ride along for the loader sokol uses on some platforms.
+fn addSokolImpl(b: *std.Build, mod: *std.Build.Module) void {
+    mod.addCSourceFile(.{
+        .file = b.path("src/engine/render/sokol_impl.c"),
+        .flags = &.{ "-I", "libs/sokol" },
+    });
+    mod.linkSystemLibrary("GL", .{});
+    mod.linkSystemLibrary("dl", .{});
+    mod.linkSystemLibrary("pthread", .{});
+    mod.linkSystemLibrary("m", .{});
 }
 
 /// The GLFW + miniaudio + stb wiring every windowed binary needs.

@@ -43,6 +43,7 @@ pub const light = @import("light.zig");
 pub const lighting_driver = @import("lighting_driver.zig");
 pub const backend_null = @import("backend_null.zig");
 pub const backend_dawn = @import("backend_dawn.zig");
+pub const backend_sokol = @import("backend_sokol.zig");
 /// The atlas bridge (M3): the CPU-side packer a backend fills and then uploads
 /// as one texture. Public because the backends' VTable signatures are typed on
 /// it — the manager is the bridge's own type, not the renderer's.

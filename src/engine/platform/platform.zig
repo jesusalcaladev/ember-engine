@@ -21,6 +21,11 @@ pub const WindowDesc = struct {
     height: u32 = 720,
     title: [:0]const u8 = "ember",
     resizable: bool = true,
+    /// Create a real OpenGL 4.3 core context (the Sokol GL backend) instead
+    /// of a NO_API window (the old Dawn surface). The context is made current
+    /// here; `swapBuffers()` presents. GLSL 430 is the floor because the GPU
+    /// particle simulation is a compute shader, and compute needs 4.3.
+    gl_context: bool = false,
     /// Start maximized. The editor sets this so its fixed docks fill the
     /// monitor on the very first frame instead of opening at a fixed size.
     /// Default false keeps the runtime and ui_demo behaviour unchanged.
@@ -255,7 +260,15 @@ pub const Window = struct {
     cursor_shape: CursorShape = .arrow,
 
     pub fn create(desc: WindowDesc) !Window {
-        glfw.glfwWindowHint(glfw.CLIENT_API, glfw.NO_API);
+        if (desc.gl_context) {
+            glfw.glfwWindowHint(glfw.CLIENT_API, glfw.OPENGL_API);
+            glfw.glfwWindowHint(glfw.CONTEXT_VERSION_MAJOR, 4);
+            glfw.glfwWindowHint(glfw.CONTEXT_VERSION_MINOR, 3);
+            glfw.glfwWindowHint(glfw.OPENGL_PROFILE, glfw.OPENGL_CORE_PROFILE);
+            glfw.glfwWindowHint(glfw.OPENGL_FORWARD_COMPAT, glfw.TRUE);
+        } else {
+            glfw.glfwWindowHint(glfw.CLIENT_API, glfw.NO_API);
+        }
         glfw.glfwWindowHint(glfw.RESIZABLE, if (desc.resizable) glfw.TRUE else glfw.FALSE);
         glfw.glfwWindowHint(glfw.MAXIMIZED, if (desc.maximized) glfw.TRUE else glfw.FALSE);
         const handle = glfw.glfwCreateWindow(
@@ -275,6 +288,8 @@ pub const Window = struct {
         glfw.glfwGetWindowSize(handle, &w, &h);
         self.win_width = @intCast(@max(1, w));
         self.win_height = @intCast(@max(1, h));
+
+        if (desc.gl_context) glfw.glfwMakeContextCurrent(handle);
 
         _ = glfw.glfwSetKeyCallback(handle, keyCallback);
         _ = glfw.glfwSetFramebufferSizeCallback(handle, fbSizeCallback);
@@ -378,6 +393,13 @@ pub const Window = struct {
             cursor.* = null;
         }
         glfw.glfwDestroyWindow(self.handle);
+    }
+
+    /// Present the GL back buffer. The Sokol backend calls this from its
+    /// `present()` vtable entry; GLFW's swap interval (set via `setVsync`)
+    /// is what blocks here when vsync is on.
+    pub fn swapBuffers(self: *Window) void {
+        glfw.glfwSwapBuffers(self.handle);
     }
 
     pub fn shouldClose(self: *const Window) bool {

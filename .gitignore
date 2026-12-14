@@ -19,6 +19,9 @@ libs/fonts/
 # pins live in libs/rmlui.commit + libs/freetype.commit, which ARE tracked.
 libs/rmlui/
 libs/freetype/
+# Sokol (runtime graphics backend): headers fetched by bootstrap; the pin
+# lives in libs/sokol.commit, which IS tracked.
+libs/sokol/
 # Dawn's generated C headers are not installed by the bootstrap, but the
 # repository checkout carries them: imgui's WebGPU backend includes
 # <webgpu/webgpu.h> and links the SAME Dawn we already build.

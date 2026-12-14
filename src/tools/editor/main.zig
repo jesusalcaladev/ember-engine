@@ -2146,9 +2146,9 @@ pub fn main(init: std.process.Init) !void {
     }
 
     // ── Renderer ────────────────────────────────────────────────────────────
-    const dawn = try engine.render.backend_dawn.Backend.create(
+    const dawn = try engine.render.backend_sokol.Backend.create(
         boot_alloc,
-        window.nativeHandle(),
+        &window,
         window.fb_width,
         window.fb_height,
         .{ .max_sprites = 50_000, .vsync = args.vsync, .smaa = args.smaa },
@@ -2609,7 +2609,7 @@ pub fn main(init: std.process.Init) !void {
     // True OS-level detached dock: its own GLFW window, Dawn target and
     // RmlUI EditorContext. Created only with --detach-window.
     var detached_window: ?platform.Window = null;
-    var detached_backend: ?*engine.render.backend_dawn.Backend = null;
+    var detached_backend: ?*engine.render.backend_sokol.Backend = null;
     var detached_renderer: ?@TypeOf(renderer) = null;
     var detached_ctx: ?*RmlContext = null;
     var detached_doc: u64 = 0;
@@ -2756,9 +2756,9 @@ pub fn main(init: std.process.Init) !void {
             // Every GLFW window must carry its own Window pointer: the shared
             // platform callbacks dereference it on cursor/focus events.
             platform.setUserPointer(dw.handle, dw);
-            const dbackend = engine.render.backend_dawn.Backend.create(
+            const dbackend = engine.render.backend_sokol.Backend.create(
                 boot_alloc,
-                dw.nativeHandle(),
+                dw,
                 dw.fb_width,
                 dw.fb_height,
                 .{ .max_sprites = 4_096, .vsync = args.vsync, .smaa = false },
