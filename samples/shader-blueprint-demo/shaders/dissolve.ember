@@ -1,0 +1,5 @@
+; Ember Resource 1
+uid = "asset_00000000000000aa"
+type = "Shader"
+version = 1
+params = [ { name = "threshold", kind = "float", default = 0.35, min = 0.0, max = 1.0 }, { name = "edge_color", kind = "color", default = (1.0, 0.55, 0.1, 1.0) }, { name = "noise_tex", kind = "texture", default = "res://noise.png" }, { name = "steps", kind = "int", default = 3.0 } ]

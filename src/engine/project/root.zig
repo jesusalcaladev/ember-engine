@@ -43,6 +43,8 @@ pub const schema = @import("schema.zig");
 pub const parser = @import("parser.zig");
 /// Applying a config to the engine, and resolving binding names to codes.
 pub const runtime = @import("runtime.zig");
+/// New-project scaffolding and project discovery (File ▸ New/Open Project).
+pub const create = @import("create.zig");
 
 /// The engine-boundary name for the resolved input map (see `runtime.resolve`).
 /// `engine.root` re-exports the module as `project`, and its doc comment names

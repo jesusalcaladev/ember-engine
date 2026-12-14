@@ -1860,7 +1860,6 @@ test "a component can be added WITH its values" {
         \\if not a then return 1 end
         \\if not actor.add_component(a, "Sprite", { size = { x = 40, y = 32 }, layer = 3, tint = { r = 1, g = 0, b = 0, a = 1 }, blend = "additive" }) then return 2 end
         \\if actor.add_component(a, "Sprite", {}) then return 3 end
-        \\if not actor.add_component(a, "Label", { text = "Score", layout = { size = { x = 100, y = 20 }, anchor = "center" } }) then return 4 end
         \\if not actor.add_component(a, "Timer", { duration = 1.5, kind = "loop" }) then return 5 end
         \\return 0
     ;
@@ -1886,12 +1885,6 @@ test "a component can be added WITH its values" {
     try std.testing.expectEqual(@as(f32, 0), sprite.tint[1]);
     try std.testing.expectEqual(@as(f32, 0), sprite.tint[2]);
     try std.testing.expectEqual(components.Blend.additive, sprite.blend);
-
-    const label = h.world.get(a, components.Label).?;
-    try std.testing.expectEqualStrings("Score", label.text.slice());
-    try std.testing.expectEqual(@as(f32, 100), label.layout.size.x);
-    try std.testing.expectEqual(@as(f32, 20), label.layout.size.y);
-    try std.testing.expectEqual(components.UiAnchor.center, label.layout.anchor);
 
     const timer = h.world.get(a, components.Timer).?;
     try std.testing.expectEqual(@as(f32, 1.5), timer.duration);

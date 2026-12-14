@@ -59,7 +59,7 @@ pub fn applyFields(comptime T: type, dst: *T, L: ?*lua.lua_State, idx: c_int) vo
     const table = lua.absIndex(L, idx);
 
     // A name-like component IS a string: `{ value = "player" }`.
-    if (T == components.Name or T == components.InlineText) {
+    if (T == components.Name) {
         applyText(T, dst, L, idx);
         return;
     }
@@ -151,7 +151,7 @@ fn setValue(comptime F: type, dst: *F, L: ?*lua.lua_State, idx: c_int) void {
         .@"struct" => {
             if (F == core_math.Vec2) {
                 setVec2(dst, L, value);
-            } else if (F == components.Name or F == components.InlineText) {
+            } else if (F == components.Name) {
                 // A name-like FIELD takes the string itself: `text = "Score"`.
                 if (lua.isString(L, value)) dst.set(lua.toString(L, value));
             } else if (F == ecs.Entity) {
@@ -240,13 +240,6 @@ pub const addable_components = [_]struct { name: []const u8, T: type }{
     .{ .name = "CollisionLayers", .T = components.CollisionLayers },
     .{ .name = "Name", .T = components.Name },
     .{ .name = "SoundEmitter2D", .T = components.SoundEmitter2D },
-    // M14: the UI widgets are plain data too. Adding one starts from the
-    // component defaults (a 100x30 top-left box), which `ui.*` then styles.
-    .{ .name = "UiCanvas", .T = components.UiCanvas },
-    .{ .name = "Label", .T = components.Label },
-    .{ .name = "UiButton", .T = components.UiButton },
-    .{ .name = "UiPanel", .T = components.UiPanel },
-    .{ .name = "UiProgressBar", .T = components.UiProgressBar },
     .{ .name = "Timer", .T = components.Timer },
     .{ .name = "Camera2D", .T = components.Camera2D },
     .{ .name = "Velocity", .T = components.Velocity },

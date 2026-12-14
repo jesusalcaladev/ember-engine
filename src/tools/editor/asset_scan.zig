@@ -71,10 +71,11 @@ pub fn projectRoot() []const u8 {
     return "";
 }
 
-/// A name the editor can OPEN in one of its views: a Lua behaviour script or
-/// a `.zson` document (a scene, or a prefab when it lives in `prefabs/`).
+/// A name the editor can OPEN in one of its views: a Lua behaviour script,
+/// a `.zson` document (a scene, or a prefab when it lives in `prefabs/`), or
+/// an `.ember` resource (opened as text in the script workspace, F8).
 pub fn isAssetName(name: []const u8) bool {
-    return std.mem.endsWith(u8, name, ".lua") or std.mem.endsWith(u8, name, ".zson");
+    return std.mem.endsWith(u8, name, ".lua") or std.mem.endsWith(u8, name, ".zson") or std.mem.endsWith(u8, name, ".ember");
 }
 
 /// A name the browser LISTS: any regular file that is not hidden (a dotfile
@@ -465,6 +466,7 @@ test "a manifest path stays inside the project root" {
 
 test "only scripts and zson documents are openable, but every file is listable" {
     try testing.expect(isAssetName("player.lua"));
+    try testing.expect(isAssetName("data/animals/fox.ember"));
     try testing.expect(isAssetName("game.zson"));
     try testing.expect(!isAssetName("player.lua.bak"));
     try testing.expect(!isAssetName("check-icons.sh"));

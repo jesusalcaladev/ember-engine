@@ -35,8 +35,16 @@ pub fn Query(comptime WorldT: type, comptime with: anytype, comptime without: an
         /// Masks are comptime constants per call site.
         required: Mask = maskOfTypes(with),
         excluded: Mask = maskOfTypes(without),
-        /// Next archetype to consider.
+        /// Next archetype to consider (scan fallback only; see `cached`).
         arch_index: usize = 0,
+        /// The world's resolved archetype list for this query's masks, valid
+        /// only at `cached_gen`. Resolved lazily on the first `nextBatch`:
+        /// a generation move (an archetype was created) re-resolves. `null`
+        /// means the world could not build it (locked frame, first sight) and
+        /// this query scans archetypes the original way until the world can.
+        cached: ?[]const u32 = null,
+        cached_gen: u32 = 0,
+        cache_pos: usize = 0,
         current: ?*Archetype = null,
         row: usize = 0,
         /// Column index of each requested type inside `current`.
@@ -87,7 +95,37 @@ pub fn Query(comptime WorldT: type, comptime with: anytype, comptime without: an
         };
 
         /// Advances to the next matching archetype, or `null` at the end.
+        ///
+        /// Resolution order: the world's per-generation cache first (one
+        /// list walk, no mask tests), and a straight archetype scan only
+        /// while the cache cannot be built (a locked frame seeing this query
+        /// for the first time — `World.queryMatches` owns that policy, this
+        /// struct only consumes its answer).
         pub fn nextBatch(self: *Self) ?Batch {
+            if (self.cached == null or self.cached_gen != self.world.archetype_generation) {
+                self.cached = self.world.queryMatches(self.required, self.excluded);
+                self.cached_gen = self.world.archetype_generation;
+                self.cache_pos = 0;
+            }
+            if (self.cached) |list| {
+                // The list was filtered for this exact generation and these
+                // exact masks when it was built, so every entry matches by
+                // construction — no per-archetype mask test on this path.
+                while (self.cache_pos < list.len) {
+                    const arch = &self.world.archetypes.items[list[self.cache_pos]];
+                    self.cache_pos += 1;
+                    self.current = arch;
+                    self.row = 0;
+                    inline for (with, 0..) |T, k| {
+                        // Required components are present by construction.
+                        const col = arch.findColumn(comptime components.componentId(T)).?;
+                        self.cols[k] = @intCast(col);
+                    }
+                    return .{ .arch = arch, .cols = self.cols };
+                }
+                self.current = null;
+                return null;
+            }
             const arches = self.world.archetypes.items;
             while (self.arch_index < arches.len) {
                 const arch = &arches[self.arch_index];

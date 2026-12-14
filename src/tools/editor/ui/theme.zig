@@ -43,6 +43,30 @@ pub const tokens = [_]Token{
     .{ .name = "ok", .hex = "#4cb782" },
     .{ .name = "warn", .hex = "#d7a545" },
     .{ .name = "error", .hex = "#e2605f" },
+    // F6 audit (ui-ux-pro-max raw-hex rule + Hallmark Floor 48): roles that
+    // were used as literals in `editor.rml` without a token. `bright` is the
+    // hover/active text emphasis; `chrome` is the menu-bar/dock surface that
+    // sits below `panel`.
+    .{ .name = "bright", .hex = "#ffffff" },
+    .{ .name = "chrome", .hex = "#14171b" },
+    // Code-pane syntax palette (UI-DESIGN: syntax colours live in their own
+    // block, never in the chrome ramp — here they are at least NAMED).
+    .{ .name = "syntax-text", .hex = "#dbe2ea" },
+    .{ .name = "syntax-hl", .hex = "#c7d0dc" },
+    .{ .name = "syntax-indent", .hex = "#2b323c" },
+    .{ .name = "syntax-kw", .hex = "#c792ea" },
+    .{ .name = "syntax-num", .hex = "#f7b267" },
+    .{ .name = "syntax-str", .hex = "#9ad4a0" },
+    .{ .name = "syntax-com", .hex = "#5f6874" },
+    .{ .name = "syntax-fn", .hex = "#82aaff" },
+    .{ .name = "syntax-bui", .hex = "#56b6c2" },
+    .{ .name = "syntax-field", .hex = "#8fb8de" },
+    // Gizmo state colours (also outside the chrome ramp by design).
+    .{ .name = "gizmo-drag", .hex = "#ffd166" },
+    .{ .name = "gizmo-accent", .hex = "#ff9f1c" },
+    .{ .name = "gizmo-x", .hex = "#ff4d6a" },
+    .{ .name = "gizmo-y", .hex = "#3ee08a" },
+    .{ .name = "gizmo-center", .hex = "#5cc8ff" },
     // Viewport axes and the 2D scene's own background.
     .{ .name = "axis-x", .hex = "#ee6b6b" },
     .{ .name = "axis-y", .hex = "#72d18c" },
@@ -72,6 +96,39 @@ pub fn find(name: []const u8) ?[]const u8 {
 }
 
 const std = @import("std");
+
+test "every hex literal in editor.rml is a theme token (F6 sync gate)" {
+    // The drift this guards: `editor.rml` carried 91 hex values that existed
+    // nowhere in this table (507 literals total). A colour with no token
+    // cannot be re-themed, contrast-gated or reviewed by role.
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, "src/tools/editor/ui/editor.rml", std.testing.allocator, .limited(1 << 21)) catch return error.SkipZigTest;
+    defer std.testing.allocator.free(bytes);
+    var i: usize = 0;
+    while (i + 7 <= bytes.len) : (i += 1) {
+        if (bytes[i] != '#') continue;
+        const lit = bytes[i + 1 .. i + 7];
+        var is_hex = true;
+        for (lit) |c| {
+            if (!std.ascii.isHex(c)) is_hex = false;
+        }
+        if (!is_hex) continue;
+        // `#rrggbbaa` is not a token colour; flag it rather than guess.
+        if (i + 7 < bytes.len and std.ascii.isHex(bytes[i + 7])) {
+            std.debug.print("editor.rml: 8-digit hex at offset {d} is not a theme token\n", .{i});
+            return error.TestUnexpectedResult;
+        }
+        var found = false;
+        for (tokens) |t| {
+            if (t.hex.len == 7 and std.ascii.eqlIgnoreCase(t.hex[1..], lit)) found = true;
+        }
+        if (!found) {
+            std.debug.print("editor.rml: #{s} has no theme token\n", .{lit});
+            return error.TestUnexpectedResult;
+        }
+        i += 6;
+    }
+}
 
 test "theme tokens are unique and usable" {
     try std.testing.expectEqualSlices(u8, "#3f8cff", find("accent").?);

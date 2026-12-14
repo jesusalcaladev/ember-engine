@@ -197,6 +197,17 @@ pub const RequestAdapterOptions = extern struct {
     compatibleSurface: ?WGPUSurface = null,
 };
 
+pub const AdapterInfo = extern struct {
+    nextInChain: ?*ChainedStruct = null,
+    vendorID: u32 = 0,
+    deviceID: u32 = 0,
+    name: [256]u8 = @splat(0),
+    adapterType: c_uint = 0,
+    backendType: c_uint = 0,
+    compatibilityMode: Bool = 0,
+    description: [256]u8 = @splat(0),
+};
+
 pub const RequestAdapterCallback = ?*const fn (
     status: c_uint,
     adapter: ?WGPUAdapter,
@@ -708,6 +719,7 @@ pub const BufferMapCallbackInfo = extern struct {
 pub extern fn wgpuCreateInstance(descriptor: ?*const InstanceDescriptor) ?WGPUInstance;
 pub extern fn wgpuInstanceCreateSurface(instance: WGPUInstance, descriptor: *const SurfaceDescriptor) ?WGPUSurface;
 pub extern fn wgpuInstanceRequestAdapter(instance: WGPUInstance, options: ?*const RequestAdapterOptions, callbackInfo: RequestAdapterCallbackInfo) Future;
+pub extern fn wgpuAdapterGetInfo(adapter: WGPUAdapter, info: *AdapterInfo) void;
 pub extern fn wgpuInstanceWaitAny(instance: WGPUInstance, futureCount: usize, futures: ?[*]FutureWaitInfo, timeoutNS: u64) c_uint;
 pub extern fn wgpuInstanceRelease(instance: WGPUInstance) void;
 

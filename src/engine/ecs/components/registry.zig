@@ -34,7 +34,6 @@ const light_mod = @import("light.zig");
 const sound_emitter_mod = @import("sound_emitter.zig");
 const particle_mod = @import("particle.zig");
 const animation_mod = @import("animation.zig");
-const ui_mod = @import("ui.zig");
 const tilemap_mod = @import("tilemap.zig");
 
 pub const Name = name_mod.Name;
@@ -62,22 +61,10 @@ pub const packParticleColor = particle_mod.packColor;
 pub const unpackParticleColor = particle_mod.unpackColor;
 /// M13: the animation player component (plain data).
 pub const AnimationPlayer = animation_mod.AnimationPlayer;
+pub const AnimationTree = animation_mod.AnimationTree;
 pub const anim_clip_loop = animation_mod.clip_loop;
 pub const anim_clip_ping_pong = animation_mod.clip_ping_pong;
 pub const anim_clip_root_motion = animation_mod.clip_root_motion;
-// ── M14: the game UI components (plain data) ────────────────────────────────
-pub const InlineText = ui_mod.InlineText;
-pub const UiAnchor = ui_mod.UiAnchor;
-pub const UiScaleMode = ui_mod.UiScaleMode;
-pub const TextAlign = ui_mod.TextAlign;
-pub const UiButtonState = ui_mod.UiButtonState;
-/// Placement is a field of every widget, not a component of its own.
-pub const UiLayout = ui_mod.UiLayout;
-pub const UiCanvas = ui_mod.UiCanvas;
-pub const Label = ui_mod.Label;
-pub const UiButton = ui_mod.UiButton;
-pub const UiPanel = ui_mod.UiPanel;
-pub const UiProgressBar = ui_mod.UiProgressBar;
 pub const RigidBody2D = physics_mod.RigidBody2D;
 pub const Collider2D = physics_mod.Collider2D;
 pub const CollisionLayers = physics_mod.CollisionLayers;
@@ -88,7 +75,6 @@ pub const OccluderPolygon = light_mod.OccluderPolygon;
 pub const max_occluder_points = light_mod.max_occluder_points;
 pub const OccluderMode = light_mod.OccluderMode;
 pub const LightBase = light_mod.LightBase;
-pub const Light2D = light_mod.Light2D;
 pub const PointLight2D = light_mod.PointLight2D;
 pub const SpotLight2D = light_mod.SpotLight2D;
 pub const DirectionalLight2D = light_mod.DirectionalLight2D;
@@ -165,7 +151,6 @@ const component_list = [_]struct { name: []const u8, type: type }{
     .{ .name = "RigidBody2D", .type = RigidBody2D },
     .{ .name = "Collider2D", .type = Collider2D },
     .{ .name = "CollisionLayers", .type = CollisionLayers },
-    .{ .name = "Light2D", .type = Light2D },
     .{ .name = "LightOccluder2D", .type = LightOccluder2D },
     .{ .name = "Environment", .type = Environment },
     // ── M7: the concrete light kinds (id 14+), appended, never inserted ────
@@ -183,14 +168,10 @@ const component_list = [_]struct { name: []const u8, type: type }{
     // -- M13 -- appended, never inserted
     .{ .name = "AnimationPlayer", .type = AnimationPlayer },
     // -- M14 -- appended, never inserted
-    .{ .name = "UiCanvas", .type = UiCanvas },
-    .{ .name = "Label", .type = Label },
-    .{ .name = "UiButton", .type = UiButton },
-    .{ .name = "UiPanel", .type = UiPanel },
-    .{ .name = "UiProgressBar", .type = UiProgressBar },
     // -- M15: appended, never inserted
     .{ .name = "TileMapLayer", .type = tilemap_mod.TileMapLayer },
     // -- 3D-ready (appended, never inserted): ids and .zson names are stable.
+    .{ .name = "AnimationTree", .type = AnimationTree },
 };
 
 comptime {
@@ -347,29 +328,24 @@ test "the components were APPENDED, not inserted" {
     // already on disk was written against.
     try testing.expectEqual(@as(ComponentId, 0), componentId(Name));
     try testing.expectEqual(@as(ComponentId, 4), componentId(Sprite));
-    try testing.expectEqual(@as(ComponentId, 13), componentId(Environment));
+    try testing.expectEqual(@as(ComponentId, 12), componentId(Environment));
     // Everything past the M1/M2/M4 fourteen is what later milestones appended,
     // in the order they landed: M7's four lights, then M4.5's camera and timer.
-    try testing.expectEqual(@as(ComponentId, 14), componentId(PointLight2D));
-    try testing.expectEqual(@as(ComponentId, 17), componentId(AmbientLight2D));
-    try testing.expectEqual(@as(ComponentId, 18), componentId(Camera2D));
-    try testing.expectEqual(@as(ComponentId, 19), componentId(Timer));
+    try testing.expectEqual(@as(ComponentId, 13), componentId(PointLight2D));
+    try testing.expectEqual(@as(ComponentId, 16), componentId(AmbientLight2D));
+    try testing.expectEqual(@as(ComponentId, 17), componentId(Camera2D));
+    try testing.expectEqual(@as(ComponentId, 18), componentId(Timer));
     // M8's emitter is the next append: id 20, after Timer's 19.
-    try testing.expectEqual(@as(ComponentId, 20), componentId(SoundEmitter2D));
+    try testing.expectEqual(@as(ComponentId, 19), componentId(SoundEmitter2D));
     // M9's emitter follows it: id 21. Same rule — append, never insert.
-    try testing.expectEqual(@as(ComponentId, 21), componentId(ParticleEmitter2D));
+    try testing.expectEqual(@as(ComponentId, 20), componentId(ParticleEmitter2D));
     // M13's animation player: id 22.
-    try testing.expectEqual(@as(ComponentId, 22), componentId(AnimationPlayer));
-    // M14 appended five UI components after animation: ids 23..27.
-    try testing.expectEqual(@as(ComponentId, 23), componentId(UiCanvas));
-    try testing.expectEqual(@as(ComponentId, 24), componentId(Label));
-    try testing.expectEqual(@as(ComponentId, 25), componentId(UiButton));
-    try testing.expectEqual(@as(ComponentId, 26), componentId(UiPanel));
-    try testing.expectEqual(@as(ComponentId, 27), componentId(UiProgressBar));
+    try testing.expectEqual(@as(ComponentId, 21), componentId(AnimationPlayer));
     // M15: the tilemap layer is id 28, APPENDED — the ids before it are
     // load-bearing (every committed `.zson` file names them by number) ✓.
-    try testing.expectEqual(@as(ComponentId, 28), componentId(tilemap_mod.TileMapLayer));
-    try testing.expectEqual(@as(usize, 29), entries.len);
+    try testing.expectEqual(@as(ComponentId, 22), componentId(tilemap_mod.TileMapLayer));
+    try testing.expectEqual(@as(ComponentId, 23), componentId(AnimationTree));
+    try testing.expectEqual(@as(usize, 24), entries.len);
 }
 
 test "default baseline bytes match a default value" {

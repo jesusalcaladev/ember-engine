@@ -64,6 +64,76 @@ pub fn main() !void {
     if (view.textWrites() != writes_before + 1) return error.ChangedWriteNotApplied;
     std.debug.print("idle-frame DOM rebuilds skipped: 2/2\n", .{});
 
+    // 1c. Blueprint workspace (F9): canvas elements exist in the real shell,
+    // node titles round-trip, wire geometry (width + rotate) is writable.
+    if (view.getText("bp_title") == null) return error.BlueprintMissing;
+    view.setText("bp_node_t_0", "EventBeginPlay");
+    const bp_node = view.getText("bp_node_t_0") orelse return error.BlueprintMissing;
+    if (!std.mem.eql(u8, bp_node, "EventBeginPlay")) return error.BlueprintBindingFailed;
+    view.setStyle("bp_wire_0", "width", "120px");
+    view.setStyle("bp_wire_0", "transform", "rotate(30.0deg)");
+    ember_rmlui_update(ctx, 0);
+    const bw = view.getStyle("bp_wire_0", "width") orelse return error.BlueprintStyleFailed;
+    if (!std.mem.eql(u8, bw, "120px")) return error.BlueprintStyleFailed;
+    const bt = view.getStyle("bp_wire_0", "transform") orelse return error.BlueprintStyleFailed;
+    std.debug.print("blueprint canvas: node '{s}' wire width {s} transform {s}\n", .{ bp_node, bw, bt });
+    // Dragged-node geometry: a positioned node has a real box to grab.
+    view.setVisible("bp_pane", true);
+    view.setVisible("bp_node_0", true);
+    view.setStyle("bp_node_0", "left", "40px");
+    view.setStyle("bp_node_0", "top", "60px");
+    ember_rmlui_update(ctx, 0);
+    const node_box = view.box("bp_node_0") orelse return error.BlueprintNoBox;
+    if (node_box.w <= 0 or node_box.h <= 0) return error.BlueprintNoBox;
+    std.debug.print("blueprint node box: {d:.0}x{d:.0}\n", .{ node_box.w, node_box.h });
+
+    // 1d. Shader workspace (F9): graph canvas elements in the real shell.
+    if (view.getText("sh_title") == null) return error.ShaderMissing;
+    view.setText("sh_node_t_0", "SpriteTex");
+    const sh_node = view.getText("sh_node_t_0") orelse return error.ShaderMissing;
+    if (!std.mem.eql(u8, sh_node, "SpriteTex")) return error.ShaderBindingFailed;
+    view.setStyle("sh_wire_0", "width", "140px");
+    ember_rmlui_update(ctx, 0);
+    const sw = view.getStyle("sh_wire_0", "width") orelse return error.ShaderStyleFailed;
+    if (!std.mem.eql(u8, sw, "140px")) return error.ShaderStyleFailed;
+    if (view.getStyle("sh_node_0", "left") == null and view.box("sh_node_0") == null) return error.ShaderStyleFailed;
+    std.debug.print("shader canvas: node '{s}' wire width {s}\n", .{ sh_node, sw });
+
+    // 1e. Buffer-backed code pane (F5): caret + selection overlays exist in
+    // the real shell and take positioned styles.
+    view.setStyle("code_caret", "left", "123px");
+    view.setStyle("code_caret", "top", "45px");
+    ember_rmlui_update(ctx, 0);
+    const caret_left = view.getStyle("code_caret", "left") orelse return error.CaretMissing;
+    if (!std.mem.eql(u8, caret_left, "123px")) return error.CaretStyleFailed;
+    if (view.getText("code_sel") == null) return error.CaretMissing;
+    std.debug.print("code caret overlay: left {s}\n", .{caret_left});
+
+    // 1f. VSCode refinements (F5): bracket highlight, extra carets, minimap.
+    if (view.getText("code_bracket") == null and view.getStyle("code_bracket", "left") == null) return error.BracketMissing;
+    view.setStyle("code_bracket", "left", "77px");
+    view.setStyle("code_caret_x_0", "top", "33px");
+    view.setStyle("mini_bar_0", "width", "20px");
+    ember_rmlui_update(ctx, 0);
+    const bl = view.getStyle("code_bracket", "left") orelse return error.BracketMissing;
+    if (!std.mem.eql(u8, bl, "77px")) return error.BracketStyleFailed;
+    const mw = view.getStyle("mini_bar_0", "width") orelse return error.MinimapMissing;
+    if (!std.mem.eql(u8, mw, "20px")) return error.MinimapStyleFailed;
+    std.debug.print("code refinements: bracket left {s}, minimap bar width {s}\n", .{ bl, mw });
+
+    // 1g. Graph editing (F9): palette buttons + link preview exist and take styles.
+    if (view.getText("bp_add_move") == null) return error.PaletteMissing;
+    if (view.getText("sh_add_mix") == null) return error.PaletteMissing;
+    view.setStyle("bp_link_preview", "width", "88px");
+    view.setStyle("sh_link_preview", "left", "12px");
+    ember_rmlui_update(ctx, 0);
+    const lw = view.getStyle("bp_link_preview", "width") orelse return error.PreviewMissing;
+    if (!std.mem.eql(u8, lw, "88px")) return error.PreviewStyleFailed;
+    std.debug.print("graph editing: palette ok, link preview width {s}\n", .{lw});
+    if (view.getStyle("code_sel_x_0", "left") == null and view.box("code_sel_x_0") == null) return error.SelXMissing;
+    if (view.getText("bp_add_tick") == null) return error.PaletteMissing;
+    std.debug.print("graph refinements: extra-selection and palette elements present\n", .{});
+
     // 2. RCSS properties are readable/writable through the typed facade. The
     // dock geometry controller depends on this being a real style write.
     view.setStyle("panel_hierarchy", "width", "300px");

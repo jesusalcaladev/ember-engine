@@ -40,6 +40,7 @@ const editor_state = @import("editor_state.zig");
 const script_contexts = @import("script_contexts.zig");
 const rmlui_ui = @import("rmlui_ui.zig");
 const ui_driver = @import("ui_driver.zig");
+const weave_layout = @import("weave_layout.zig");
 const asset_scan = @import("asset_scan.zig");
 const asset_actions = @import("asset_actions.zig");
 
@@ -674,7 +675,7 @@ fn flushScriptEdit(
     const n = @min(text.len, source.len - 1);
     @memcpy(source[0..n], text[0..n]);
     source[n] = 0;
-    buildCodeMarkup(text, markup);
+    code_pane.buildCodeMarkup(text, markup);
     cache[ui.selected_tile] = markup.*;
     sources[ui.selected_tile] = source.*;
     log.info("script saved from editor: {s} ({d} bytes)", .{ std.mem.span(path), n });
@@ -682,6 +683,391 @@ fn flushScriptEdit(
 
 /// Read every Lua asset once into the per-tile code caches, so clicking a
 /// file never does I/O in a frame. `source_alloc` owns the temporary file
+/// Loads + compiles the Blueprint workspace graph (F9). Runs at boot and
+/// from the preFrame drain (the Recompile button queues it there): file
+/// reads and the compiler allocate, so neither may happen in-frame.
+/// Fills the driver's fixed pools; the driver only draws them.
+/// Loads + compiles the Shader workspace graph (F9): same boot/drain
+/// discipline as `loadWeave`. The readout shows the generated
+/// `ember_fragment` source; assembly (prelude + accessors + wrapper) is
+/// validated here too so a graph that cannot assemble says so at load.
+fn loadShaderGraph(ui: *ui_driver.UiDriver, allocator: std.mem.Allocator) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    ui.sh_node_count = 0;
+    ui.sh_link_count = 0;
+    ui.sh_code_buf = @splat(0);
+    const wanted = std.mem.sliceTo(&ui.sh_path_buf, 0);
+    const path: []const u8 = if (wanted.len > 0) wanted else "samples/shader-blueprint-demo/shaders/graph.ember";
+    var buf: [256]u8 = undefined;
+    const loaded = blk: {
+        if (readFileAllocLocal(io, allocator, path)) |bytes| {
+            break :blk LoadedBytes{ .bytes = bytes, .path = path };
+        }
+        const root = asset_scan.projectRoot();
+        if (root.len > 0) {
+            const joined = std.fmt.bufPrint(&buf, "{s}/{s}", .{ root, path }) catch break :blk LoadedBytes{ .bytes = null, .path = path };
+            if (readFileAllocLocal(io, allocator, joined)) |bytes| {
+                break :blk LoadedBytes{ .bytes = bytes, .path = joined };
+            }
+        }
+        break :blk LoadedBytes{ .bytes = null, .path = path };
+    };
+    const status = &ui.sh_status_buf;
+    copySentinelMain(&ui.sh_path_buf, loaded.path);
+    const bytes = loaded.bytes orelse {
+        copySentinelMain(status, "no shader graph found");
+        return;
+    };
+    defer allocator.free(bytes);
+    var diag: assets.resource.Diag = .{};
+    var res = assets.resource.parse(allocator, bytes, &diag) catch {
+        var sbuf: [256:0]u8 = @splat(0);
+        const text = std.fmt.bufPrint(&sbuf, "parse error line {d}: {s}", .{ diag.line, diag.message() }) catch "parse error";
+        sbuf[text.len] = 0;
+        copySentinelMain(status, &sbuf);
+        return;
+    };
+    defer res.deinit(allocator);
+    if (!std.mem.eql(u8, res.type_name, "Shader")) {
+        copySentinelMain(status, "not a Shader resource");
+        return;
+    }
+    var nodes_in: [32]weave_layout.NodeIn = @splat(.{ .id = 0, .kind = "" });
+    var node_count: usize = 0;
+    if (res.field("nodes")) |nodes_v| {
+        if (nodes_v.* == .array) {
+            for (nodes_v.array) |*item| {
+                if (node_count >= nodes_in.len) break;
+                const table = item.asTable() orelse continue;
+                var node = weave_layout.NodeIn{ .id = 0, .kind = "" };
+                var node_label: []const u8 = "";
+                for (table.fields) |*tf| {
+                    if (std.mem.eql(u8, tf.name, "id") and tf.value == .integer) {
+                        node.id = @intCast(tf.value.integer);
+                    } else if (std.mem.eql(u8, tf.name, "kind") and tf.value == .string) {
+                        node.kind = tf.value.string;
+                    } else if (std.mem.eql(u8, tf.name, "label") and tf.value == .string) {
+                        node_label = tf.value.string;
+                    } else if (std.mem.eql(u8, tf.name, "x") and (tf.value == .float or tf.value == .integer)) {
+                        node.x = if (tf.value == .float) @floatCast(tf.value.float) else @floatFromInt(tf.value.integer);
+                        node.has_xy = true;
+                    } else if (std.mem.eql(u8, tf.name, "y") and (tf.value == .float or tf.value == .integer)) {
+                        node.y = if (tf.value == .float) @floatCast(tf.value.float) else @floatFromInt(tf.value.integer);
+                    }
+                }
+                if (node.id == 0) continue;
+                nodes_in[node_count] = node;
+                ui.sh_node_ids[node_count] = node.id;
+                copySentinelMain(&ui.sh_node_kind[node_count], node.kind);
+                if (node_label.len > 0) copySentinelMain(&ui.sh_node_label[node_count], node_label);
+                node_count += 1;
+            }
+        }
+    }
+    var links_in: [32]weave_layout.LinkIn = @splat(.{ .from_node = 0, .to_node = 0 });
+    var link_count: usize = 0;
+    if (res.field("links")) |links_v| {
+        if (links_v.* == .array) {
+            for (links_v.array) |*item| {
+                if (link_count >= links_in.len) break;
+                const table = item.asTable() orelse continue;
+                var from_node: u32 = 0;
+                var to_node: u32 = 0;
+                for (table.fields) |*tf| {
+                    if (std.mem.eql(u8, tf.name, "from_node") and tf.value == .integer) from_node = @intCast(tf.value.integer);
+                    if (std.mem.eql(u8, tf.name, "to_node") and tf.value == .integer) to_node = @intCast(tf.value.integer);
+                }
+                if (from_node == 0 or to_node == 0) continue;
+                links_in[link_count] = .{ .from_node = from_node, .to_node = to_node };
+                ui.sh_link_from[link_count] = from_node;
+                ui.sh_link_to[link_count] = to_node;
+                link_count += 1;
+            }
+        }
+    }
+    ui.sh_link_count = link_count;
+    ui.sh_node_count = weave_layout.layout(nodes_in[0..node_count], links_in[0..link_count], &ui.sh_placed);
+
+    var gdiag: engine.render.shader_graph.Diag = .{};
+    const fragment = engine.render.shader_graph.compileGraph(allocator, &res, &gdiag) catch {
+        var sbuf: [256:0]u8 = @splat(0);
+        const text = std.fmt.bufPrint(&sbuf, "Graph error at node {d}: {s}", .{ gdiag.node_id, gdiag.message() }) catch "Graph error";
+        sbuf[text.len] = 0;
+        copySentinelMain(status, &sbuf);
+        return;
+    };
+    defer allocator.free(fragment);
+    const cn = @min(fragment.len, ui.sh_code_buf.len - 1);
+    @memcpy(ui.sh_code_buf[0..cn], fragment[0..cn]);
+    ui.sh_code_buf[cn] = 0;
+
+    var schema = engine.render.shader_registry.parseSchema(allocator, &res) catch |err| {
+        copySentinelMain(status, @errorName(err));
+        return;
+    };
+    defer schema.deinit(allocator);
+    const assembled = engine.render.shader_registry.assemble(allocator, fragment, &schema) catch |err| {
+        copySentinelMain(status, @errorName(err));
+        return;
+    };
+    defer allocator.free(assembled);
+    var sbuf: [256:0]u8 = @splat(0);
+    const text = std.fmt.bufPrint(&sbuf, "Graph OK - {d} nodes, {d} links - assembled {d} bytes", .{ ui.sh_node_count, ui.sh_link_count, assembled.len }) catch "Graph OK";
+    sbuf[text.len] = 0;
+    copySentinelMain(status, &sbuf);
+}
+
+/// Writes one dragged node's position back into its `.ember` (F9).
+/// Runs in preFrame beside the reload drains: parse, mutate, encode, write.
+fn findNodeKind(res: *const assets.resource.Resource, node_id: u32) ?[]const u8 {
+    const nodes = res.field("nodes") orelse return null;
+    if (nodes.* != .array) return null;
+    for (nodes.array) |*item| {
+        const table = item.asTable() orelse continue;
+        var is_id = false;
+        var kind: ?[]const u8 = null;
+        for (table.fields) |*tf| {
+            if (std.mem.eql(u8, tf.name, "id") and tf.value == .integer and tf.value.integer == node_id) is_id = true;
+            if (std.mem.eql(u8, tf.name, "kind") and tf.value == .string) kind = tf.value.string;
+        }
+        if (is_id) return kind;
+    }
+    return null;
+}
+
+/// Applies one queued graph edit (F9) to its `.ember` and reloads the
+/// workspace pools from the written file, so the canvas always shows the
+/// file's truth after a structural change.
+fn applyGraphOp(ui: *ui_driver.UiDriver, is_blueprint: bool, allocator: std.mem.Allocator) void {
+    const op = if (is_blueprint) ui.bp_op else ui.sh_op;
+    const path_buf = if (is_blueprint) &ui.bp_path_buf else &ui.sh_path_buf;
+    const path = std.mem.sliceTo(path_buf, 0);
+    if (path.len == 0) return;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const bytes = readFileAllocLocal(io, allocator, path) orelse {
+        log.warn("graph op: {s} unreadable", .{path});
+        return;
+    };
+    defer allocator.free(bytes);
+    var diag: assets.resource.Diag = .{};
+    var res = assets.resource.parse(allocator, bytes, &diag) catch {
+        log.warn("graph op {s}: line {d}: {s}", .{ path, diag.line, diag.message() });
+        return;
+    };
+    defer res.deinit(allocator);
+    switch (op.kind) {
+        .add => {
+            const kind = std.mem.sliceTo(&op.node_kind, 0);
+            _ = assets.resource.addNode(allocator, &res, kind, op.x, op.y) catch {
+                log.warn("graph op: addNode failed ({s})", .{path});
+                return;
+            };
+            log.info("graph node {s} added to {s}", .{ kind, path });
+        },
+        .delete_node => {
+            const ok = assets.resource.deleteNode(allocator, &res, op.node_id) catch false;
+            if (!ok) log.warn("graph op: node {d} not found in {s}", .{ op.node_id, path });
+        },
+        .set_label => {
+            const label = std.mem.sliceTo(&op.label, 0);
+            const ok = assets.resource.setNodeLabel(allocator, &res, op.node_id, label) catch false;
+            if (!ok) log.warn("graph op: node {d} not found in {s}", .{ op.node_id, path });
+        },
+        .rewire => {
+            if (is_blueprint) {
+                assets.resource.addLink(allocator, &res, op.node_id, if (op.from_else) "else" else "then", op.to_id, "exec") catch {
+                    log.warn("graph op: rewire failed ({s})", .{path});
+                    return;
+                };
+            } else {
+                const target_kind = findNodeKind(&res, op.to_id) orelse {
+                    log.warn("graph op: target node {d} has no kind", .{op.to_id});
+                    return;
+                };
+                const port = assets.resource.firstFreeInputPort(&res, target_kind, op.to_id) orelse {
+                    log.warn("graph op: node {d} ({s}) has no free input", .{ op.to_id, target_kind });
+                    return;
+                };
+                assets.resource.addLink(allocator, &res, op.node_id, null, op.to_id, port) catch {
+                    log.warn("graph op: rewire failed ({s})", .{path});
+                    return;
+                };
+            }
+            log.info("graph rewired in {s}: {d} -> {d}", .{ path, op.node_id, op.to_id });
+        },
+    }
+    const encoded = assets.resource.encode(allocator, &res) catch return;
+    defer allocator.free(encoded);
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = encoded }) catch |err| {
+        log.warn("graph op {s}: {s}", .{ path, @errorName(err) });
+        return;
+    };
+    if (is_blueprint) {
+        loadWeave(ui, allocator);
+    } else {
+        loadShaderGraph(ui, allocator);
+    }
+}
+
+fn persistGraphNode(ui: *ui_driver.UiDriver, is_blueprint: bool, allocator: std.mem.Allocator) void {
+    const drag = if (is_blueprint) &ui.bp_drag else &ui.sh_drag;
+    const path_buf = if (is_blueprint) &ui.bp_path_buf else &ui.sh_path_buf;
+    const path = std.mem.sliceTo(path_buf, 0);
+    if (path.len == 0) return;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const bytes = readFileAllocLocal(io, allocator, path) orelse {
+        log.warn("graph persist: {s} unreadable", .{path});
+        return;
+    };
+    defer allocator.free(bytes);
+    var diag: assets.resource.Diag = .{};
+    var res = assets.resource.parse(allocator, bytes, &diag) catch {
+        log.warn("graph persist {s}: line {d}: {s}", .{ path, diag.line, diag.message() });
+        return;
+    };
+    defer res.deinit(allocator);
+    const ok = assets.resource.setNodePosition(allocator, &res, drag.persist_id, drag.persist_x, drag.persist_y) catch false;
+    if (!ok) {
+        log.warn("graph persist: node {d} not found in {s}", .{ drag.persist_id, path });
+        return;
+    }
+    const encoded = assets.resource.encode(allocator, &res) catch return;
+    defer allocator.free(encoded);
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = encoded }) catch |err| {
+        log.warn("graph persist {s}: {s}", .{ path, @errorName(err) });
+        return;
+    };
+    log.info("graph node {d} moved in {s} ({d:.0}, {d:.0})", .{ drag.persist_id, path, drag.persist_x, drag.persist_y });
+}
+
+fn loadWeave(ui: *ui_driver.UiDriver, allocator: std.mem.Allocator) void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    ui.bp_node_count = 0;
+    ui.bp_link_count = 0;
+    ui.bp_code_buf = @splat(0);
+    const wanted = std.mem.sliceTo(&ui.bp_path_buf, 0);
+    const path: []const u8 = if (wanted.len > 0) wanted else "samples/shader-blueprint-demo/blueprints/patrol.ember";
+    var buf: [256]u8 = undefined;
+    const full_path = blk: {
+        if (readFileAllocLocal(io, allocator, path)) |bytes| {
+            break :blk LoadedBytes{ .bytes = bytes, .path = path };
+        }
+        const root = asset_scan.projectRoot();
+        if (root.len > 0) {
+            const joined = std.fmt.bufPrint(&buf, "{s}/{s}", .{ root, path }) catch break :blk LoadedBytes{ .bytes = null, .path = path };
+            if (readFileAllocLocal(io, allocator, joined)) |bytes| {
+                break :blk LoadedBytes{ .bytes = bytes, .path = joined };
+            }
+        }
+        break :blk LoadedBytes{ .bytes = null, .path = path };
+    };
+    const status = &ui.bp_status_buf;
+    const title = &ui.bp_path_buf;
+    copySentinelMain(title, full_path.path);
+    const bytes = full_path.bytes orelse {
+        copySentinelMain(status, "no blueprint file found (open the Blueprint tab in a project with blueprints/)");
+        return;
+    };
+    defer allocator.free(bytes);
+    var diag: assets.resource.Diag = .{};
+    var res = assets.resource.parse(allocator, bytes, &diag) catch {
+        var sbuf: [256:0]u8 = @splat(0);
+        const text = std.fmt.bufPrint(&sbuf, "parse error line {d}: {s}", .{ diag.line, diag.message() }) catch "parse error";
+        sbuf[text.len] = 0;
+        copySentinelMain(status, &sbuf);
+        return;
+    };
+    defer res.deinit(allocator);
+    if (!std.mem.eql(u8, res.type_name, "Blueprint")) {
+        copySentinelMain(status, "not a Blueprint resource");
+        return;
+    }
+    var nodes_in: [32]weave_layout.NodeIn = @splat(.{ .id = 0, .kind = "" });
+    var node_count: usize = 0;
+    if (res.field("nodes")) |nodes_v| {
+        if (nodes_v.* == .array) {
+            for (nodes_v.array) |*item| {
+                if (node_count >= nodes_in.len) break;
+                const table = item.asTable() orelse continue;
+                var node = weave_layout.NodeIn{ .id = 0, .kind = "" };
+                var node_label: []const u8 = "";
+                for (table.fields) |*tf| {
+                    if (std.mem.eql(u8, tf.name, "id") and tf.value == .integer) {
+                        node.id = @intCast(tf.value.integer);
+                    } else if (std.mem.eql(u8, tf.name, "label") and tf.value == .string) {
+                        node_label = tf.value.string;
+                    } else if (std.mem.eql(u8, tf.name, "kind") and tf.value == .string) {
+                        node.kind = tf.value.string;
+                    } else if (std.mem.eql(u8, tf.name, "x") and (tf.value == .float or tf.value == .integer)) {
+                        node.x = if (tf.value == .float) @floatCast(tf.value.float) else @floatFromInt(tf.value.integer);
+                        node.has_xy = true;
+                    } else if (std.mem.eql(u8, tf.name, "y") and (tf.value == .float or tf.value == .integer)) {
+                        node.y = if (tf.value == .float) @floatCast(tf.value.float) else @floatFromInt(tf.value.integer);
+                    }
+                }
+                if (node.id == 0) continue;
+                nodes_in[node_count] = node;
+                ui.bp_node_ids[node_count] = node.id;
+                copySentinelMain(&ui.bp_node_kind[node_count], node.kind);
+                if (node_label.len > 0) copySentinelMain(&ui.bp_node_label[node_count], node_label);
+                node_count += 1;
+            }
+        }
+    }
+    var links_in: [32]weave_layout.LinkIn = @splat(.{ .from_node = 0, .to_node = 0 });
+    var link_count: usize = 0;
+    if (res.field("links")) |links_v| {
+        if (links_v.* == .array) {
+            for (links_v.array) |*item| {
+                if (link_count >= links_in.len) break;
+                const table = item.asTable() orelse continue;
+                var from_node: u32 = 0;
+                var to_node: u32 = 0;
+                for (table.fields) |*tf| {
+                    if (std.mem.eql(u8, tf.name, "from_node") and tf.value == .integer) from_node = @intCast(tf.value.integer);
+                    if (std.mem.eql(u8, tf.name, "to_node") and tf.value == .integer) to_node = @intCast(tf.value.integer);
+                }
+                if (from_node == 0 or to_node == 0) continue;
+                links_in[link_count] = .{ .from_node = from_node, .to_node = to_node };
+                ui.bp_link_from[link_count] = from_node;
+                ui.bp_link_to[link_count] = to_node;
+                link_count += 1;
+            }
+        }
+    }
+    ui.bp_link_count = link_count;
+    ui.bp_node_count = weave_layout.layout(nodes_in[0..node_count], links_in[0..link_count], &ui.bp_placed);
+
+    var cdiag: script.weave.Diag = .{};
+    if (script.weave.compile(allocator, &res, &cdiag)) |generated| {
+        defer allocator.free(generated);
+        const n = @min(generated.len, ui.bp_code_buf.len - 1);
+        @memcpy(ui.bp_code_buf[0..n], generated[0..n]);
+        ui.bp_code_buf[n] = 0;
+        var sbuf: [256:0]u8 = @splat(0);
+        const text = std.fmt.bufPrint(&sbuf, "Compiled OK - {d} nodes, {d} links", .{ ui.bp_node_count, ui.bp_link_count }) catch "Compiled OK";
+        sbuf[text.len] = 0;
+        copySentinelMain(status, &sbuf);
+    } else |_| {
+        var sbuf: [256:0]u8 = @splat(0);
+        const text = std.fmt.bufPrint(&sbuf, "Compile error at node {d}: {s}", .{ cdiag.node_id, cdiag.message() }) catch "Compile error";
+        sbuf[text.len] = 0;
+        copySentinelMain(status, &sbuf);
+    }
+}
+
+const LoadedBytes = struct { bytes: ?[]u8, path: []const u8 };
+
+fn readFileAllocLocal(io: std.Io, allocator: std.mem.Allocator, path: []const u8) ?[]u8 {
+    return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(4 << 20)) catch null;
+}
+
+fn copySentinelMain(dst: []u8, src: []const u8) void {
+    const n = @min(src.len, dst.len - 1);
+    @memcpy(dst[0..n], src[0..n]);
+    dst[n] = 0;
+}
+
 /// reads (they are freed immediately); the caches are the editor's.
 fn seedCodeCaches(
     io: std.Io,
@@ -694,13 +1080,13 @@ fn seedCodeCaches(
         code_cache[slot] = @splat(0);
         code_sources[slot] = @splat(0);
         const name = std.mem.span(@as([*:0]const u8, @ptrCast(&entry)));
-        if (!std.mem.endsWith(u8, name, ".lua")) continue;
+        if (!std.mem.endsWith(u8, name, ".lua") and !std.mem.endsWith(u8, name, ".ember")) continue;
         const source = std.Io.Dir.cwd().readFileAlloc(io, name, source_alloc, .limited(8192)) catch continue;
         defer source_alloc.free(source);
         const n = @min(source.len, code_sources[slot].len - 1);
         @memcpy(code_sources[slot][0..n], source[0..n]);
         code_sources[slot][n] = 0;
-        buildCodeMarkup(source, &code_cache[slot]);
+        code_pane.buildCodeMarkup(source, &code_cache[slot]);
     }
 }
 
@@ -738,13 +1124,13 @@ fn installAsset(
         .{};
     code_cache[slot] = @splat(0);
     code_sources[slot] = @splat(0);
-    if (std.mem.endsWith(u8, dest, ".lua")) {
+    if (std.mem.endsWith(u8, dest, ".lua") or std.mem.endsWith(u8, dest, ".ember")) {
         if (std.Io.Dir.cwd().readFileAlloc(io, dest, std.heap.page_allocator, .limited(8192)) catch null) |source| {
             defer std.heap.page_allocator.free(source);
             const cn = @min(source.len, code_sources[slot].len - 1);
             @memcpy(code_sources[slot][0..cn], source[0..cn]);
             code_sources[slot][cn] = 0;
-            buildCodeMarkup(source, &code_cache[slot]);
+            code_pane.buildCodeMarkup(source, &code_cache[slot]);
         }
     }
     return slot;
@@ -1282,270 +1668,8 @@ fn uiProbe(ed: *editor_state.Editor, view: rmlui_ui.DocumentView, ui: *ui_driver
     ed.requestSaveLayout();
 }
 
-const code_keywords = [_][]const u8{ "local", "function", "if", "then", "else", "elseif", "end", "return", "for", "in", "while", "do", "not", "and", "or", "true", "false", "nil", "self", "break", "repeat", "until", "goto" };
-const code_builtins = [_][]const u8{ "print", "pairs", "ipairs", "next", "type", "tostring", "tonumber", "require", "error", "assert", "pcall", "xpcall", "select", "rawget", "rawset", "rawequal", "setmetatable", "getmetatable", "unpack", "math", "string", "table", "os", "io", "coroutine", "debug", "ember" };
-
-fn inWordList(word: []const u8, list: []const []const u8) bool {
-    for (list) |entry| {
-        if (std.mem.eql(u8, word, entry)) return true;
-    }
-    return false;
-}
-
-/// Start of a Lua long bracket (`[[`, `[=[`) at `at`: the level of `=` signs
-/// and the index just past the opening bracket pair.
-const LongBracket = struct { level: usize, body: usize };
-fn longBracketStart(line: []const u8, at: usize) ?LongBracket {
-    if (at >= line.len or line[at] != '[') return null;
-    var p = at + 1;
-    var level: usize = 0;
-    while (p < line.len and line[p] == '=') : (p += 1) level += 1;
-    if (p >= line.len or line[p] != '[') return null;
-    return .{ .level = level, .body = p + 1 };
-}
-
 /// Index just past the matching `]]`/`]=]` for `level`, or null when the token
 /// runs past this line (the caller keeps the state for the following lines).
-fn longBracketEnd(line: []const u8, from: usize, level: usize) ?usize {
-    var p = from;
-    while (std.mem.indexOfScalarPos(u8, line, p, ']')) |q| {
-        var k = q + 1;
-        var n: usize = 0;
-        while (k < line.len and line[k] == '=') : (k += 1) n += 1;
-        if (n == level and k < line.len and line[k] == ']') return k + 1;
-        p = q + 1;
-    }
-    return null;
-}
-
-/// Build a real code view: line numbers plus a deterministic Lua lexer for
-/// keywords, builtins, calls, table fields, numbers, strings, comments and
-/// long brackets. All output is escaped RML, so a script can never break the
-/// editor document. The markup is built ONCE at load, never in the frame; the
-/// source is kept beside it for the outline.
-fn buildCodeMarkup(source: []const u8, out: *[16384:0]u8) void {
-    const LongKind = enum { none, comment, string };
-    var long_kind: LongKind = .none;
-    var long_level: usize = 0;
-    var pos: usize = 0;
-    var line_no: usize = 1;
-    var line_start: usize = 0;
-    var i: usize = 0;
-    while (i <= source.len) {
-        if (i != source.len and source[i] != '\n') {
-            i += 1;
-            continue;
-        }
-        const raw_line = source[line_start..i];
-        // The pane clips horizontally; a very long line would cost more markup
-        // than the fixed buffer can hold, so keep a generous hard cap.
-        const line = raw_line[0..@min(raw_line.len, 100)];
-        if (pos + 200 >= out.len) break;
-        const head = std.fmt.bufPrint(out[pos .. pos + 96], "<div class=\"code-line\"><span class=\"ln\">{d: >3}</span><span class=\"code\">", .{line_no}) catch break;
-        pos += head.len;
-        // Leading whitespace becomes indent guides: one dim box-drawing stem
-        // and a space per level of two columns. The stem occupies the same
-        // monospace cell a space would, so the code keeps its exact column
-        // while the nesting lines read as a ladder instead of empty air.
-        var pad_end: usize = 0;
-        var pad_cols: usize = 0;
-        while (pad_end < line.len) {
-            if (line[pad_end] == ' ') {
-                pad_end += 1;
-                pad_cols += 1;
-            } else if (line[pad_end] == '\t') {
-                pad_end += 1;
-                pad_cols += 2;
-            } else break;
-        }
-        const levels = pad_cols / 2;
-        // A blank line keeps no ladder: guides belong to the code under them.
-        const has_code = pad_end < line.len;
-        if (levels != 0 and has_code) {
-            pos += emitRaw("<span class=\"ind\">", out, pos);
-            var level: usize = 0;
-            while (level < levels) : (level += 1) pos += emitRaw("\u{2502} ", out, pos);
-            pos += emitRaw("</span>", out, pos);
-        }
-        // An odd number of columns (one stray space) stays literal.
-        if (pad_cols % 2 == 1 and has_code) pos += emitRaw(" ", out, pos);
-        var j: usize = pad_end;
-        // A long comment/string opened on a previous line keeps its colour.
-        var finished = false;
-        if (long_kind != .none) {
-            const open: []const u8 = if (long_kind == .comment) "<span class=\"com\">" else "<span class=\"str\">";
-            const close_at = longBracketEnd(line, pad_end, long_level);
-            const upto = close_at orelse line.len;
-            pos += emitRaw(open, out, pos);
-            pos += emitEscaped(line[pad_end..upto], out, pos);
-            pos += emitRaw("</span>", out, pos);
-            if (close_at) |end| {
-                long_kind = .none;
-                j = end;
-            } else {
-                finished = true;
-            }
-        }
-        var prev_punct: u8 = 0;
-        while (!finished and j < line.len and pos + 96 < out.len) {
-            const ch = line[j];
-            if (ch == '-' and j + 1 < line.len and line[j + 1] == '-') {
-                // `--[[ ... ]]` comments can span lines; `-- text` cannot.
-                if (longBracketStart(line, j + 2)) |lb| {
-                    const close_at = longBracketEnd(line, lb.body, lb.level);
-                    const upto = close_at orelse line.len;
-                    pos += emitRaw("<span class=\"com\">", out, pos);
-                    pos += emitEscaped(line[j..upto], out, pos);
-                    pos += emitRaw("</span>", out, pos);
-                    if (close_at) |end| {
-                        j = end;
-                        prev_punct = 0;
-                        continue;
-                    }
-                    long_kind = .comment;
-                    long_level = lb.level;
-                    finished = true;
-                    break;
-                }
-                pos += emitRaw("<span class=\"com\">", out, pos);
-                pos += emitEscaped(line[j..], out, pos);
-                pos += emitRaw("</span>", out, pos);
-                j = line.len;
-                break;
-            }
-            if (ch == '"' or ch == '\'') {
-                const quote = ch;
-                const start = j;
-                j += 1;
-                while (j < line.len and line[j] != quote) : (j += 1) {
-                    if (line[j] == '\\') j += 1;
-                }
-                if (j < line.len) j += 1;
-                pos += emitRaw("<span class=\"str\">", out, pos);
-                pos += emitEscaped(line[start..j], out, pos);
-                pos += emitRaw("</span>", out, pos);
-                prev_punct = 0;
-                continue;
-            }
-            if (ch == '[') {
-                if (longBracketStart(line, j)) |lb| {
-                    const close_at = longBracketEnd(line, lb.body, lb.level);
-                    const upto = close_at orelse line.len;
-                    pos += emitRaw("<span class=\"str\">", out, pos);
-                    pos += emitEscaped(line[j..upto], out, pos);
-                    pos += emitRaw("</span>", out, pos);
-                    if (close_at) |end| {
-                        j = end;
-                        prev_punct = 0;
-                        continue;
-                    }
-                    long_kind = .string;
-                    long_level = lb.level;
-                    finished = true;
-                    break;
-                }
-            }
-            if (std.ascii.isDigit(ch)) {
-                const start = j;
-                if (ch == '0' and j + 1 < line.len and (line[j + 1] == 'x' or line[j + 1] == 'X')) {
-                    j += 2;
-                    while (j < line.len and std.ascii.isHex(line[j])) j += 1;
-                } else {
-                    while (j < line.len and (std.ascii.isDigit(line[j]) or line[j] == '.')) j += 1;
-                }
-                pos += emitRaw("<span class=\"num\">", out, pos);
-                pos += emitEscaped(line[start..j], out, pos);
-                pos += emitRaw("</span>", out, pos);
-                prev_punct = 0;
-                continue;
-            }
-            if (std.ascii.isAlphabetic(ch) or ch == '_') {
-                const start = j;
-                while (j < line.len and (std.ascii.isAlphanumeric(line[j]) or line[j] == '_')) j += 1;
-                const word = line[start..j];
-                var k = j;
-                while (k < line.len and (line[k] == ' ' or line[k] == '\t')) k += 1;
-                const next_ch = if (k < line.len) line[k] else 0;
-                const keyword = inWordList(word, &code_keywords);
-                const field = !keyword and (prev_punct == '.' or prev_punct == ':');
-                const builtin = !keyword and !field and inWordList(word, &code_builtins);
-                const call = !keyword and !field and !builtin and next_ch == '(';
-                const open: []const u8 = if (keyword)
-                    "<span class=\"kw\">"
-                else if (field)
-                    "<span class=\"field\">"
-                else if (builtin)
-                    "<span class=\"bui\">"
-                else if (call)
-                    "<span class=\"fn\">"
-                else
-                    "";
-                if (open.len != 0) pos += emitRaw(open, out, pos);
-                pos += emitEscaped(word, out, pos);
-                if (open.len != 0) pos += emitRaw("</span>", out, pos);
-                prev_punct = 0;
-                continue;
-            }
-            prev_punct = if (ch == '.' or ch == ':') ch else 0;
-            pos += emitEscaped(line[j .. j + 1], out, pos);
-            j += 1;
-        }
-        pos += emitRaw("</span></div>", out, pos);
-        line_no += 1;
-        line_start = @min(i + 1, source.len);
-        i += 1;
-    }
-    out[pos] = 0;
-}
-
-fn emitRaw(text: []const u8, out: *[16384:0]u8, pos: usize) usize {
-    if (pos + text.len >= out.len) return 0;
-    @memcpy(out[pos .. pos + text.len], text);
-    return text.len;
-}
-
-fn emitEscaped(text: []const u8, out: *[16384:0]u8, pos: usize) usize {
-    var n: usize = 0;
-    for (text) |ch| {
-        if (n + 8 >= out.len - pos) break;
-        switch (ch) {
-            '<' => {
-                @memcpy(out[pos + n ..][0..4], "&lt;");
-                n += 4;
-            },
-            '>' => {
-                @memcpy(out[pos + n ..][0..4], "&gt;");
-                n += 4;
-            },
-            '&' => {
-                @memcpy(out[pos + n ..][0..5], "&amp;");
-                n += 5;
-            },
-            else => {
-                out[pos + n] = ch;
-                n += 1;
-            },
-        }
-    }
-    return n;
-}
-
-/// The editor's fallback input map, used until a project.config supplies one.
-/// Play mode runs the same behaviors as the runtime, so the same actions must
-/// be driven here — otherwise "it works in the game but not in the editor" is
-/// the first thing a designer reports.
-const editor_builtin_bindings = [_]project.runtime.ResolvedBinding{
-    .{ .action = "move_left", .keys = &.{ 'A', 263 } },
-    .{ .action = "move_right", .keys = &.{ 'D', 262 } },
-    .{ .action = "jump", .keys = &.{32} },
-};
-
-/// Unity-style tool shortcuts. They are gated on the scene workspace, on an
-/// un-captured keyboard and on Play being stopped: the same W/A/S/D keys are
-/// game input while the world runs, and a designer typing in a script must not
-/// switch gizmos mid-word.
-/// Script shortcuts must work even while a text field owns the keyboard —
-/// Ctrl+S inside the code editor is exactly that case.
 fn applyScriptShortcuts(ed: *editor_state.Editor, input: *const platform.Input, ui: *ui_driver.UiDriver) void {
     const g = platform.glfw;
     // The import picker is modal: no editor shortcut fires behind it.
@@ -1731,6 +1855,16 @@ fn applyGameplayConfig(
         bindings.* = .{ .bindings = &editor_builtin_bindings };
     }
 }
+
+/// The editor's fallback input map, used until a project.config supplies one.
+/// Play mode runs the same behaviors as the runtime, so the same actions must
+/// be driven here — otherwise "it works in the game but not in the editor" is
+/// the first thing a designer reports.
+const editor_builtin_bindings = [_]project.runtime.ResolvedBinding{
+    .{ .action = "move_left", .keys = &.{ 'A', 263 } },
+    .{ .action = "move_right", .keys = &.{ 'D', 262 } },
+    .{ .action = "jump", .keys = &.{32} },
+};
 
 /// The editor has no ECS signal bus yet, but sound events should not vanish:
 /// they go to the console, which is where a designer looks when a cue does not
@@ -1997,6 +2131,7 @@ pub fn main(init: std.process.Init) !void {
     try platform.init();
     errdefer platform.deinit();
     window = try platform.Window.create(.{
+        .gl_context = true,
         .title = "ember editor",
         .width = 1280,
         .height = 800,
@@ -2198,6 +2333,11 @@ pub fn main(init: std.process.Init) !void {
     // RmlLua is attached to this VM before sandboxing; close RmlUI first.
     defer ember_rmlui_shutdown();
     defer behaviors.deinit();
+    // Gameplay data (F8): .ember Data resources for `data.get` in Play.
+    var data_registry = script.data.Registry.init(boot_alloc, script.data.fsLoad, null);
+    defer data_registry.deinit();
+    script.data.install(&data_registry);
+    defer script.data.install(null);
     try behaviors.reserve(10_000);
     behaviors.lock();
     // The Play bridge: beginPlay calls `startAll` so actor `start`s run the
@@ -2304,6 +2444,20 @@ pub fn main(init: std.process.Init) !void {
     // ── Render systems ──────────────────────────────────────────────────────
     var r2d = render2d.Renderer2D.init(boot_alloc);
     defer r2d.deinit();
+    // F9: editor-side material loading — the same shared loader (and hook)
+    // as the runtime, so Play-in-editor previews user materials identically.
+    // The directory list is filesystem-based (the editor's project root is
+    // the cwd); reads go through the script data FS loader.
+    var material_registry = render.shader_registry.Registry.init(boot_alloc);
+    defer material_registry.deinit();
+    var material_instances: [64]render.shader_registry.MaterialInstance = @splat(.{});
+    var material_schemas: [64]?*render.shader_registry.Schema = @splat(null);
+    var material_host = render.materials.Host{ .instances = &material_instances, .schemas = &material_schemas, .renderer = &renderer };
+    const editor_materials = render.materials.loadMaterialsDir(boot_alloc, &renderer, &material_registry, &material_instances, &material_schemas, "materials", script.data.fsLoad, null);
+    if (editor_materials > 0) {
+        r2d.materials_enabled = true;
+        script.material_hooks.hooks = .{ .set_param = render.materials.setParamHook, .ctx = &material_host };
+    }
     // Sized ONCE at boot and then locked, which is the whole point of `lock`:
     // the frame loop drops instances rather than growing a buffer, so a scene
     // edit cannot make the editor allocate mid-frame.
@@ -2362,6 +2516,10 @@ pub fn main(init: std.process.Init) !void {
 
     var anim_system = ecs.animation.System.init(boot_alloc);
     defer anim_system.deinit();
+    // F9: animation trees (same registry the runtime installs).
+    var anim_trees = ecs.animation_tree.Registry.init(boot_alloc);
+    defer anim_trees.deinit();
+    anim_system.trees = &anim_trees;
 
     // ── Assets ──────────────────────────────────────────────────────────────
     // The VFS is the single file access point: the manager reads through it
@@ -2476,13 +2634,13 @@ pub fn main(init: std.process.Init) !void {
             const n = @min(source.len, code_source.len - 1);
             @memcpy(code_source[0..n], source[0..n]);
             code_source[n] = 0;
-            buildCodeMarkup(source, &code_text);
+            code_pane.buildCodeMarkup(source, &code_text);
             if (args.demo_code_error) {
                 const bad = "local hp = 10\nlocal speed = \nreturn hp\n";
                 const bn = @min(bad.len, code_source.len - 1);
                 @memcpy(code_source[0..bn], bad[0..bn]);
                 code_source[bn] = 0;
-                buildCodeMarkup(bad, &code_text);
+                code_pane.buildCodeMarkup(bad, &code_text);
             }
             const cp = @min(cfg.scripts.behavior[0].len, code_path_buf.len - 1);
             @memcpy(code_path_buf[0..cp], cfg.scripts.behavior[0][0..cp]);
@@ -2537,13 +2695,15 @@ pub fn main(init: std.process.Init) !void {
         } else {
             editor_view = .{ .ctx = @ptrCast(c), .doc = ui_doc };
             ui.init(editor_view.?, &editor, &file_names, &folders, folder_count, &file_metas, code_cache, &code_text, &code_source, code_source_cache, std.mem.sliceTo(code_path_buf[0..], 0));
+            loadWeave(&ui, boot_alloc);
+            loadShaderGraph(&ui, boot_alloc);
             if (args.demo_menu) editor_view.?.dispatchClick("menu_file");
             if (args.demo_game) editor_view.?.dispatchClick("tab_game");
             if (args.demo_script) {
                 editor_view.?.dispatchClick("file_row_0");
                 editor_view.?.dispatchClick("tab_script");
                 if (args.demo_code_error)
-                    buildCodeMarkup(std.mem.sliceTo(code_source[0..], 0), &code_text);
+                    code_pane.buildCodeMarkup(std.mem.sliceTo(code_source[0..], 0), &code_text);
             }
             if (args.demo_debug) editor_view.?.dispatchClick("dock_debug");
             if (args.demo_float) editor_view.?.dispatchClick("hierarchy_float");
@@ -2684,6 +2844,7 @@ pub fn main(init: std.process.Init) !void {
         .fader = &fader,
         .particles = &particles,
         .animations = &anim_system,
+        .anim_trees = &anim_trees,
         .saves = &save_manager,
         .tilemap = &tile_store.backend,
         .nav = &nav_grid,
@@ -3234,6 +3395,30 @@ pub fn main(init: std.process.Init) !void {
             browser_watch_len = 0;
         }
         if (editor_view != null) {
+            if (ui.bp_reload_pending) {
+                ui.bp_reload_pending = false;
+                loadWeave(&ui, boot_alloc);
+            }
+            if (ui.sh_reload_pending) {
+                ui.sh_reload_pending = false;
+                loadShaderGraph(&ui, boot_alloc);
+            }
+            if (ui.bp_op_pending) {
+                ui.bp_op_pending = false;
+                applyGraphOp(&ui, true, boot_alloc);
+            }
+            if (ui.sh_op_pending) {
+                ui.sh_op_pending = false;
+                applyGraphOp(&ui, false, boot_alloc);
+            }
+            if (ui.bp_drag.persist_pending) {
+                ui.bp_drag.persist_pending = false;
+                persistGraphNode(&ui, true, boot_alloc);
+            }
+            if (ui.sh_drag.persist_pending) {
+                ui.sh_drag.persist_pending = false;
+                persistGraphNode(&ui, false, boot_alloc);
+            }
             flushScriptEdit(&ui, &code_source, &code_text, code_cache, code_source_cache);
             flushFileOps(&ui, boot_alloc, &file_names, &file_count, &file_metas, &folders, &folder_count, code_cache, code_source_cache);
         }
@@ -3255,6 +3440,7 @@ pub fn main(init: std.process.Init) !void {
 
         // ── The allocation-guarded frame ───────────────────────────────────
         tracker.beginFrame(); // from here on: no allocations outside the arena
+        world.lockAllocs(); // ECS growth/query-cache rebuilds defer to unlockAllocs
         frame_arena.beginFrame();
 
         // Real elapsed wall time, measured on the engine's own clock so the
@@ -3701,6 +3887,7 @@ pub fn main(init: std.process.Init) !void {
         // inside the zone §3.1 forbids.
         frame_arena.endFrame();
         tracker.endFrame();
+        world.unlockAllocs(); // deferred query-cache work lands here, outside the guard
 
         if (has_window) window.input.endFrame();
 

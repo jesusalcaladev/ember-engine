@@ -27,6 +27,7 @@ const image_mod = @import("image.zig");
 const audio = @import("audio_asset.zig");
 const script = @import("script_asset.zig");
 const font_asset = @import("font_asset.zig");
+const resource_mod = @import("resource.zig");
 const pack = @import("pack.zig");
 const Image = @import("asset_types.zig").Image;
 const AssetGUID = registry.AssetGUID;
@@ -39,7 +40,7 @@ pub const ImportError = error{
     /// An image container was recognised but could not be decoded.
     InvalidImage,
     EmptyFile,
-} || audio.AudioError || script.ScriptError || font_asset.FontError;
+} || audio.AudioError || script.ScriptError || font_asset.FontError || resource_mod.ParseError;
 
 /// A recognised container. `lua` is a text fallback: it is chosen by extension
 /// once the bytes are proven to be UTF-8 text. `ttf` is content-detected only
@@ -52,6 +53,7 @@ pub const Format = enum {
     ogg,
     lua,
     ttf,
+    ember,
 
     pub fn kind(self: Format) Kind {
         return switch (self) {
@@ -59,6 +61,7 @@ pub const Format = enum {
             .wav, .ogg => .audio,
             .lua => .script,
             .ttf => .font,
+            .ember => .resource,
         };
     }
 
@@ -71,12 +74,13 @@ pub const Format = enum {
             .ogg => "ogg",
             .lua => "lua",
             .ttf => "ttf",
+            .ember => "ember",
         };
     }
 };
 
 /// The registry's coarse asset classes.
-pub const Kind = enum { image, audio, script, font };
+pub const Kind = enum { image, audio, script, font, resource };
 
 /// One file handed to the importer.
 pub const Source = struct {
@@ -102,9 +106,12 @@ pub const ImportedAsset = struct {
     script: ?script.Validated = null,
     /// Validation result, present only for fonts.
     font: ?font_asset.Validated = null,
+    /// Parsed `.ember` document, present only for resources.
+    resource: ?resource_mod.Resource = null,
 
     pub fn deinit(self: *ImportedAsset, allocator: std.mem.Allocator) void {
         if (self.image) |*img| allocator.free(img.pixels);
+        if (self.resource) |*res| res.deinit(allocator);
         self.* = undefined;
     }
 };
@@ -121,6 +128,7 @@ pub fn detect(path: []const u8, bytes: []const u8) ?Format {
         .ogg => .ogg,
     };
     if (hasExtension(path, ".lua") and looksLikeText(bytes)) return .lua;
+    if (resource_mod.looksLikeResource(bytes)) return .ember;
     return null;
 }
 
@@ -149,6 +157,10 @@ pub fn importOne(
         .wav, .ogg => asset.audio = try audio.probe(allocator, bytes),
         .lua => asset.script = try script.validate(bytes, script.default_max_bytes),
         .ttf => asset.font = try font_asset.validate(bytes),
+        .ember => {
+            var diag: resource_mod.Diag = .{};
+            asset.resource = resource_mod.parse(allocator, bytes, &diag) catch return error.InvalidResource;
+        },
     }
 
     return asset;
@@ -280,6 +292,23 @@ test "a .lua file is validated as text; a renamed binary is not Lua" {
 test "an empty file and unknown bytes are refused" {
     try testing.expectError(error.EmptyFile, importOne(testing.allocator, "empty.png", ""));
     try testing.expectError(error.UnknownFormat, importOne(testing.allocator, "x.bin", "not an asset"));
+}
+
+test "an .ember resource is detected by its banner and parsed" {
+    const src =
+        \\; Ember Resource 1
+        \\uid = "asset_0123456789abcdef"
+        \\type = "Material"
+        \\version = 1
+        \\shader = "res://shaders/dissolve.wgsl"
+        \\
+    ;
+    var res = try importOne(testing.allocator, "materials/dissolve.ember", src);
+    defer res.deinit(testing.allocator);
+    try testing.expectEqual(Format.ember, res.format);
+    try testing.expectEqual(Kind.resource, res.kind);
+    try testing.expectEqualStrings("Material", res.resource.?.type_name);
+    try testing.expectError(error.InvalidResource, importOne(testing.allocator, "bad.ember", "; Ember Resource 1\nuid = \"x\"\n"));
 }
 
 test "a .ttf is detected by magic and validated as a font" {

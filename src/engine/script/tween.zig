@@ -705,17 +705,12 @@ pub fn readValue(world: *ecs.World, entity: ecs.Entity, field: Field) ?Value {
         .rotation => if (world.get(entity, components.Transform)) |t| Value{ .scalar = t.rotation } else null,
         .scale => if (world.get(entity, components.Transform)) |t| Value{ .vec2 = t.scale } else null,
         .tint => if (world.get(entity, components.Sprite)) |s| Value{ .color = s.tint } else null,
-        .color => blk: {
-            if (world.get(entity, components.Label)) |l| break :blk Value{ .color = l.color };
-            if (world.get(entity, components.UiPanel)) |p| break :blk Value{ .color = p.color };
-            break :blk null;
-        },
+        .color => null,
         .energy => blk: {
             if (world.get(entity, components.PointLight2D)) |l| break :blk Value{ .scalar = l.base.energy };
             if (world.get(entity, components.SpotLight2D)) |l| break :blk Value{ .scalar = l.base.energy };
             if (world.get(entity, components.DirectionalLight2D)) |l| break :blk Value{ .scalar = l.base.energy };
             if (world.get(entity, components.AmbientLight2D)) |l| break :blk Value{ .scalar = l.base.energy };
-            if (world.get(entity, components.Light2D)) |l| break :blk Value{ .scalar = l.energy };
             break :blk null;
         },
         .radius => blk: {
@@ -723,7 +718,7 @@ pub fn readValue(world: *ecs.World, entity: ecs.Entity, field: Field) ?Value {
             if (world.get(entity, components.SpotLight2D)) |l| break :blk Value{ .scalar = l.radius };
             break :blk null;
         },
-        .value => if (world.get(entity, components.UiProgressBar)) |b| Value{ .scalar = b.value } else null,
+        .value => null,
         .duration => if (world.get(entity, components.Timer)) |t| Value{ .scalar = t.duration } else null,
     };
 }
@@ -761,22 +756,7 @@ pub fn writeValue(world: *ecs.World, entity: ecs.Entity, field: Field, v: Value)
                 .vec2 => |x| .{ x.x, x.y, 0, 1 },
             };
         },
-        .color => {
-            if (world.get(entity, components.Label)) |l| {
-                l.color = switch (v) {
-                    .color => |c| c,
-                    .scalar => |x| .{ x, x, x, x },
-                    .vec2 => |x| .{ x.x, x.y, 0, 1 },
-                };
-                return true;
-            }
-            const p = world.get(entity, components.UiPanel) orelse return false;
-            p.color = switch (v) {
-                .color => |c| c,
-                .scalar => |x| .{ x, x, x, x },
-                .vec2 => |x| .{ x.x, x.y, 0, 1 },
-            };
-        },
+        .color => return false,
         .energy => {
             if (world.get(entity, components.PointLight2D)) |l| {
                 l.base.energy = v.part(.x);
@@ -794,8 +774,7 @@ pub fn writeValue(world: *ecs.World, entity: ecs.Entity, field: Field, v: Value)
                 l.base.energy = v.part(.x);
                 return true;
             }
-            const l = world.get(entity, components.Light2D) orelse return false;
-            l.energy = v.part(.x);
+            return false;
         },
         .radius => {
             if (world.get(entity, components.PointLight2D)) |l| {
@@ -805,10 +784,7 @@ pub fn writeValue(world: *ecs.World, entity: ecs.Entity, field: Field, v: Value)
             const l = world.get(entity, components.SpotLight2D) orelse return false;
             l.radius = v.part(.x);
         },
-        .value => {
-            const b = world.get(entity, components.UiProgressBar) orelse return false;
-            b.value = v.part(.x);
-        },
+        .value => return false,
         .duration => {
             const t = world.get(entity, components.Timer) orelse return false;
             t.duration = v.part(.x);

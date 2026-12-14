@@ -59,6 +59,14 @@ pub const commands = @import("commands.zig");
 pub const parallel_behaviors = @import("parallel_behaviors.zig");
 /// Real-thread, isolated-VM script validation (load time, not frame time).
 pub const lua_parallel = @import("lua_parallel.zig");
+/// F4/F9: Weave graph (`.ember`) compiler to Lua behaviors. `blueprint`
+/// remains as a compatibility alias for the pre-rename name.
+pub const weave = @import("weave.zig");
+pub const blueprint = @import("weave.zig");
+/// F8: gameplay Data resources (`.ember`) for Lua, via an installed registry.
+pub const data = @import("data.zig");
+/// F2: late-bound `material.set_param` host hooks (runtime installs).
+pub const material_hooks = @import("material_hooks.zig");
 pub const render = @import("render");
 
 // Short names for what the runtime imports constantly.

@@ -155,7 +155,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             components.AnimationPlayer{ .clip_id = ids[i], .speed = 1.0 },
             components.Transform{ .position = .{ .x = @floatFromInt(i), .y = 0 } },
             components.Sprite{},
-            components.Light2D{},
+            components.PointLight2D{},
         });
     }
 

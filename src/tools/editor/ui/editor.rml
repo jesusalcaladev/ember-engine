@@ -37,7 +37,7 @@
               border-width: 1px; border-color: #333a45;
               padding: 1px 6px; font-family: Inter; font-size: 11px; width: 82px; }
       input:hover { border-color: #4a5260; }
-      input:focus { background-color: #12151a; border-color: #3f8cff; }
+      input:focus { background-color: #14171b; border-color: #3f8cff; }
       .muted { color: #a1a8b2; }
       .accent { color: #7db2ff; }
 
@@ -53,7 +53,7 @@
       .menu-spacer { display: inline-block; width: 12px; }
       .menu-fill { display: inline-block; }
       .dropdown { display: none; position: absolute; top: 29px; left: 60px;
-                  width: 208px; padding: 4px; background-color: #1b1e24;
+                  width: 208px; padding: 4px; background-color: #1a1d23;
                   border-width: 1px; border-color: #333a45;
                   border-radius: 4px; z-index: 20; pointer-events: auto; }
       .dropdown-item { display: block; width: 100%; text-align: left;
@@ -64,7 +64,7 @@
                       margin: 4px 6px; }
 
       .toolbar { display: block; position: absolute; left: 0; top: 32px;
-                 width: 100%; height: 36px; background-color: #171a1f;
+                 width: 100%; height: 36px; background-color: #16191e;
                  border-bottom-width: 1px; border-bottom-color: #262b33;
                  padding: 5px 8px; pointer-events: auto; }
       .tool-group { display: inline-block; margin-right: 8px; }
@@ -74,11 +74,11 @@
                     color: #ffffff; }
       .tool.active { background-color: #1d4b85; border-color: #3f8cff;
                      color: #ffffff; }
-      .play { background-color: #1f3d2e; color: #bfe9d3; border-color: #2e5c44; }
-      .play:hover { background-color: #27503a; border-color: #3b7558; }
-      .play.active { background-color: #2f7a54; color: #ffffff; border-color: #4cb782; }
-      .stop { background-color: #4a2a2b; color: #f2c9c9; border-color: #6b3a3b; }
-      .stop:hover { background-color: #5b3334; border-color: #834547; }
+      .play { background-color: #2a2f38; color: #c7d0dc; border-color: #4a5260; }
+      .play:hover { background-color: #333a45; border-color: #4a5260; }
+      .play.active { background-color: #4a5260; color: #ffffff; border-color: #4cb782; }
+      .stop { background-color: #2a2f38; color: #c7d0dc; border-color: #333944; }
+      .stop:hover { background-color: #333944; border-color: #4a5260; }
       .toolbar-sep { display: inline-block; width: 1px; height: 20px;
                      background-color: #262b33; margin: 0 6px -4px 2px; }
 
@@ -127,35 +127,35 @@
       /* Unreal does not stripe the Outliner; `.alt` stays in the markup for the
          row pool but must not paint anything. */
       .tree-row.alt { background-color: transparent; }
-      .tree-row.selected:hover { background-color: #245494; }
+      .tree-row.selected:hover { background-color: #1e4a86; }
       .tree-toggle { display: inline-block; width: 16px; height: 18px; padding: 0;
                      background-color: transparent; border-color: transparent;
                      color: #6d747f; pointer-events: auto; z-index: 1; }
       .tree-toggle:hover { color: #ffffff; background-color: transparent; }
       .tree-icon { display: inline-block; width: 15px; height: 15px; margin-left: 18px;
-                   color: #dbe7f6; font-size: 10px; line-height: 13px;
+                   color: #dbe2ea; font-size: 10px; line-height: 13px;
                    text-align: center; background-color: #262b33;
                    border-radius: 3px; padding: 1px 0; }
       .tree-name { display: inline-block; flex: 1; }
       .tree-eye { display: inline-block; width: 14px; height: 14px;
                   background-color: transparent; }
-      .tree-icon.cam { background-color: #22384f; color: #8ec5ff; }
-      .tree-icon.phy { background-color: #403325; color: #e8b46a; }
-      .tree-icon.sprite { background-color: #22392c; color: #63c893; }
+      .tree-icon.cam { background-color: #333a45; color: #7db2ff; }
+      .tree-icon.phy { background-color: #2a2f38; color: #f7b267; }
+      .tree-icon.sprite { background-color: #2a2f38; color: #4cb782; }
 
       .inspector-head { display: flex; flex-direction: row; align-items: center;
-                        padding: 8px; background-color: #1b1f25;
+                        padding: 8px; background-color: #1c2026;
                         border-bottom-width: 1px; border-bottom-color: #262b33; }
       .inspector-title { display: inline-block; flex: 1; color: #e4e7eb; font-size: 13px; }
       .section { display: block; margin: 6px 0; background-color: #1a1d23;
                  border-width: 1px; border-color: #262b33;
                  border-radius: 4px; padding-bottom: 4px; overflow: hidden; }
       .section-head { display: block; height: 28px; padding: 6px 9px;
-                      background-color: #1f242b;
+                      background-color: #23272f;
                       border-bottom-width: 1px; border-bottom-color: #262b33;
                       border-left-width: 2px; border-left-color: #333a45;
                       color: #e4e7eb; font-size: 11px; letter-spacing: 0.5px; }
-      .section-head img { image-color: #aab6c4; }
+      .section-head img { image-color: #a1a8b2; }
       .section-head .chev { display: inline-block; color: #6d747f; width: 14px; }
       .prop-row { display: flex; flex-direction: row; align-items: center;
                   padding: 0 8px; height: 24px; }
@@ -190,10 +190,10 @@
          diagnostics stacked above the dock. Previously the toolbar floated
          over the first lines and the two bars overlapped each other. */
       .code-pane { display: none; position: absolute; left: 264px; top: 132px;
-                   right: 364px; bottom: 372px; background-color: #0b0e13;
+                   right: 364px; bottom: 372px; background-color: #0d0f13;
                    color: #e4e7eb; padding: 10px 12px; overflow: hidden;
                    font-size: 12px; pointer-events: auto;
-                   border-width: 1px; border-color: #1c2128; }
+                   border-width: 1px; border-color: #1c2026; }
       .dock-tabs { display: block; height: 30px; background-color: #1c2026;
                    border-bottom-width: 1px; border-bottom-color: #262b33;
                    padding: 4px 10px; }
@@ -205,13 +205,13 @@
       .folder-row { display: block; padding: 4px 9px; color: #a1a8b2; font-size: 12px;
                     border-left-width: 2px; border-left-color: transparent; }
       .folder-row:hover { background-color: #2a2f38; color: #ffffff; }
-      .folder-row.cursor { background-color: #20262e; color: #ffffff; }
-      .folder-row.selected { background-color: #232d3b; color: #ffffff;
+      .folder-row.cursor { background-color: #23272f; color: #ffffff; }
+      .folder-row.selected { background-color: #2a2f38; color: #ffffff;
                              border-left-color: #3f8cff; }
       .folder-row.drop-target { background-color: #1d4b85; color: #ffffff;
                                 border-left-color: #7db2ff; }
       .file-tile { display: flex; flex-direction: column; width: 104px; height: 86px;
-                   padding: 8px; margin: 4px; background-color: #1a1e24;
+                   padding: 8px; margin: 4px; background-color: #1a1d23;
                    border-radius: 4px; border-width: 1px; border-color: #262b33;
                    align-items: center; justify-content: center; }
       .file-tile:hover { background-color: #2a2f38; border-color: #333a45; }
@@ -246,7 +246,7 @@
       .crumb { display: inline-block; padding: 0 3px; color: #a1a8b2; font-size: 11px; }
       .crumb:hover { color: #ffffff; background-color: #2a2f38; border-radius: 2px; }
       .crumb.here { color: #7db2ff; }
-      .crumb-sep { display: inline-block; color: #4b535f; font-size: 11px; }
+      .crumb-sep { display: inline-block; color: #4a5260; font-size: 11px; }
       .project-toolbar { display: flex; flex-direction: row; align-items: center;
                          position: absolute; left: 0; right: 0; top: 0; height: 26px;
                          padding: 0 2px; border-bottom-width: 1px;
@@ -276,9 +276,9 @@
       .details-meta { color: #6d747f; font-size: 10px; white-space: nowrap; }
       /* Kind tints: one glance tells a script from a scene from a sound. */
       .file-tile.kind-code .file-icon img { image-color: #7db2ff; }
-      .file-tile.kind-image .file-icon img { image-color: #e0af68; }
-      .file-tile.kind-audio .file-icon img { image-color: #9ece6a; }
-      .file-tile.kind-folder .file-icon img { image-color: #dcb67a; }
+      .file-tile.kind-image .file-icon img { image-color: #f7b267; }
+      .file-tile.kind-audio .file-icon img { image-color: #4cb782; }
+      .file-tile.kind-folder .file-icon img { image-color: #f7b267; }
       /* Tile density: the same fixed rows, three RCSS sizes. */
       #project_view .tile-grid.zoom-small .file-tile { width: 72px; height: 64px;
                                                        padding: 4px; margin: 3px; }
@@ -305,7 +305,7 @@
       .file-tile.list .file-name { width: 240px; text-align: left; font-size: 11px; }
       .file-tile.list .file-meta { display: block; text-align: left;
                                    color: #6d747f; font-size: 10px; }
-      .file-tile.list.selected .file-meta { color: #dbe4f0; }
+      .file-tile.list.selected .file-meta { color: #dbe2ea; }
       .file-tile.kind-image .file-icon img.tile-thumb,
       .file-icon img.tile-thumb { width: 42px; height: 42px; image-color: #ffffff; }
 
@@ -348,8 +348,8 @@
                    border-radius: 4px; border-width: 1px; border-color: #262b33;
                    border-left-width: 2px; border-left-color: #333a45; }
       /* The rail is the state: graphite stopped, green playing, amber paused. */
-      .game-head.playing { border-left-color: #63c893; }
-      .game-head.halted { border-left-color: #e0b463; }
+      .game-head.playing { border-left-color: #4cb782; }
+      .game-head.halted { border-left-color: #d7a545; }
       .game-info { display: block; position: absolute; right: 8px; bottom: 8px;
                    background-color: rgba(13,17,23,0.92); color: #a1a8b2;
                    font-size: 10px; letter-spacing: 0.2px; padding: 4px 9px;
@@ -357,19 +357,44 @@
       /* Scroll rail: the pane owns its scroll, so the position has to be drawn
          by the driver. Two flat siblings keep the thumb off absolute-inside-
          absolute positioning, which RmlUI resolves inconsistently. */
+      .collider-box { display: none; position: absolute; border-width: 1px;
+                      border-color: #3f8cff; transform-origin-x: 50%; transform-origin-y: 50%; }
+      .collider-handle { display: none; position: absolute; width: 10px; height: 10px;
+                         background-color: #16191e; border-width: 1px; border-color: #3f8cff;
+                         border-radius: 2px; }
+      .collider-handle.hot { background-color: #3f8cff; }
+      .occl-handle { display: none; position: absolute; width: 10px; height: 10px;
+                     background-color: #16191e; border-width: 1px; border-color: #d7a545;
+                     border-radius: 2px; }
+      .occl-handle.hot { background-color: #d7a545; }
+      .code-caret { display: none; position: absolute; width: 2px; height: 17px;
+                    background-color: #3f8cff; }
+      .code-sel { display: none; position: absolute;
+                  background-color: rgba(63, 140, 255, 0.25); }
+      .code-bracket { display: none; position: absolute; width: 7px; height: 17px;
+                      border-width: 1px; border-color: #3f8cff;
+                      background-color: rgba(63, 140, 255, 0.18); }
+      .code-minimap { display: none; position: absolute; width: 64px;
+                      background-color: #0d0f13; border-left-width: 1px;
+                      border-left-color: #262b33; overflow: hidden; }
+      .mini-bar { position: absolute; height: 2px; background-color: #6d747f; }
+      .mini-bar.kw { background-color: #7db2ff; }
+      .mini-bar.com { background-color: #333a45; }
+      .mini-view { position: absolute; left: 0; width: 62px;
+                   border-width: 1px; border-color: #3f8cff; }
       .code-scroll-track { display: none; position: absolute; width: 6px;
                            background-color: rgba(255,255,255,0.035);
                            border-radius: 3px; pointer-events: none; }
       .code-scroll-thumb { display: none; position: absolute; width: 6px;
-                           background-color: #34404e; border-radius: 3px;
+                           background-color: #333a45; border-radius: 3px;
                            pointer-events: none; }
       .code-line { display: block; height: 19px; border-left-width: 2px;
                    border-left-color: transparent; }
-      .code-line .ln { display: inline-block; width: 40px; color: #4a525e;
+      .code-line .ln { display: inline-block; width: 40px; color: #4a5260;
                        font-family: JetBrains Mono; font-size: 11px;
                        text-align: right; padding-right: 10px;
                        margin-right: 10px; border-right-width: 1px;
-                       border-right-color: #1c2128; }
+                       border-right-color: #1c2026; }
       .code-line .code { display: inline-block; color: #dbe2ea;
                          font-family: JetBrains Mono; font-size: 12px;
                          white-space: pre; }
@@ -403,7 +428,7 @@
       .outline-row:hover { background-color: #23272f; color: #ffffff;
                            border-left-color: #3f8cff; }
       /* The function that owns the current source line. */
-      .outline-row.active { background-color: #1c222c; color: #ffffff;
+      .outline-row.active { background-color: #1c2026; color: #ffffff;
                             border-left-color: #3f8cff; }
       .outline-row .ol-dot { display: inline-block; width: 5px; height: 5px;
                              border-radius: 3px; background-color: #c792ea;
@@ -414,13 +439,13 @@
 
 
       .code-editor { display: none; position: absolute; left: 264px; top: 132px;
-                     right: 364px; bottom: 372px; background-color: #0b0e13;
+                     right: 364px; bottom: 372px; background-color: #0d0f13;
                      color: #e4e7eb; font-family: JetBrains Mono;
                      font-size: 12px; padding: 10px 12px;
-                     border-width: 1px; border-color: #2f6fd0;
+                     border-width: 1px; border-color: #3f8cff;
                      pointer-events: auto; }
-      .edit-button { background-color: #2c3340; padding: 3px 9px; margin-left: 14px; }
-      .edit-button:hover { background-color: #37404f; }
+      .edit-button { background-color: #2b323c; padding: 3px 9px; margin-left: 14px; }
+      .edit-button:hover { background-color: #333a45; }
 
 
       .panel.floating { position: absolute; z-index: 30; }
@@ -445,7 +470,7 @@
       .axis-gizmo { display: block; position: absolute; left: 14px; bottom: 14px;
                     width: 76px; height: 76px; pointer-events: none; }
       .axis-gizmo .hub { display: block; position: absolute; left: 34px; top: 34px;
-                         width: 8px; height: 8px; background-color: #dbe3ef;
+                         width: 8px; height: 8px; background-color: #dbe2ea;
                          border-radius: 4px; }
       .axis-gizmo .line { display: block; position: absolute; }
       .axis-gizmo .line.x { left: 38px; top: 36px; width: 32px; height: 2px;
@@ -461,7 +486,7 @@
                    background-color: #3f8cff; border-radius: 3px;
                    margin-right: 8px; }
       .type-badge { display: inline-block; font-size: 10px;
-                    color: #9cc4ff; background-color: #23272f;
+                    color: #8fb8de; background-color: #23272f;
                     border-radius: 3px; padding: 2px 6px; }
       .inspector-search { display: block; padding: 6px 8px 2px 8px; }
       .inspector-search input { width: 100%; }
@@ -469,20 +494,20 @@
          graphite so a scene with every component kind still reads as one tool.
          `.section.<kind> .section-head` only tints its icon and its dot. */
       .section.transform .section-head img { image-color: #7db2ff; }
-      .section.sprite .section-head img { image-color: #63c893; }
-      .section.physics .section-head img { image-color: #e0b463; }
+      .section.sprite .section-head img { image-color: #4cb782; }
+      .section.physics .section-head img { image-color: #d7a545; }
       .section.script .section-head img { image-color: #c792ea; }
-      .section.light .section-head img { image-color: #e6c35c; }
+      .section.light .section-head img { image-color: #d7a545; }
       .sec-dot { display: inline-block; width: 6px; height: 6px; border-radius: 3px;
                  background-color: #6d747f; margin-right: 8px; }
       .component-head { display: flex; flex-direction: row; align-items: center;
                         padding: 2px 10px; height: 24px; color: #e4e7eb;
-                        font-size: 11px; background-color: #1e232a;
+                        font-size: 11px; background-color: #1c2026;
                         border-bottom-width: 1px; border-bottom-color: #262b33; }
       .comp-name { display: inline-block; flex: 1; }
       .badge { display: inline-block; font-size: 10px; border-radius: 3px;
                padding: 1px 6px; background-color: #23272f; color: #a1a8b2; }
-      .badge.on { background-color: #203027; color: #4cb782; }
+      .badge.on { background-color: #23272f; color: #4cb782; }
       .comp-dot { display: inline-block; width: 7px; height: 7px; border-radius: 3px;
                   margin-right: 6px; }
       .comp-dot.rb { background-color: #d7a545; }
@@ -512,11 +537,11 @@
       .viewport-crumb { display: block; position: absolute; left: 10px; top: 8px;
                         color: #a1a8b2; font-size: 11px; pointer-events: none; }
       .viewport-shading { display: block; position: absolute; left: 10px; top: 28px;
-                          background-color: rgba(22,25,30,0.92); color: #b9c6d8;
+                          background-color: rgba(22,25,30,0.92); color: #c7d0dc;
                           border-width: 1px; border-color: #262b33;
                           border-radius: 3px; padding: 3px 8px; pointer-events: none; }
       .color-swatch { display: inline-block; width: 16px; height: 16px;
-                      border-width: 1px; border-color: #0b0f14; border-radius: 3px;
+                      border-width: 1px; border-color: #0d0f13; border-radius: 3px;
                       background-color: #ffffff; margin-right: 6px; }
 
 
@@ -578,47 +603,47 @@
       .gizmo-head.hot img { image-color: #ffffff; }
       .gizmo-head.drag img { image-color: #ffd166; }
       .gizmo-head-shadow img { width: 26px; height: 26px;
-                               image-color: #030509; }
+                               image-color: #0d0f13; }
       .gizmo-center, .gizmo-corner { display: none; position: absolute; }
       .gizmo-center { width: 12px; height: 12px; border-radius: 6px;
                       background-color: #5cc8ff; border-width: 2px;
-                      border-color: #0b0f14; }
+                      border-color: #0d0f13; }
       .gizmo-corner { width: 10px; height: 10px; border-radius: 2px;
                       background-color: #ff9f1c; border-width: 2px;
-                      border-color: #0b0f14; }
+                      border-color: #0d0f13; }
       .gizmo-corner.small { width: 8px; height: 8px; border-width: 1px;
-                            border-color: #0b0f14; }
+                            border-color: #0d0f13; }
       .gizmo-center.hot, .gizmo-corner.hot { background-color: #ffffff; }
       .gizmo-center.drag, .gizmo-corner.drag { background-color: #ffd166;
-                                               border-color: #fff0c2; }
+                                               border-color: #ffd166; }
       .gizmo-edge { display: none; position: absolute; background-color: #ff9f1c;
-                    border-width: 2px; border-color: #0b0f14; border-radius: 3px; }
+                    border-width: 2px; border-color: #0d0f13; border-radius: 3px; }
       .gizmo-edge.x { width: 18px; height: 7px; }
       .gizmo-edge.y { width: 7px; height: 18px; }
       .gizmo-edge.hot { background-color: #ffffff; }
-      .gizmo-edge.drag { background-color: #ffd166; border-color: #fff0c2; }
+      .gizmo-edge.drag { background-color: #ffd166; border-color: #ffd166; }
       .gizmo-tick { display: none; position: absolute; width: 2px; height: 7px;
-                    background-color: #7d828b;
+                    background-color: #6d747f;
                     transform-origin-x: 50%; transform-origin-y: 50%; }
-      .gizmo-tick.major { height: 11px; background-color: #d9dce1; }
+      .gizmo-tick.major { height: 11px; background-color: #dbe2ea; }
       .gizmo-leader { display: none; position: absolute; height: 1px;
                       background-color: rgba(255,209,102,0.32);
                       transform-origin-x: 0px; transform-origin-y: 50%; }
       .gizmo-knob { display: none; position: absolute; width: 14px; height: 14px;
                     border-radius: 7px; background-color: #ffffff;
-                    border-width: 2px; border-color: #0b0f14; }
+                    border-width: 2px; border-color: #0d0f13; }
       .gizmo-knob.hot { background-color: #ffd166; }
-      .gizmo-knob.drag { background-color: #ffd166; border-color: #fff0c2; }
+      .gizmo-knob.drag { background-color: #ffd166; border-color: #ffd166; }
       .gizmo-angle { display: none; position: absolute; width: 52px; height: 20px;
                      line-height: 19px; text-align: center; font-size: 11px;
                      font-weight: bold; color: #ffffff;
-                     background-color: #0a1018; border-width: 1px;
-                     border-color: #2a3542; border-radius: 4px; }
+                     background-color: #0d0f13; border-width: 1px;
+                     border-color: #2b323c; border-radius: 4px; }
       .gizmo-readout { display: none; position: absolute; width: 124px; height: 22px;
                        line-height: 21px; text-align: center; font-size: 11px;
                        font-weight: bold; letter-spacing: 0.2px;
                        color: #ffffff; background-color: rgba(10,16,24,0.97);
-                       border-width: 1px; border-color: #2a3542;
+                       border-width: 1px; border-color: #2b323c;
                        border-radius: 4px; }
       .gizmo-light-ring-shadow { display: none; position: absolute; border-width: 4px;
                                   border-color: rgba(3,5,9,0.78); border-radius: 60px; }
@@ -636,13 +661,13 @@
       .gizmo-light-line.hot { background-color: #ffffff; }
       .gizmo-light-line.drag { background-color: #ffd166; }
       .gizmo-light-handle { display: none; position: absolute; width: 14px; height: 14px;
-                            border-radius: 7px; border-width: 2px; border-color: #0b0f14;
+                            border-radius: 7px; border-width: 2px; border-color: #0d0f13;
                             background-color: #ffd166; }
       .gizmo-light-corner { display: none; position: absolute; width: 10px; height: 10px;
-                            border-radius: 2px; border-width: 1px; border-color: #0b0f14;
+                            border-radius: 2px; border-width: 1px; border-color: #0d0f13;
                             background-color: #ffd166; }
       .gizmo-light-icon { display: none; position: absolute; width: 10px; height: 10px;
-                          border-radius: 5px; border-width: 2px; border-color: #0b0f14;
+                          border-radius: 5px; border-width: 2px; border-color: #0d0f13;
                           background-color: #ffd166; }
       .gizmo-light-head { display: none; position: absolute; width: 20px; height: 20px;
                           transform-origin-x: 50%; transform-origin-y: 50%; }
@@ -650,10 +675,10 @@
       .gizmo-light-handle.hot, .gizmo-light-corner.hot, .gizmo-light-icon.hot {
                           background-color: #ffffff; }
       .gizmo-light-handle.drag, .gizmo-light-corner.drag, .gizmo-light-icon.drag {
-                          background-color: #ffd166; border-color: #fff0c2; }
+                          background-color: #ffd166; border-color: #ffd166; }
       .gizmo-hint { display: none; position: absolute; width: 112px; height: 20px;
                     line-height: 19px; text-align: center; font-size: 10px;
-                    color: #e6edf3; background-color: rgba(13,17,23,0.96);
+                    color: #e4e7eb; background-color: rgba(13,17,23,0.96);
                     border-width: 1px; border-color: #333a45;
                     border-radius: 4px; pointer-events: none; }
       .vp-hud { display: block; position: absolute; padding: 3px 8px;
@@ -681,9 +706,9 @@
       .chev { display: inline-block; width: 11px; color: #6d747f; font-size: 10px; }
       .code-footer { display: none; position: absolute; left: 264px; right: 364px;
                      bottom: 350px; height: 22px; background-color: #14171b;
-                     color: #8b95a3; font-size: 10px; letter-spacing: 0.2px;
+                     color: #a1a8b2; font-size: 10px; letter-spacing: 0.2px;
                      line-height: 22px; padding: 0 12px;
-                     border-top-width: 1px; border-top-color: #1c2128;
+                     border-top-width: 1px; border-top-color: #1c2026;
                      pointer-events: none; }
 
 
@@ -700,26 +725,26 @@
       .code-actions { display: none; position: absolute; left: 264px; top: 96px;
                       right: 364px; height: 24px; padding: 3px 8px; z-index: 25;
                       background-color: #14171b; white-space: nowrap;
-                      border-bottom-width: 1px; border-bottom-color: #1c2128;
+                      border-bottom-width: 1px; border-bottom-color: #1c2026;
                       pointer-events: auto; }
       /* Open scripts, one row above the source. Slots are preallocated and
          shown by the driver; there is no dynamic markup per frame. */
       .code-tabs { display: none; position: absolute; left: 264px; top: 126px;
                    right: 364px; height: 21px; padding: 0 6px;
-                   background-color: #0f1216; white-space: nowrap;
+                   background-color: #101216; white-space: nowrap;
                    overflow: hidden;
-                   border-bottom-width: 1px; border-bottom-color: #1c2128;
+                   border-bottom-width: 1px; border-bottom-color: #1c2026;
                    pointer-events: auto; }
       .code-tab { display: none; vertical-align: middle; height: 21px;
                   line-height: 21px; padding: 0 10px; margin-right: 2px;
-                  color: #8b95a3; font-size: 11px;
+                  color: #a1a8b2; font-size: 11px;
                   border-bottom-width: 2px; border-bottom-color: transparent;
                   pointer-events: auto; }
-      .code-tab:hover { background-color: #171b21; color: #e4e7eb; }
+      .code-tab:hover { background-color: #16191e; color: #e4e7eb; }
       .code-tab.active { background-color: #14171b; color: #e4e7eb;
                          border-bottom-color: #3f8cff; }
       .code-tab .tab-x { display: inline-block; margin-left: 8px;
-                         color: #4a525e; }
+                         color: #4a5260; }
       .code-tab:hover .tab-x { color: #c7d0dc; }
       .code-actions button { display: inline-block; vertical-align: middle;
                              padding: 0; margin-right: 3px; width: 24px;
@@ -734,16 +759,16 @@
 
 
       .code-diag { display: none; position: absolute; left: 264px; right: 364px;
-                   bottom: 328px; height: 22px; background-color: #16251e;
-                   color: #63c893; font-size: 10px; letter-spacing: 0.2px;
+                   bottom: 328px; height: 22px; background-color: #202020;
+                   color: #4cb782; font-size: 10px; letter-spacing: 0.2px;
                    line-height: 22px; padding: 0 12px;
-                   border-top-width: 1px; border-top-color: #24402f;
+                   border-top-width: 1px; border-top-color: #2b323c;
                    pointer-events: none; }
-      .code-diag.error { background-color: #2a1a1c; color: #e2605f;
-                         border-top-color: #463033; }
+      .code-diag.error { background-color: #202020; color: #e2605f;
+                         border-top-color: #2a2f38; }
       .code-diag img { display: inline-block; vertical-align: middle;
                        width: 11px; height: 11px; margin-right: 7px;
-                       image-color: #63c893; }
+                       image-color: #4cb782; }
       .code-diag.error img { image-color: #e2605f; }
 
 
@@ -753,8 +778,8 @@
                     background-color: #23272f; border-radius: 3px;
                     border-width: 1px; border-color: #262b33;
                     padding: 1px 5px; margin-right: 4px; }
-      .comp-badge.on { color: #bcd8f5; background-color: #1e3147;
-                       border-color: #2f4d6e; }
+      .comp-badge.on { color: #c7d0dc; background-color: #2b323c;
+                       border-color: #1d4b85; }
       .comp-badge .ico-sm { width: 10px; height: 10px; margin-right: 3px; }
 
 
@@ -773,7 +798,7 @@
       .dock-tab.active img, .view-tab.active img, .left-tab.active img {
         image-color: #ffffff;
       }
-      button:disabled .ico { image-color: #5c6675; }
+      button:disabled .ico { image-color: #5f6874; }
       .top-status img { image-color: #a1a8b2; }
 
 
@@ -802,7 +827,7 @@
       .prop-row .toggle { display: inline-block; width: 72px; height: 20px;
                           padding: 1px 7px; font-size: 11px; text-align: left; }
       .prop-row .toggle.on { border-color: #3f8cff; color: #4cb782;
-                             background-color: #18251f; }
+                             background-color: #202020; }
       .row-reset { padding: 1px 3px; background-color: transparent;
                    border-color: transparent; color: #6d747f; }
       .row-reset:hover { background-color: #2a2f38; color: #ffffff; }
@@ -812,7 +837,7 @@
 
       /* Outliner columns + type filters (Unreal-style). */
       .tree-head { display: flex; flex-direction: row; align-items: center;
-                   height: 20px; padding: 0 8px; background-color: #1b1f25;
+                   height: 20px; padding: 0 8px; background-color: #1c2026;
                    border-bottom-width: 1px; border-bottom-color: #262b33;
                    color: #6d747f; font-size: 10px; letter-spacing: 0.5px; }
       .th-name { display: inline-block; width: 62%; }
@@ -831,11 +856,11 @@
       .console-toolbar button.active { background-color: #1d4b85; color: #ffffff;
                                        border-color: #3f8cff; }
       #console_warn.active { color: #d7a545; border-color: #d7a545;
-                             background-color: #2a2418; }
+                             background-color: #202020; }
       #console_err.active { color: #e2605f; border-color: #e2605f;
-                            background-color: #2a1a1c; }
+                            background-color: #202020; }
       #console_info.active { color: #7db2ff; border-color: #3f8cff;
-                             background-color: #16233a; }
+                             background-color: #23272f; }
       #console_clear { margin-left: 8px; }
       .console-count { display: inline-block; color: #6d747f; font-size: 10px;
                        margin-left: 8px; }
@@ -843,16 +868,16 @@
          tool. Rows are two-tone (muted key, bright value) and 22px tall, the
          same rhythm as the property rows, instead of the old 11px text dump. */
       .debug-head { display: flex; flex-direction: row; align-items: center;
-                    height: 32px; padding: 0 9px; background-color: #161a20;
+                    height: 32px; padding: 0 9px; background-color: #16191e;
                     border-bottom-width: 1px; border-bottom-color: #262b33;
                     color: #e4e7eb; font-size: 12px; }
       .debug-title { display: inline-block; flex: 1; }
       .debug-state { display: inline-block; font-size: 9px; letter-spacing: 0.6px;
-                     padding: 2px 8px; border-radius: 9px; color: #63c893;
-                     background-color: #16251e; border-width: 1px;
-                     border-color: #24402f; }
-      .debug-state.halted { color: #e0b463; background-color: #2a2418;
-                            border-color: #463a1e; }
+                     padding: 2px 8px; border-radius: 9px; color: #4cb782;
+                     background-color: #202020; border-width: 1px;
+                     border-color: #2b323c; }
+      .debug-state.halted { color: #d7a545; background-color: #202020;
+                            border-color: #2a2f38; }
       .debug-controls { display: flex; flex-direction: row; align-items: center;
                         height: 30px; padding: 0 8px; background-color: #14171b;
                         border-bottom-width: 1px; border-bottom-color: #262b33; }
@@ -866,21 +891,21 @@
       .debug-controls input { width: 96px; height: 20px; }
       .debug-section { display: block; padding: 4px 10px; background-color: #1a1d23;
                        color: #6d747f; font-size: 9px; letter-spacing: 0.8px;
-                       border-top-width: 1px; border-top-color: #22262d; }
+                       border-top-width: 1px; border-top-color: #23272f; }
       /* 18px rows: the default 312px dock holds all 13 entries plus the two
          headers and the toolbar. A taller row would silently clip the watches. */
       .debug-row { display: flex; flex-direction: row; align-items: center;
                    height: 18px; padding: 0 10px; font-size: 11px;
                    color: #e4e7eb; }
-      .debug-row:hover { background-color: #1f242b; }
-      .debug-row .k { display: inline-block; width: 148px; color: #8b95a3;
+      .debug-row:hover { background-color: #23272f; }
+      .debug-row .k { display: inline-block; width: 148px; color: #a1a8b2;
                       white-space: nowrap; }
       .debug-row .v { display: inline-block; flex: 1; color: #e4e7eb;
                       white-space: nowrap; }
 
 
       .code-dirty { display: inline-block; vertical-align: middle;
-                    color: #e0b463; font-size: 12px; margin-left: 4px; }
+                    color: #d7a545; font-size: 12px; margin-left: 4px; }
 
 
       .viewport-stats { display: block; position: absolute; left: 10px; top: 50px;
@@ -936,10 +961,35 @@
                             right: 10px; color: #6d747f; font-size: 10px;
                             white-space: nowrap; }
       .asset-preview-guid { position: absolute; left: 86px; top: 62px;
-                            right: 10px; color: #4b535f; font-size: 9px;
+                            right: 10px; color: #4a5260; font-size: 9px;
                             white-space: nowrap; }
       .asset-preview-close { position: absolute; right: 6px; top: 6px;
                              padding: 1px 7px; font-size: 10px; }
+      /* Blueprint workspace (F9): graph canvas over the centre hole. */
+      .bp-pane { display: none; position: absolute; background-color: #101216;
+                 border-width: 1px; border-color: #262b33; }
+      .bp-head { position: absolute; left: 0; top: 0; right: 0; height: 30px;
+                 background-color: #1c2026; border-bottom-width: 1px;
+                 border-bottom-color: #262b33; padding: 5px 10px; }
+      .bp-title { color: #e4e7eb; font-size: 11px; font-weight: bold; }
+      .bp-status { color: #a1a8b2; font-size: 10px; margin-left: 12px; }
+      .bp-canvas { position: absolute; left: 0; top: 62px; right: 0; bottom: 190px;
+                   overflow: hidden; }
+      .bp-head { height: 61px; }
+      .bp-palette { display: block; margin-top: 4px; }
+      .bp-node { position: absolute; width: 180px; height: 48px;
+                 background-color: #23272f; border-width: 1px; border-color: #333a45;
+                 border-radius: 4px; padding: 4px 8px; color: #e4e7eb; font-size: 11px; }
+      .bp-node.event { background-color: #1d4b85; border-color: #3f8cff; }
+      .bp-node.sel { border-color: #7db2ff; border-width: 2px; }
+      .bp-wire { position: absolute; height: 2px; background-color: #4a5260;
+                 transform-origin-x: 0px; transform-origin-y: 50%; }
+      .sh-node.discard { border-color: #d7a545; }
+      .sh-node.output { background-color: #1d4b85; border-color: #3f8cff; }
+      .bp-code { position: absolute; left: 0; right: 0; bottom: 0; height: 189px;
+                 background-color: #0d0f13; border-top-width: 1px; border-top-color: #262b33;
+                 color: #dbe2ea; font-family: "JetBrains Mono"; font-size: 10px;
+                 padding: 6px 10px; overflow: hidden; white-space: nowrap; }
       /* Import picker: a modal at the app root (not clipped by the dock). */
       .import-backdrop { display: none; position: absolute; left: 0; top: 0;
                          right: 0; bottom: 0; background-color: rgba(8,10,13,0.55);
@@ -958,18 +1008,26 @@
                     padding: 6px 0 4px 0; white-space: nowrap; }
       .import-list { display: block; position: absolute; left: 12px; right: 12px;
                      top: 66px; bottom: 44px; border-width: 1px;
-                     border-color: #262b33; background-color: #101317;
+                     border-color: #262b33; background-color: #101216;
                      padding: 2px; }
       .import-row { display: block; height: 19px; line-height: 19px;
                     padding: 0 6px; color: #c7d0dc; font-size: 11px;
                     white-space: nowrap; }
       .import-row:hover { background-color: #1c2026; }
-      .import-row.selected { background-color: #1e3147; color: #ffffff; }
+      .import-row.selected { background-color: #2b323c; color: #ffffff; }
       .import-foot { display: flex; flex-direction: row; align-items: center;
                      position: absolute; left: 12px; right: 12px; bottom: 8px;
                      height: 26px; }
       .import-status { color: #d7a545; font-size: 10px; width: 360px;
                        white-space: nowrap; }
+      /* Project dialogs (F8): same modal chrome as the import picker. */
+      .project-modal { height: 300px; }
+      .project-modal-open { height: 360px; }
+      .project-field { display: flex; flex-direction: row; align-items: center;
+                       height: 28px; margin-top: 6px; }
+      .project-label { display: inline-block; width: 72px; color: #a1a8b2;
+                       font-size: 11px; }
+      .project-field input { width: 430px; height: 20px; }
       /* List view: a column header that sorts, aligned with the row columns
          (tile padding 8 + icon 23 + name 240 = 263). */
       .list-header { display: none; position: absolute; left: 210px; right: 0;
@@ -988,7 +1046,7 @@
 
 
       .float-tip { display: none; position: absolute; left: 0; top: 0;
-                   width: 190px; padding: 6px 8px; background-color: #1b1e24;
+                   width: 190px; padding: 6px 8px; background-color: #1a1d23;
                    color: #e4e7eb; font-size: 11px; border-width: 1px;
                    border-color: #333a45; border-radius: 3px;
                    z-index: 60; pointer-events: none; }
@@ -1012,7 +1070,7 @@
                  color: #c7d0dc; font-size: 11px; pointer-events: auto;
                  border-left-width: 2px; border-left-color: transparent; }
       .pal-row:hover { background-color: #1c2026; }
-      .pal-row.selected { background-color: #1e3147; color: #ffffff;
+      .pal-row.selected { background-color: #2b323c; color: #ffffff;
                           border-left-color: #3f8cff; }
       .pal-name { display: inline-block; }
       .pal-hint { display: inline-block; margin-left: 10px; color: #6d747f;
@@ -1047,6 +1105,7 @@
         <button id="act_save_as" class="dropdown-item">Save Scene As...</button>
         <div class="dropdown-sep"></div>
         <button id="act_new_project" class="dropdown-item">New Project...</button>
+        <button id="act_open_project" class="dropdown-item">Open Project...</button>
         <div class="dropdown-sep"></div>
         <button id="act_recover_autosave" class="dropdown-item">Recover Autosave</button>
         <button id="act_discard_autosave" class="dropdown-item">Discard Autosave</button>
@@ -1140,6 +1199,8 @@
         <button id="tab_scene" class="view-tab active"><img src="assets/icons/scene.png" class="ico-sm"/>Scene</button>
         <button id="tab_game" class="view-tab"><img src="assets/icons/player-play.png" class="ico-sm"/>Game</button>
         <button id="tab_script" class="view-tab"><img src="assets/icons/file-code.png" class="ico-sm"/>Script</button>
+        <button id="tab_weave" class="view-tab"><img src="assets/icons/file-code.png" class="ico-sm"/>Weave</button>
+        <button id="tab_shader" class="view-tab"><img src="assets/icons/file-code.png" class="ico-sm"/>Shader</button>
         <span id="script_path" class="tab-label">No script open</span>
       </div>
 
@@ -1685,11 +1746,297 @@
         <span id="code_dirty" class="code-dirty"></span>
       </div>
       <div id="code_pane" class="code-pane"></div>
+      <div id="code_sel" class="code-sel"></div>
+      <div id="code_sel_x_0" class="code-sel"></div>
+      <div id="code_sel_x_1" class="code-sel"></div>
+      <div id="code_sel_x_2" class="code-sel"></div>
+      <div id="code_sel_x_3" class="code-sel"></div>
+      <div id="code_sel_x_4" class="code-sel"></div>
+      <div id="code_sel_x_5" class="code-sel"></div>
+      <div id="code_sel_x_6" class="code-sel"></div>
+      <div id="code_sel_x_7" class="code-sel"></div>
+      <div id="code_sel_x_8" class="code-sel"></div>
+      <div id="code_sel_x_9" class="code-sel"></div>
+      <div id="code_sel_x_10" class="code-sel"></div>
+      <div id="code_sel_x_11" class="code-sel"></div>
+      <div id="code_sel_x_12" class="code-sel"></div>
+      <div id="code_sel_x_13" class="code-sel"></div>
+      <div id="code_sel_x_14" class="code-sel"></div>
+      <div id="code_sel_x_15" class="code-sel"></div>
+      <div id="collider_box" class="collider-box"></div>
+      <div id="collider_h_0" class="collider-handle"></div>
+      <div id="collider_h_1" class="collider-handle"></div>
+      <div id="collider_h_2" class="collider-handle"></div>
+      <div id="collider_h_3" class="collider-handle"></div>
+      <div id="occl_h_0" class="occl-handle"></div>
+      <div id="occl_h_1" class="occl-handle"></div>
+      <div id="occl_h_2" class="occl-handle"></div>
+      <div id="occl_h_3" class="occl-handle"></div>
+      <div id="occl_h_4" class="occl-handle"></div>
+      <div id="occl_h_5" class="occl-handle"></div>
+      <div id="occl_h_6" class="occl-handle"></div>
+      <div id="occl_h_7" class="occl-handle"></div>
+      <div id="code_caret" class="code-caret"></div>
+      <div id="code_bracket" class="code-bracket"></div>
+      <div id="code_caret_x_0" class="code-caret"></div>
+      <div id="code_caret_x_1" class="code-caret"></div>
+      <div id="code_caret_x_2" class="code-caret"></div>
+      <div id="code_caret_x_3" class="code-caret"></div>
+      <div id="code_caret_x_4" class="code-caret"></div>
+      <div id="code_caret_x_5" class="code-caret"></div>
+      <div id="code_caret_x_6" class="code-caret"></div>
+      <div id="code_caret_x_7" class="code-caret"></div>
+      <div id="code_caret_x_8" class="code-caret"></div>
+      <div id="code_caret_x_9" class="code-caret"></div>
+      <div id="code_caret_x_10" class="code-caret"></div>
+      <div id="code_caret_x_11" class="code-caret"></div>
+      <div id="code_caret_x_12" class="code-caret"></div>
+      <div id="code_caret_x_13" class="code-caret"></div>
+      <div id="code_caret_x_14" class="code-caret"></div>
+      <div id="code_caret_x_15" class="code-caret"></div>
+      <div id="code_minimap" class="code-minimap">
+        <div id="mini_view" class="mini-view"></div>
+        <div id="mini_bar_0" class="mini-bar"></div>
+        <div id="mini_bar_1" class="mini-bar"></div>
+        <div id="mini_bar_2" class="mini-bar"></div>
+        <div id="mini_bar_3" class="mini-bar"></div>
+        <div id="mini_bar_4" class="mini-bar"></div>
+        <div id="mini_bar_5" class="mini-bar"></div>
+        <div id="mini_bar_6" class="mini-bar"></div>
+        <div id="mini_bar_7" class="mini-bar"></div>
+        <div id="mini_bar_8" class="mini-bar"></div>
+        <div id="mini_bar_9" class="mini-bar"></div>
+        <div id="mini_bar_10" class="mini-bar"></div>
+        <div id="mini_bar_11" class="mini-bar"></div>
+        <div id="mini_bar_12" class="mini-bar"></div>
+        <div id="mini_bar_13" class="mini-bar"></div>
+        <div id="mini_bar_14" class="mini-bar"></div>
+        <div id="mini_bar_15" class="mini-bar"></div>
+        <div id="mini_bar_16" class="mini-bar"></div>
+        <div id="mini_bar_17" class="mini-bar"></div>
+        <div id="mini_bar_18" class="mini-bar"></div>
+        <div id="mini_bar_19" class="mini-bar"></div>
+        <div id="mini_bar_20" class="mini-bar"></div>
+        <div id="mini_bar_21" class="mini-bar"></div>
+        <div id="mini_bar_22" class="mini-bar"></div>
+        <div id="mini_bar_23" class="mini-bar"></div>
+        <div id="mini_bar_24" class="mini-bar"></div>
+        <div id="mini_bar_25" class="mini-bar"></div>
+        <div id="mini_bar_26" class="mini-bar"></div>
+        <div id="mini_bar_27" class="mini-bar"></div>
+        <div id="mini_bar_28" class="mini-bar"></div>
+        <div id="mini_bar_29" class="mini-bar"></div>
+        <div id="mini_bar_30" class="mini-bar"></div>
+        <div id="mini_bar_31" class="mini-bar"></div>
+        <div id="mini_bar_32" class="mini-bar"></div>
+        <div id="mini_bar_33" class="mini-bar"></div>
+        <div id="mini_bar_34" class="mini-bar"></div>
+        <div id="mini_bar_35" class="mini-bar"></div>
+        <div id="mini_bar_36" class="mini-bar"></div>
+        <div id="mini_bar_37" class="mini-bar"></div>
+        <div id="mini_bar_38" class="mini-bar"></div>
+        <div id="mini_bar_39" class="mini-bar"></div>
+        <div id="mini_bar_40" class="mini-bar"></div>
+        <div id="mini_bar_41" class="mini-bar"></div>
+        <div id="mini_bar_42" class="mini-bar"></div>
+        <div id="mini_bar_43" class="mini-bar"></div>
+        <div id="mini_bar_44" class="mini-bar"></div>
+        <div id="mini_bar_45" class="mini-bar"></div>
+        <div id="mini_bar_46" class="mini-bar"></div>
+        <div id="mini_bar_47" class="mini-bar"></div>
+        <div id="mini_bar_48" class="mini-bar"></div>
+        <div id="mini_bar_49" class="mini-bar"></div>
+        <div id="mini_bar_50" class="mini-bar"></div>
+        <div id="mini_bar_51" class="mini-bar"></div>
+        <div id="mini_bar_52" class="mini-bar"></div>
+        <div id="mini_bar_53" class="mini-bar"></div>
+        <div id="mini_bar_54" class="mini-bar"></div>
+        <div id="mini_bar_55" class="mini-bar"></div>
+        <div id="mini_bar_56" class="mini-bar"></div>
+        <div id="mini_bar_57" class="mini-bar"></div>
+        <div id="mini_bar_58" class="mini-bar"></div>
+        <div id="mini_bar_59" class="mini-bar"></div>
+        <div id="mini_bar_60" class="mini-bar"></div>
+        <div id="mini_bar_61" class="mini-bar"></div>
+        <div id="mini_bar_62" class="mini-bar"></div>
+        <div id="mini_bar_63" class="mini-bar"></div>
+        <div id="mini_bar_64" class="mini-bar"></div>
+        <div id="mini_bar_65" class="mini-bar"></div>
+        <div id="mini_bar_66" class="mini-bar"></div>
+        <div id="mini_bar_67" class="mini-bar"></div>
+        <div id="mini_bar_68" class="mini-bar"></div>
+        <div id="mini_bar_69" class="mini-bar"></div>
+        <div id="mini_bar_70" class="mini-bar"></div>
+        <div id="mini_bar_71" class="mini-bar"></div>
+        <div id="mini_bar_72" class="mini-bar"></div>
+        <div id="mini_bar_73" class="mini-bar"></div>
+        <div id="mini_bar_74" class="mini-bar"></div>
+        <div id="mini_bar_75" class="mini-bar"></div>
+        <div id="mini_bar_76" class="mini-bar"></div>
+        <div id="mini_bar_77" class="mini-bar"></div>
+        <div id="mini_bar_78" class="mini-bar"></div>
+        <div id="mini_bar_79" class="mini-bar"></div>
+        <div id="mini_bar_80" class="mini-bar"></div>
+        <div id="mini_bar_81" class="mini-bar"></div>
+        <div id="mini_bar_82" class="mini-bar"></div>
+        <div id="mini_bar_83" class="mini-bar"></div>
+        <div id="mini_bar_84" class="mini-bar"></div>
+        <div id="mini_bar_85" class="mini-bar"></div>
+        <div id="mini_bar_86" class="mini-bar"></div>
+        <div id="mini_bar_87" class="mini-bar"></div>
+        <div id="mini_bar_88" class="mini-bar"></div>
+        <div id="mini_bar_89" class="mini-bar"></div>
+        <div id="mini_bar_90" class="mini-bar"></div>
+        <div id="mini_bar_91" class="mini-bar"></div>
+        <div id="mini_bar_92" class="mini-bar"></div>
+        <div id="mini_bar_93" class="mini-bar"></div>
+        <div id="mini_bar_94" class="mini-bar"></div>
+        <div id="mini_bar_95" class="mini-bar"></div>
+      </div>
       <div id="code_scroll_track" class="code-scroll-track"></div>
       <div id="code_scroll_thumb" class="code-scroll-thumb"></div>
       <textarea id="code_editor" class="code-editor" rows="20" cols="60"></textarea>
       <div id="code_footer" class="code-footer"></div>
       <div id="code_diag" class="code-diag"><img src="assets/icons/circle-dot.png"/><span id="code_diag_text"></span></div>
+
+      <!-- Blueprint workspace (F9): nodes/wires are a fixed pool the driver
+           positions from the compiled .ember graph; code readout below. -->
+      <div id="bp_pane" class="bp-pane">
+        <div class="bp-head">
+          <span class="bp-title" id="bp_title"></span>
+          <span class="bp-status" id="bp_status"></span>
+          <button id="bp_compile" class="import-btn">Recompile</button>
+          <div class="bp-palette">
+          <button id="bp_add_tick" class="import-btn">+EventTick</button>
+          <button id="bp_add_move" class="import-btn">+MoveBy</button>
+          <button id="bp_add_branch" class="import-btn">+Branch</button>
+          <button id="bp_add_delay" class="import-btn">+Delay</button>
+          <button id="bp_add_var" class="import-btn">+SetVariable</button>
+          <button id="bp_add_log" class="import-btn">+Log</button>
+          </div>
+        </div>
+        <div id="bp_canvas" class="bp-canvas">
+          <div id="bp_link_preview" class="bp-wire"></div>
+          <div id="bp_wire_0" class="bp-wire"></div>
+          <div id="bp_wire_1" class="bp-wire"></div>
+          <div id="bp_wire_2" class="bp-wire"></div>
+          <div id="bp_wire_3" class="bp-wire"></div>
+          <div id="bp_wire_4" class="bp-wire"></div>
+          <div id="bp_wire_5" class="bp-wire"></div>
+          <div id="bp_wire_6" class="bp-wire"></div>
+          <div id="bp_wire_7" class="bp-wire"></div>
+          <div id="bp_wire_8" class="bp-wire"></div>
+          <div id="bp_wire_9" class="bp-wire"></div>
+          <div id="bp_wire_10" class="bp-wire"></div>
+          <div id="bp_wire_11" class="bp-wire"></div>
+          <div id="bp_wire_12" class="bp-wire"></div>
+          <div id="bp_wire_13" class="bp-wire"></div>
+          <div id="bp_wire_14" class="bp-wire"></div>
+          <div id="bp_wire_15" class="bp-wire"></div>
+          <div id="bp_wire_16" class="bp-wire"></div>
+          <div id="bp_wire_17" class="bp-wire"></div>
+          <div id="bp_wire_18" class="bp-wire"></div>
+          <div id="bp_wire_19" class="bp-wire"></div>
+          <div id="bp_wire_20" class="bp-wire"></div>
+          <div id="bp_wire_21" class="bp-wire"></div>
+          <div id="bp_wire_22" class="bp-wire"></div>
+          <div id="bp_wire_23" class="bp-wire"></div>
+          <div id="bp_wire_24" class="bp-wire"></div>
+          <div id="bp_wire_25" class="bp-wire"></div>
+          <div id="bp_wire_26" class="bp-wire"></div>
+          <div id="bp_wire_27" class="bp-wire"></div>
+          <div id="bp_wire_28" class="bp-wire"></div>
+          <div id="bp_wire_29" class="bp-wire"></div>
+          <div id="bp_wire_30" class="bp-wire"></div>
+          <div id="bp_wire_31" class="bp-wire"></div>
+          <div id="bp_node_0" class="bp-node"><span id="bp_node_t_0"></span></div>
+          <div id="bp_node_1" class="bp-node"><span id="bp_node_t_1"></span></div>
+          <div id="bp_node_2" class="bp-node"><span id="bp_node_t_2"></span></div>
+          <div id="bp_node_3" class="bp-node"><span id="bp_node_t_3"></span></div>
+          <div id="bp_node_4" class="bp-node"><span id="bp_node_t_4"></span></div>
+          <div id="bp_node_5" class="bp-node"><span id="bp_node_t_5"></span></div>
+          <div id="bp_node_6" class="bp-node"><span id="bp_node_t_6"></span></div>
+          <div id="bp_node_7" class="bp-node"><span id="bp_node_t_7"></span></div>
+          <div id="bp_node_8" class="bp-node"><span id="bp_node_t_8"></span></div>
+          <div id="bp_node_9" class="bp-node"><span id="bp_node_t_9"></span></div>
+          <div id="bp_node_10" class="bp-node"><span id="bp_node_t_10"></span></div>
+          <div id="bp_node_11" class="bp-node"><span id="bp_node_t_11"></span></div>
+          <div id="bp_node_12" class="bp-node"><span id="bp_node_t_12"></span></div>
+          <div id="bp_node_13" class="bp-node"><span id="bp_node_t_13"></span></div>
+          <div id="bp_node_14" class="bp-node"><span id="bp_node_t_14"></span></div>
+          <div id="bp_node_15" class="bp-node"><span id="bp_node_t_15"></span></div>
+        </div>
+        <div id="bp_code" class="bp-code"></div>
+      </div>
+
+      <!-- Shader workspace (F9): dataflow graph compiled by shader_graph. -->
+      <div id="sh_pane" class="bp-pane">
+        <div class="bp-head">
+          <span class="bp-title" id="sh_title"></span>
+          <span class="bp-status" id="sh_status"></span>
+          <button id="sh_compile" class="import-btn">Recompile</button>
+          <div class="bp-palette">
+          <button id="sh_add_sprite" class="import-btn">+SpriteTex</button>
+          <button id="sh_add_color" class="import-btn">+ConstColor</button>
+          <button id="sh_add_mix" class="import-btn">+Mix</button>
+          <button id="sh_add_time" class="import-btn">+TimePulse</button>
+          <button id="sh_add_discard" class="import-btn">+ThresholdDiscard</button>
+          <button id="sh_add_output" class="import-btn">+Output</button>
+          </div>
+        </div>
+        <div id="sh_canvas" class="bp-canvas">
+          <div id="sh_link_preview" class="bp-wire"></div>
+          <div id="sh_wire_0" class="bp-wire"></div>
+          <div id="sh_wire_1" class="bp-wire"></div>
+          <div id="sh_wire_2" class="bp-wire"></div>
+          <div id="sh_wire_3" class="bp-wire"></div>
+          <div id="sh_wire_4" class="bp-wire"></div>
+          <div id="sh_wire_5" class="bp-wire"></div>
+          <div id="sh_wire_6" class="bp-wire"></div>
+          <div id="sh_wire_7" class="bp-wire"></div>
+          <div id="sh_wire_8" class="bp-wire"></div>
+          <div id="sh_wire_9" class="bp-wire"></div>
+          <div id="sh_wire_10" class="bp-wire"></div>
+          <div id="sh_wire_11" class="bp-wire"></div>
+          <div id="sh_wire_12" class="bp-wire"></div>
+          <div id="sh_wire_13" class="bp-wire"></div>
+          <div id="sh_wire_14" class="bp-wire"></div>
+          <div id="sh_wire_15" class="bp-wire"></div>
+          <div id="sh_wire_16" class="bp-wire"></div>
+          <div id="sh_wire_17" class="bp-wire"></div>
+          <div id="sh_wire_18" class="bp-wire"></div>
+          <div id="sh_wire_19" class="bp-wire"></div>
+          <div id="sh_wire_20" class="bp-wire"></div>
+          <div id="sh_wire_21" class="bp-wire"></div>
+          <div id="sh_wire_22" class="bp-wire"></div>
+          <div id="sh_wire_23" class="bp-wire"></div>
+          <div id="sh_wire_24" class="bp-wire"></div>
+          <div id="sh_wire_25" class="bp-wire"></div>
+          <div id="sh_wire_26" class="bp-wire"></div>
+          <div id="sh_wire_27" class="bp-wire"></div>
+          <div id="sh_wire_28" class="bp-wire"></div>
+          <div id="sh_wire_29" class="bp-wire"></div>
+          <div id="sh_wire_30" class="bp-wire"></div>
+          <div id="sh_wire_31" class="bp-wire"></div>
+          <div id="sh_node_0" class="bp-node"><span id="sh_node_t_0"></span></div>
+          <div id="sh_node_1" class="bp-node"><span id="sh_node_t_1"></span></div>
+          <div id="sh_node_2" class="bp-node"><span id="sh_node_t_2"></span></div>
+          <div id="sh_node_3" class="bp-node"><span id="sh_node_t_3"></span></div>
+          <div id="sh_node_4" class="bp-node"><span id="sh_node_t_4"></span></div>
+          <div id="sh_node_5" class="bp-node"><span id="sh_node_t_5"></span></div>
+          <div id="sh_node_6" class="bp-node"><span id="sh_node_t_6"></span></div>
+          <div id="sh_node_7" class="bp-node"><span id="sh_node_t_7"></span></div>
+          <div id="sh_node_8" class="bp-node"><span id="sh_node_t_8"></span></div>
+          <div id="sh_node_9" class="bp-node"><span id="sh_node_t_9"></span></div>
+          <div id="sh_node_10" class="bp-node"><span id="sh_node_t_10"></span></div>
+          <div id="sh_node_11" class="bp-node"><span id="sh_node_t_11"></span></div>
+          <div id="sh_node_12" class="bp-node"><span id="sh_node_t_12"></span></div>
+          <div id="sh_node_13" class="bp-node"><span id="sh_node_t_13"></span></div>
+          <div id="sh_node_14" class="bp-node"><span id="sh_node_t_14"></span></div>
+          <div id="sh_node_15" class="bp-node"><span id="sh_node_t_15"></span></div>
+        </div>
+        <div id="sh_code" class="bp-code"></div>
+      </div>
 
       <div id="panel_inspector" class="panel inspector">
         <div class="panel-title"><img src="assets/icons/cube.png" class="title-ico"/>Details
@@ -2822,6 +3169,51 @@
           <button id="import_browse" class="import-btn">Desktop...</button>
           <button id="import_apply" class="import-btn">Import</button>
           <button id="import_cancel" class="import-btn">Cancel</button>
+        </div>
+      </div>
+
+      <!-- New Project (F8): name + location; preview and error below. -->
+      <div id="np_backdrop" class="import-backdrop"></div>
+      <div id="np_modal" class="import-picker project-modal">
+        <div class="import-head">
+          <span class="import-title">New Project</span>
+        </div>
+        <div class="project-field">
+          <span class="project-label">Name</span>
+          <input type="text" id="np_name" value="" />
+        </div>
+        <div class="project-field">
+          <span class="project-label">Location</span>
+          <input type="text" id="np_dir" value="" />
+        </div>
+        <div class="import-dir" id="np_preview"></div>
+        <div class="import-foot">
+          <span id="np_error" class="import-status"></span>
+          <button id="np_create" class="import-btn">Create</button>
+          <button id="np_cancel" class="import-btn">Cancel</button>
+        </div>
+      </div>
+
+      <!-- Open Project (F8): candidate roots found on disk. -->
+      <div id="op_backdrop" class="import-backdrop"></div>
+      <div id="op_modal" class="import-picker project-modal-open">
+        <div class="import-head">
+          <span class="import-title">Open Project</span>
+        </div>
+        <div class="import-list">
+          <div id="op_row_0" class="import-row"></div>
+          <div id="op_row_1" class="import-row"></div>
+          <div id="op_row_2" class="import-row"></div>
+          <div id="op_row_3" class="import-row"></div>
+          <div id="op_row_4" class="import-row"></div>
+          <div id="op_row_5" class="import-row"></div>
+          <div id="op_row_6" class="import-row"></div>
+          <div id="op_row_7" class="import-row"></div>
+        </div>
+        <div class="import-foot">
+          <span id="op_status" class="import-status"></span>
+          <button id="op_open" class="import-btn">Open</button>
+          <button id="op_cancel" class="import-btn">Cancel</button>
         </div>
       </div>
     </div>

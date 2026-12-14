@@ -23,6 +23,8 @@ const script = @import("script");
 const assets = @import("assets");
 const layout_rmlui = @import("layout_rmlui.zig");
 const viewport_mod = @import("viewport_data.zig");
+const weave_layout = @import("weave_layout.zig");
+const code_pane_data = @import("code_pane_data.zig");
 const rmlui_ui = @import("rmlui_ui.zig");
 const theme_meta = @import("ui/theme.zig");
 const command_meta = @import("ui/command_registry.zig");
@@ -62,7 +64,7 @@ pub const action_count = action_ids.len;
 
 pub const ActionKind = enum {
     menu_file, menu_edit, menu_asset, menu_object, menu_component, menu_view, menu_help, menu_layout,
-    act_new_scene, act_open_scene, act_save, act_save_as, act_new_project, act_recover_autosave,
+    act_new_scene, act_open_scene, act_save, act_save_as, act_new_project, act_open_project, act_recover_autosave,
     act_discard_autosave, act_quit,
     act_undo, act_redo, act_duplicate, act_delete, act_prefab,
     act_new_script, act_quick_open, act_import,
@@ -73,7 +75,7 @@ pub const ActionKind = enum {
     act_toggle_hierarchy, act_toggle_inspector, act_toggle_project, act_toggle_console,
     act_save_layout, act_load_layout, act_reset_layout, act_about, act_clear_console,
     layout_default, layout_2by3, layout_4split, layout_tall, layout_wide, layout_full,
-    tab_scene, tab_game, tab_script, dock_project, dock_console, dock_debug,
+    tab_scene, tab_game, tab_script, tab_weave, tab_shader, dock_project, dock_console, dock_debug,
     tool_cursor, tool_tile, tool_move, tool_rotate, tool_scale, tool_grid, tool_snap, tool_space,
     tool_play, tool_pause, tool_step, tool_stop, tool_frame,
     hierarchy_add, hierarchy_collapse, inspector_lock, code_edit, code_save, code_reload, code_goto, hierarchy_float, inspector_float, left_tab_hierarchy, left_tab_inspector, dbg_step, dbg_play, dbg_break, dbg_parallel,
@@ -89,13 +91,13 @@ pub const ActionKind = enum {
 
 pub const action_ids = [_][:0]const u8{
     "menu_file",          "menu_edit",       "menu_asset",         "menu_object",    "menu_component",       "menu_view",            "menu_help",           "tool_layout",
-    "act_new_scene",      "act_open_scene",  "act_save",           "act_save_as",    "act_new_project",      "act_recover_autosave",
+    "act_new_scene",      "act_open_scene",  "act_save",           "act_save_as",    "act_new_project",      "act_open_project",      "act_recover_autosave",
     "act_discard_autosave", "act_quit",             "act_undo",            "act_redo",
     "act_duplicate",      "act_delete",      "act_prefab",         "act_new_script", "act_quick_open",       "act_import",           "act_create",          "act_spawn_sprite",
     "act_attach_script",  "act_set_parent",  "act_detach",         "act_add_rb",     "act_add_col",          "act_remove_rb",        "act_add_light_point", "act_add_light_spot",
     "act_add_light_dir",  "act_light_torch", "act_light_campfire", "act_light_moon", "act_toggle_hierarchy", "act_toggle_inspector", "act_toggle_project",  "act_toggle_console",
     "act_save_layout",    "act_load_layout", "act_layout_default", "act_about",      "console_clear",        "layout_default",       "layout_2by3",         "layout_4split",
-    "layout_tall",        "layout_wide",     "layout_full",        "tab_scene",      "tab_game",             "tab_script",           "dock_project",        "dock_console",
+    "layout_tall",        "layout_wide",     "layout_full",        "tab_scene",      "tab_game",             "tab_script",           "tab_weave",        "tab_shader",           "dock_project",        "dock_console",
     "dock_debug",         "tool_cursor",     "tool_tile",          "tool_move",      "tool_rotate",          "tool_scale",           "tool_grid",           "tool_snap",
     "tool_space",         "tool_play",       "tool_pause",         "tool_step",      "tool_stop",            "tool_frame",           "hierarchy_add",       "hierarchy_collapse",
     "inspector_lock",     "code_edit",       "code_save",          "code_reload",    "code_goto",            "hierarchy_float",      "inspector_float",     "left_tab_hierarchy",
@@ -190,7 +192,7 @@ fn formatDate(buf: []u8, mtime_ns: i96) []const u8 {
 /// What a content-browser tile is. The extension (and, for `.zson`, where it
 /// lives) decides it; the tile icon, the click action and the type filter all
 /// read this one classification.
-const AssetKind = enum { script, scene, prefab, image, audio, font, tilemap, tileset, text, data, other, folder };
+const AssetKind = enum { script, scene, prefab, image, audio, font, tilemap, tileset, text, data, resource, other, folder };
 
 fn assetKindOf(path: []const u8) AssetKind {
     const ext = std.fs.path.extension(path);
@@ -208,6 +210,7 @@ fn assetKindOf(path: []const u8) AssetKind {
     if (std.mem.eql(u8, ext, ".tilemap") or std.mem.eql(u8, ext, ".tm")) return .tilemap;
     if (std.mem.eql(u8, ext, ".tileset") or std.mem.eql(u8, ext, ".ts")) return .tileset;
     if (std.mem.eql(u8, ext, ".md") or std.mem.eql(u8, ext, ".txt")) return .text;
+    if (std.mem.eql(u8, ext, ".ember")) return .resource;
     if (std.mem.eql(u8, ext, ".json") or std.mem.eql(u8, ext, ".toml") or
         std.mem.eql(u8, ext, ".config")) return .data;
     return .other;
@@ -226,6 +229,7 @@ fn kindLabel(kind: AssetKind) []const u8 {
         .tileset => "Tile set",
         .text => "Text",
         .data => "Data",
+        .resource => "Resource",
         .other => "File",
         .folder => "Folder",
     };
@@ -407,7 +411,7 @@ fn matchesFilter(kind: AssetKind, filter: BrowserFilter) bool {
         .scene => kind == .scene or kind == .prefab or kind == .tilemap or kind == .tileset,
         .image => kind == .image,
         .audio => kind == .audio,
-        .data => kind == .data or kind == .font or kind == .other,
+        .data => kind == .data or kind == .resource or kind == .font or kind == .other,
     };
 }
 
@@ -471,6 +475,7 @@ fn kindIcon(kind: AssetKind) []const u8 {
         .tileset => "assets/icons/tiles.png",
         .text => "assets/icons/file.png",
         .data => "assets/icons/layers.png",
+        .resource => "assets/icons/layers.png",
         .other => "assets/icons/file.png",
         .folder => "assets/icons/folder.png",
     };
@@ -948,6 +953,38 @@ fn pathUpClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]cons
 /// One fixed row of the import picker.
 const PickerRow = struct { drv: *UiDriver, slot: usize };
 
+/// One canvas drag (Blueprint/Shader node): grab offset + start position
+/// for Escape-restore, and the queued persist on release (F9).
+/// One queued graph edit (F9), applied by `main` in preFrame and reloaded.
+const GraphOp = struct {
+    kind: enum { add, delete_node, rewire, set_label } = .add,
+    node_kind: [48:0]u8 = @splat(0),
+    label: [48:0]u8 = @splat(0),
+    node_id: u32 = 0,
+    to_id: u32 = 0,
+    x: f32 = 0,
+    y: f32 = 0,
+    from_else: bool = false,
+};
+
+const PaletteBtn = struct { drv: *UiDriver, is_shader: bool, kind: [*:0]const u8 };
+
+const CanvasDrag = struct {
+    active_idx: ?usize = null,
+    dx: f32 = 0,
+    dy: f32 = 0,
+    start_x: f32 = 0,
+    start_y: f32 = 0,
+    persist_pending: bool = false,
+    persist_id: u32 = 0,
+    persist_x: f32 = 0,
+    persist_y: f32 = 0,
+    /// Source node index while a rewire drag is running (from its right edge).
+    link_from: ?usize = null,
+    /// Branch else port: started from the lower half of the right edge.
+    link_else: bool = false,
+};
+
 fn pickerRowClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
     const row: *PickerRow = @ptrCast(@alignCast(user orelse return));
     row.drv.picker_selected = row.slot;
@@ -982,6 +1019,73 @@ fn pickerCancelClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:
 fn pickerBackdropClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
     const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
     drv.closeImportPicker();
+}
+
+fn copySentinel(dst: []u8, src: []const u8) void {
+    const n = @min(src.len, dst.len - 1);
+    @memcpy(dst[0..n], src[0..n]);
+    dst[n] = 0;
+}
+
+fn npFieldChange(drv: *UiDriver) void {
+    if (drv.view.getValue("np_name")) |v| copySentinel(&drv.np_name_buf, v);
+    if (drv.view.getValue("np_dir")) |v| copySentinel(&drv.np_dir_buf, v);
+    var buf: [384:0]u8 = @splat(0);
+    const text = std.fmt.bufPrint(&buf, "{s}/{s}", .{
+        std.mem.sliceTo(&drv.np_dir_buf, 0),
+        std.mem.sliceTo(&drv.np_name_buf, 0),
+    }) catch "";
+    drv.view.setText("np_preview", text);
+}
+
+fn npNameChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    npFieldChange(drv);
+}
+
+fn shCompileClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.sh_reload_pending = true;
+}
+
+fn paletteAddClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const ctx: *PaletteBtn = @ptrCast(@alignCast(user orelse return));
+    ctx.drv.queueGraphAdd(ctx.is_shader, ctx.kind);
+}
+
+fn bpCompileClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.bp_reload_pending = true;
+}
+
+fn npCreateClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    npFieldChange(drv);
+    drv.ed.new_project.submit(.{
+        .name = std.mem.sliceTo(&drv.np_name_buf, 0),
+        .dir = std.mem.sliceTo(&drv.np_dir_buf, 0),
+    });
+}
+
+fn npCancelClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.ed.new_project.cancel();
+}
+
+fn opRowClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const row: *PickerRow = @ptrCast(@alignCast(user orelse return));
+    row.drv.ed.open_project_selected = row.slot;
+}
+
+fn opOpenClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    const sel = drv.ed.open_project_selected orelse 0;
+    drv.ed.applyOpenProjectChoice(sel);
+}
+
+fn opCancelClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
+    const drv: *UiDriver = @ptrCast(@alignCast(user orelse return));
+    drv.ed.open_project_open = false;
 }
 
 fn pickerBrowseClick(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]const u8) callconv(.c) void {
@@ -1107,9 +1211,26 @@ fn scriptChange(user: ?*anyopaque, _: u64, _: u64, _: [*:0]const u8, _: [*:0]con
     @memcpy(drv.script_edit[0..n], value[0..n]);
     drv.script_edit[n] = 0;
     drv.pending_script_write = true;
+    // Buffer-backed editing: the hidden textarea is a mirror; an external
+    // write through it (probes, accessibility tools) reloads the buffer.
+    if (drv.edit_buffer_ready and drv.editing_script) {
+        drv.edit_buffer.load(std.mem.sliceTo(&drv.script_edit, 0)) catch {};
+        drv.edit_buffer.setCaret(drv.edit_buffer.text.len, false);
+    }
 }
 
 /// Unit vector for gizmo badges; the old helper was lost during a refactor.
+/// Byte offset where 1-based `line` starts in `text` (clamped at the end).
+fn bufferLineStart(text: []const u8, line: usize) usize {
+    var cur: usize = 1;
+    var i: usize = 0;
+    while (cur < line and i < text.len) {
+        if (text[i] == '\n') cur += 1;
+        i += 1;
+    }
+    return i;
+}
+
 fn norm2(x: f32, y: f32) [2]f32 {
     const len = @sqrt(x * x + y * y);
     if (len < 0.0001) return .{ 1, 0 };
@@ -1210,6 +1331,56 @@ pub const UiDriver = struct {
     sort_ctx: [4]SortCtx = undefined,
     crumb_ctx: [6]CrumbCtx = undefined,
     picker_ctx: [picker_rows]PickerRow = undefined,
+    /// Project dialogs (F8): New Project input buffers + modal visibility
+    /// mirrors; Open Project rows read the editor's scanned candidates.
+    np_shown: bool = false,
+    np_name_buf: [128:0]u8 = @splat(0),
+    np_dir_buf: [256:0]u8 = @splat(0),
+    op_shown: bool = false,
+    op_ctx: [8]PickerRow = undefined,
+    /// Blueprint workspace (F9): graph loaded+compiled by `main` outside the
+    /// frame; the driver only positions the fixed DOM pools from it.
+    bp_reload_pending: bool = false,
+    bp_path_buf: [256:0]u8 = @splat(0),
+    bp_status_buf: [256:0]u8 = @splat(0),
+    bp_code_buf: [8192:0]u8 = @splat(0),
+    bp_markup_buf: [16384:0]u8 = @splat(0),
+    bp_node_count: usize = 0,
+    bp_node_ids: [32]u32 = @splat(0),
+    bp_node_kind: [32][48:0]u8 = @splat(@splat(0)),
+    bp_link_count: usize = 0,
+    bp_link_from: [32]u32 = @splat(0),
+    bp_link_to: [32]u32 = @splat(0),
+    bp_placed: [32]weave_layout.Placed = @splat(.{ .id = 0, .x = 0, .y = 0, .depth = 0 }),
+    /// Shader workspace (F9): same pool pattern as Blueprint, filled by
+    /// `main` from a `Shader` .ember graph compiled by shader_graph.
+    sh_reload_pending: bool = false,
+    sh_path_buf: [256:0]u8 = @splat(0),
+    sh_status_buf: [256:0]u8 = @splat(0),
+    sh_code_buf: [8192:0]u8 = @splat(0),
+    sh_markup_buf: [16384:0]u8 = @splat(0),
+    sh_node_count: usize = 0,
+    sh_node_ids: [32]u32 = @splat(0),
+    sh_node_kind: [32][48:0]u8 = @splat(@splat(0)),
+    sh_link_count: usize = 0,
+    sh_link_from: [32]u32 = @splat(0),
+    sh_link_to: [32]u32 = @splat(0),
+    sh_placed: [32]weave_layout.Placed = @splat(.{ .id = 0, .x = 0, .y = 0, .depth = 0 }),
+    bp_drag: CanvasDrag = .{},
+    sh_drag: CanvasDrag = .{},
+    bp_sel: ?usize = null,
+    sh_sel: ?usize = null,
+    bp_op: GraphOp = .{},
+    sh_op: GraphOp = .{},
+    bp_op_pending: bool = false,
+    sh_op_pending: bool = false,
+    bp_pal_ctx: [6]PaletteBtn = undefined,
+    sh_pal_ctx: [6]PaletteBtn = undefined,
+    bp_node_label: [32][48:0]u8 = @splat(@splat(0)),
+    sh_node_label: [32][48:0]u8 = @splat(@splat(0)),
+    rename_active: bool = false,
+    rename_is_shader: bool = false,
+    rename_buf: [64:0]u8 = @splat(0),
     outline_ctx: [8]OutlineCtx = undefined,
     outline_lines: [8]usize = @splat(0),
     /// Last indent written per outliner row; -1 means "never written".
@@ -1391,21 +1562,36 @@ pub const UiDriver = struct {
     /// What the scroll rail currently shows; styles are written only on change.
     rail_state: [7]f32 = @splat(-1),
     error_line: usize = 0,
+    /// F9 semantic diagnostics cache (hash of last scanned source).
+    sem_hash: u64 = 0,
+    sem_line: usize = 0,
+    sem_count: usize = 0,
+    sem_name: [64:0]u8 = @splat(0),
+    /// Buffer-backed editing (F5): the textarea is now only a mirror for
+    /// the save path/probes; the Buffer owns the text while editing.
+    edit_buffer: code_pane_data.Buffer = .{},
+    edit_buffer_ready: bool = false,
+    edit_markup_hash: u64 = 0,
+    /// Minimap line-length cache (rebuilt when the source hash changes).
+    mini_hash: u64 = 0,
+    mini_total: usize = 0,
+    mini_lens: [2048]u16 = @splat(0),
+    mini_class: [2048]u8 = @splat(0),
     code_path: [128:0]u8 = @splat(0),
     syntax_errors: usize = 0,
     code_view_buf: [32768:0]u8 = @splat(0),
     collapsed: [4]bool = @as([4]bool, @splat(false)),
     sections: [4]SectionCtx = undefined,
     hints: [6]HintCtx = undefined,
-    gen_values: [24]f32 = @splat(0),
-    gen_ctx: [24]GenCtx = undefined,
+    gen_values: [25]f32 = @splat(0),
+    gen_ctx: [25]GenCtx = undefined,
     command_hints: [command_meta.commands.len]HintCtx = undefined,
     hint_texts: [command_meta.commands.len][64:0]u8 = @splat(@splat(0)),
     last_search: [64:0]u8 = @splat(0),
     mirror_entity: ?ecs.Entity = null,
     x: [32:0]u8 = @splat(0),
     y: [32:0]u8 = @splat(0),
-    fields: [24][32:0]u8 = @splat(@splat(0)),
+    fields: [25][32:0]u8 = @splat(@splat(0)),
     last_geometry: ?layout_rmlui.Geometry = null,
     status_buf: [256:0]u8 = @splat(0),
     style_buf: [64:0]u8 = @splat(0),
@@ -1542,6 +1728,51 @@ pub const UiDriver = struct {
             self.picker_ctx[i] = .{ .drv = self, .slot = i };
             view.on(&id_buf, "click", pickerRowClick, &self.picker_ctx[i]);
             view.on(&id_buf, "dblclick", pickerRowDouble, &self.picker_ctx[i]);
+        }
+        view.on("bp_compile", "click", bpCompileClick, self);
+        view.on("sh_compile", "click", shCompileClick, self);
+        {
+            const bp_pal = [_]struct { id: [*:0]const u8, kind: [*:0]const u8 }{
+                .{ .id = "bp_add_tick", .kind = "EventTick" },
+                .{ .id = "bp_add_move", .kind = "MoveBy" },
+                .{ .id = "bp_add_branch", .kind = "Branch" },
+                .{ .id = "bp_add_delay", .kind = "Delay" },
+                .{ .id = "bp_add_var", .kind = "SetVariable" },
+                .{ .id = "bp_add_log", .kind = "Log" },
+            };
+            for (bp_pal, 0..) |pal, i| {
+                self.bp_pal_ctx[i] = .{ .drv = self, .is_shader = false, .kind = pal.kind };
+                view.on(pal.id, "click", paletteAddClick, &self.bp_pal_ctx[i]);
+            }
+            const sh_pal = [_]struct { id: [*:0]const u8, kind: [*:0]const u8 }{
+                .{ .id = "sh_add_sprite", .kind = "SpriteTex" },
+                .{ .id = "sh_add_color", .kind = "ConstColor" },
+                .{ .id = "sh_add_mix", .kind = "Mix" },
+                .{ .id = "sh_add_time", .kind = "TimePulse" },
+                .{ .id = "sh_add_discard", .kind = "ThresholdDiscard" },
+                .{ .id = "sh_add_output", .kind = "Output" },
+            };
+            for (sh_pal, 0..) |pal, i| {
+                self.sh_pal_ctx[i] = .{ .drv = self, .is_shader = true, .kind = pal.kind };
+                view.on(pal.id, "click", paletteAddClick, &self.sh_pal_ctx[i]);
+            }
+        }
+        view.on("np_create", "click", npCreateClick, self);
+        view.on("np_cancel", "click", npCancelClick, self);
+        view.on("np_backdrop", "click", npCancelClick, self);
+        view.on("np_name", "input", npNameChange, self);
+        view.on("np_name", "change", npNameChange, self);
+        view.on("np_dir", "input", npNameChange, self);
+        view.on("np_dir", "change", npNameChange, self);
+        view.on("op_open", "click", opOpenClick, self);
+        view.on("op_cancel", "click", opCancelClick, self);
+        view.on("op_backdrop", "click", opCancelClick, self);
+        for (0..8) |i| {
+            const row_id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "op_row_{d}", .{i}) catch continue;
+            id_buf[row_id.len] = 0;
+            self.op_ctx[i] = .{ .drv = self, .slot = i };
+            view.on(&id_buf, "click", opRowClick, &self.op_ctx[i]);
+            view.on(&id_buf, "dblclick", opRowClick, &self.op_ctx[i]);
         }
         view.on("browser_sort", "click", browserSortClick, self);
         view.on("browser_list", "click", browserListClick, self);
@@ -1685,6 +1916,374 @@ pub const UiDriver = struct {
         }
     }
 
+    /// One frame of canvas node dragging for a graph workspace (F9):
+    /// press picks the topmost node box under the pointer (right-edge zone
+    /// starts a rewire instead), motion carries it, release queues the
+    /// x/y persist or the rewire (main writes outside the frame), Escape
+    /// restores/cancels.
+    fn canvasDragPump(self: *UiDriver, drag: *CanvasDrag, placed: []weave_layout.Placed, ids: []const u32, kinds: []const [48:0]u8, is_blueprint: bool, sel: *?usize, op: *GraphOp, op_pending: *bool, comptime id_fmt: []const u8, input: *const platform.Input) void {
+        const geom = self.current_geometry;
+        if (input.mouse.pressed[0] and drag.active_idx == null and drag.link_from == null) {
+            var hit: ?usize = null;
+            var i = placed.len;
+            while (i > 0) {
+                i -= 1;
+                var id_buf: [24:0]u8 = undefined;
+                const id_text = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], id_fmt, .{i}) catch continue;
+                id_buf[id_text.len] = 0;
+                const b = self.view.box(&id_buf) orelse continue;
+                if (input.mouse.x >= b.x and input.mouse.x <= b.x + b.w and input.mouse.y >= b.y and input.mouse.y <= b.y + b.h) {
+                    hit = i;
+                    sel.* = i;
+                    if (input.mouse.x >= b.x + b.w - 14) {
+                        drag.link_from = i;
+                        // Branch else lives on the lower half of the right edge.
+                        drag.link_else = is_blueprint and i < kinds.len and
+                            std.mem.eql(u8, std.mem.sliceTo(&kinds[i], 0), "Branch") and
+                            input.mouse.y > b.y + b.h * 0.5;
+                    } else {
+                        drag.active_idx = i;
+                        drag.dx = input.mouse.x - (geom.left + 16 + placed[i].x);
+                        drag.dy = input.mouse.y - (geom.y0 + 78 + placed[i].y);
+                        drag.start_x = placed[i].x;
+                        drag.start_y = placed[i].y;
+                    }
+                    break;
+                }
+            }
+            if (hit == null and input.mouse.y > geom.y0 + 62) sel.* = null;
+        }
+        if (drag.link_from) |src| {
+            if (input.pressed(platform.glfw.KEY_ESCAPE)) {
+                drag.link_from = null;
+                drag.link_else = false;
+                return;
+            }
+            if (!input.mouse.buttons[0]) {
+                // Release: rewire onto the node under the pointer (not self).
+                var target: ?usize = null;
+                var i = placed.len;
+                while (i > 0) {
+                    i -= 1;
+                    if (i == src) continue;
+                    var id_buf: [24:0]u8 = undefined;
+                    const id_text = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], id_fmt, .{i}) catch continue;
+                    id_buf[id_text.len] = 0;
+                    const b = self.view.box(&id_buf) orelse continue;
+                    if (input.mouse.x >= b.x and input.mouse.x <= b.x + b.w and input.mouse.y >= b.y and input.mouse.y <= b.y + b.h) {
+                        target = i;
+                        break;
+                    }
+                }
+                if (target) |t| {
+                    op.* = .{ .kind = .rewire, .node_id = ids[src], .to_id = ids[t], .from_else = drag.link_else };
+                    op_pending.* = true;
+                    sel.* = t;
+                }
+                drag.link_from = null;
+                drag.link_else = false;
+            }
+            return;
+        }
+        const idx = drag.active_idx orelse return;
+        if (input.pressed(platform.glfw.KEY_ESCAPE)) {
+            placed[idx].x = drag.start_x;
+            placed[idx].y = drag.start_y;
+            drag.active_idx = null;
+            return;
+        }
+        if (input.mouse.buttons[0]) {
+            placed[idx].x = @max(0, input.mouse.x - geom.left - 16 - drag.dx);
+            placed[idx].y = @max(0, input.mouse.y - geom.y0 - 78 - drag.dy);
+        } else {
+            if (placed[idx].x != drag.start_x or placed[idx].y != drag.start_y) {
+                drag.persist_pending = true;
+                drag.persist_id = ids[idx];
+                drag.persist_x = placed[idx].x;
+                drag.persist_y = placed[idx].y;
+            }
+            drag.active_idx = null;
+        }
+    }
+
+    /// True while the buffer editor owns the keyboard: editing mode in the
+    /// script workspace, unless a find/goto/replace field has focus (those
+    /// keep their own typing + Enter behaviour).
+    fn bufferEditingActive(self: *UiDriver) bool {
+        if (!self.editing_script or !self.edit_buffer_ready or self.ed.workspace != .script) return false;
+        var fb: [32:0]u8 = @splat(0);
+        const focus = self.view.focusId(&fb);
+        return !(std.mem.eql(u8, focus, "code_find") or std.mem.eql(u8, focus, "goto_line") or std.mem.eql(u8, focus, "code_replace"));
+    }
+
+    fn renameKey(self: *UiDriver, key: c_int) void {
+        const g = platform.glfw;
+        if (key == g.KEY_BACKSPACE) {
+            const cur = std.mem.sliceTo(&self.rename_buf, 0);
+            if (cur.len > 0) self.rename_buf[cur.len - 1] = 0;
+        } else if (key == g.KEY_ENTER or key == g.KEY_KP_ENTER) {
+            self.commitRename();
+        } else if (key == g.KEY_ESCAPE) {
+            self.rename_active = false;
+        }
+    }
+
+    fn commitRename(self: *UiDriver) void {
+        self.rename_active = false;
+        const sel = (if (self.rename_is_shader) self.sh_sel else self.bp_sel) orelse return;
+        const count = if (self.rename_is_shader) self.sh_node_count else self.bp_node_count;
+        if (sel >= count) return;
+        var op = GraphOp{ .kind = .set_label, .node_id = if (self.rename_is_shader) self.sh_node_ids[sel] else self.bp_node_ids[sel] };
+        copySentinel(&op.label, std.mem.sliceTo(&self.rename_buf, 0));
+        if (self.rename_is_shader) {
+            self.sh_op = op;
+            self.sh_op_pending = true;
+        } else {
+            self.bp_op = op;
+            self.bp_op_pending = true;
+        }
+        // Optimistic local label so the node renames before the reload lands.
+        const dst = if (self.rename_is_shader) &self.sh_node_label[sel] else &self.bp_node_label[sel];
+        copySentinel(dst, std.mem.sliceTo(&op.label, 0));
+    }
+
+    fn bufferKey(self: *UiDriver, key: c_int, shift: bool, ctrl: bool) void {
+        const buf = &self.edit_buffer;
+        const g = platform.glfw;
+        if (key == g.KEY_BACKSPACE) {
+            buf.deleteSelectionOrBefore() catch {};
+        } else if (key == g.KEY_DELETE) {
+            buf.deleteForward() catch {};
+        } else if (key == g.KEY_LEFT) {
+            buf.moveAllHoriz(-1, shift);
+        } else if (key == g.KEY_RIGHT) {
+            buf.moveAllHoriz(1, shift);
+        } else if (key == g.KEY_UP) {
+            self.bufferMoveLine(-1, shift);
+        } else if (key == g.KEY_DOWN) {
+            self.bufferMoveLine(1, shift);
+        } else if (key == g.KEY_HOME) {
+            buf.moveAllHomeEnd(true, shift);
+        } else if (key == g.KEY_END) {
+            buf.moveAllHomeEnd(false, shift);
+        } else if (key == g.KEY_ENTER or key == g.KEY_KP_ENTER) {
+            if (!ctrl) buf.insertText("\n") catch {};
+        } else if (key == g.KEY_TAB) {
+            if (!ctrl) buf.insertText("    ") catch {};
+        }
+    }
+
+    fn bufferMoveLine(self: *UiDriver, delta: i32, shift: bool) void {
+        self.edit_buffer.moveAllLines(delta, shift);
+    }
+
+    /// Byte offset under a pane position (gutter 40px, 7px cells, 19px
+    /// rows — the same metrics the highlighted markup is laid out with).
+    fn caretOffsetAt(self: *UiDriver, x: f32, y: f32) usize {
+        const buf = &self.edit_buffer;
+        const text = buf.textBytes();
+        const rect = self.code_rect;
+        const row_f = @floor(@max(y - rect.y, 0) / code_row_h);
+        const row: usize = @intFromFloat(row_f);
+        var total: usize = 1;
+        for (text) |ch| {
+            if (ch == '\n') total += 1;
+        }
+        const line = @min(self.code_scroll + row + 1, total);
+        const start = bufferLineStart(text, line);
+        const line_end = std.mem.indexOfScalarPos(u8, text, start, '\n') orelse text.len;
+        const col_f = @floor(@max(x - rect.x - 40, 0) / 7.0);
+        const col_off: usize = @intFromFloat(col_f);
+        return start + @min(col_off, line_end - start);
+    }
+
+    fn placeCaretAt(self: *UiDriver, x: f32, y: f32, shift: bool) void {
+        self.edit_buffer.setCaret(self.caretOffsetAt(x, y), shift);
+    }
+
+    /// Mirrors the buffer into the legacy `script_edit` sentinel the save
+    /// path flushes from (and the hidden textarea probes read).
+    fn syncEditMirror(self: *UiDriver) void {
+        if (!self.edit_buffer_ready) return;
+        const bytes = self.edit_buffer.textBytes();
+        const n = @min(bytes.len, self.script_edit.len - 1);
+        @memcpy(self.script_edit[0..n], bytes[0..n]);
+        self.script_edit[n] = 0;
+        self.view.setValue("code_editor", &self.script_edit);
+    }
+
+    /// Minimap click: scrolls so the clicked fraction sits at the top and
+    /// makes that line current (VSCode behaviour).
+    fn minimapJump(self: *UiDriver, y: f32) void {
+        const rect = self.code_rect;
+        if (rect.h <= 0) return;
+        const total = @max(self.mini_total, 1);
+        const frac = std.math.clamp((y - rect.y) / rect.h, 0, 1);
+        const rows = self.codeWindowRows();
+        const max_scroll = total -| rows;
+        self.code_scroll = @min(@as(usize, @intFromFloat(frac * @as(f32, @floatFromInt(total)))), max_scroll);
+        self.goto_line = @min(self.code_scroll + 1, total);
+    }
+
+    /// Minimap (F5): line-length bars scaled into the pane's right edge with
+    /// a viewport rectangle. Line lengths cache by source hash.
+    fn syncMinimap(self: *UiDriver, src: []const u8) void {
+        const active = self.ed.workspace == .script;
+        self.view.setVisible("code_minimap", active);
+        if (!active) return;
+        var hash: u64 = 1469598103934665603;
+        for (src) |ch| {
+            hash ^= ch;
+            hash *%= 1099511628211;
+        }
+        if (hash != self.mini_hash) {
+            self.mini_hash = hash;
+            self.mini_total = 0;
+            var idx: usize = 0;
+            var start: usize = 0;
+            while (start <= src.len) {
+                const end = std.mem.indexOfScalarPos(u8, src, start, '\n') orelse src.len;
+                const line = src[start..end];
+                if (idx < self.mini_lens.len) {
+                    self.mini_lens[idx] = @intCast(@min(line.len, std.math.maxInt(u16)));
+                    self.mini_class[idx] = miniClassify(line);
+                }
+                idx += 1;
+                if (end == src.len) break;
+                start = end + 1;
+            }
+            self.mini_total = idx;
+        }
+        const rect = self.code_rect;
+        self.px("code_minimap", "left", rect.x + rect.w - 64);
+        self.px("code_minimap", "top", rect.y);
+        self.px("code_minimap", "height", rect.h);
+        if (rect.h < 30 or self.mini_total == 0) return;
+        const bars_cap: usize = @min(96, @max(@as(usize, @intFromFloat(rect.h / 3)), 1));
+        const step = (self.mini_total + bars_cap - 1) / bars_cap;
+        for (0..96) |i| {
+            var bar_buf: [24:0]u8 = undefined;
+            const bar_id = std.fmt.bufPrint(bar_buf[0 .. bar_buf.len - 1], "mini_bar_{d}", .{i}) catch continue;
+            bar_buf[bar_id.len] = 0;
+            const line_idx = i * step;
+            const visible = i < bars_cap and line_idx < self.mini_total;
+            self.view.setVisible(&bar_buf, visible);
+            if (!visible) continue;
+            const cls = self.mini_class[@min(line_idx, self.mini_class.len - 1)];
+            self.view.setClass(&bar_buf, "kw", cls == 2);
+            self.view.setClass(&bar_buf, "com", cls == 1);
+            const len = self.mini_lens[@min(line_idx, self.mini_lens.len - 1)];
+            const w = 3 + 54 * @min(@as(f32, @floatFromInt(len)) / 100.0, 1.0);
+            self.px(&bar_buf, "left", 3);
+            self.px(&bar_buf, "top", @as(f32, @floatFromInt(i)) * 3);
+            self.px(&bar_buf, "width", w);
+        }
+        const total_f: f32 = @floatFromInt(self.mini_total);
+        const view_top = rect.h * (@as(f32, @floatFromInt(self.code_scroll)) / total_f);
+        const view_h = @max(rect.h * @as(f32, @floatFromInt(self.codeWindowRows())) / total_f, 8);
+        self.px("mini_view", "left", 0);
+        self.px("mini_view", "top", view_top);
+        self.px("mini_view", "height", view_h);
+    }
+
+    /// Caret + selection overlays, positioned like the gizmo (window coords
+    /// from code_rect). Selection is the bounding rect (exact for single
+    /// line; multi-line selections shade whole lines between the edges).
+    fn syncCaretOverlay(self: *UiDriver) void {
+        const show = self.bufferEditingActive();
+        self.view.setVisible("code_caret", show);
+        if (!show) {
+            self.view.setVisible("code_sel", false);
+            return;
+        }
+        const buf = &self.edit_buffer;
+        const rect = self.code_rect;
+        const rows = self.codeWindowRows();
+        const lc = buf.lineCol(buf.caret);
+        const row = lc.line -| 1;
+        if (row >= self.code_scroll and row < self.code_scroll + rows) {
+            self.px("code_caret", "left", rect.x + 40 + @as(f32, @floatFromInt(lc.col - 1)) * 7);
+            self.px("code_caret", "top", rect.y + @as(f32, @floatFromInt(row - self.code_scroll)) * code_row_h + 1);
+            self.view.setVisible("code_caret", true);
+        } else {
+            self.view.setVisible("code_caret", false);
+        }
+        // Extra carets (Ctrl+click): caret cells + per-extra selection rects.
+        for (0..16) |i| {
+            var cx_buf: [24:0]u8 = undefined;
+            const cx_id = std.fmt.bufPrint(cx_buf[0 .. cx_buf.len - 1], "code_caret_x_{d}", .{i}) catch continue;
+            cx_buf[cx_id.len] = 0;
+            var sx_buf: [24:0]u8 = undefined;
+            const sx_id = std.fmt.bufPrint(sx_buf[0 .. sx_buf.len - 1], "code_sel_x_{d}", .{i}) catch continue;
+            sx_buf[sx_id.len] = 0;
+            if (i >= buf.extra_count) {
+                self.view.setVisible(&cx_buf, false);
+                self.view.setVisible(&sx_buf, false);
+                continue;
+            }
+            const er = buf.extra_ranges[i];
+            const elc = buf.lineCol(er.caret);
+            const erow = elc.line -| 1;
+            const evisible = erow >= self.code_scroll and erow < self.code_scroll + rows;
+            self.view.setVisible(&cx_buf, evisible);
+            if (evisible) {
+                self.px(&cx_buf, "left", rect.x + 40 + @as(f32, @floatFromInt(elc.col - 1)) * 7);
+                self.px(&cx_buf, "top", rect.y + @as(f32, @floatFromInt(erow - self.code_scroll)) * code_row_h + 1);
+            }
+            const elo = @min(er.anchor, er.caret);
+            const ehi = @max(er.anchor, er.caret);
+            if (elo == ehi) {
+                self.view.setVisible(&sx_buf, false);
+                continue;
+            }
+            const ea = buf.lineCol(elo);
+            const eb = buf.lineCol(ehi);
+            const ex0 = rect.x + 40 + @as(f32, @floatFromInt(ea.col - 1)) * 7;
+            const ex1 = if (ea.line == eb.line)
+                rect.x + 40 + @as(f32, @floatFromInt(eb.col - 1)) * 7
+            else
+                rect.x + rect.w;
+            const ey0 = rect.y + @as(f32, @floatFromInt((ea.line - 1) -| self.code_scroll)) * code_row_h;
+            self.px(&sx_buf, "left", ex0);
+            self.px(&sx_buf, "top", ey0);
+            self.px(&sx_buf, "width", @max(ex1 - ex0, 7));
+            self.px(&sx_buf, "height", @as(f32, @floatFromInt(eb.line - ea.line + 1)) * code_row_h);
+            self.view.setVisible(&sx_buf, true);
+        }
+        // Bracket match highlight: the partner of the bracket at/before caret.
+        if (buf.matchingBracket(buf.caret)) |matched| {
+            const mlc = buf.lineCol(matched);
+            const mrow = mlc.line -| 1;
+            if (mrow >= self.code_scroll and mrow < self.code_scroll + rows) {
+                self.px("code_bracket", "left", rect.x + 40 + @as(f32, @floatFromInt(mlc.col - 1)) * 7 - 1);
+                self.px("code_bracket", "top", rect.y + @as(f32, @floatFromInt(mrow - self.code_scroll)) * code_row_h + 1);
+                self.view.setVisible("code_bracket", true);
+            } else {
+                self.view.setVisible("code_bracket", false);
+            }
+        } else {
+            self.view.setVisible("code_bracket", false);
+        }
+        const range = buf.selectionRange();
+        if (range[0] == range[1]) {
+            self.view.setVisible("code_sel", false);
+            return;
+        }
+        const a = buf.lineCol(range[0]);
+        const b = buf.lineCol(range[1]);
+        const x0 = rect.x + 40 + @as(f32, @floatFromInt(a.col - 1)) * 7;
+        const x1 = if (a.line == b.line)
+            rect.x + 40 + @as(f32, @floatFromInt(b.col - 1)) * 7
+        else
+            rect.x + rect.w;
+        const y0 = rect.y + @as(f32, @floatFromInt((a.line - 1) -| self.code_scroll)) * code_row_h;
+        self.px("code_sel", "left", x0);
+        self.px("code_sel", "top", y0);
+        self.px("code_sel", "width", @max(x1 - x0, 7));
+        self.px("code_sel", "height", @as(f32, @floatFromInt(b.line - a.line + 1)) * code_row_h);
+        self.view.setVisible("code_sel", true);
+    }
+
     pub fn pumpInput(self: *UiDriver, input: *const platform.Input) void {
         const m = mods(input);
         self.last_mouse_x = input.mouse.x;
@@ -1774,8 +2373,24 @@ pub const UiDriver = struct {
             }
             self.prev_buttons[b] = input.mouse.buttons[b];
         }
-        if (input.mouse.pressed[0] and self.overCodePane(input.mouse.x, input.mouse.y))
-            self.clickCodeRow(input.mouse.y);
+        if (self.ed.workspace == .weave) {
+            self.canvasDragPump(&self.bp_drag, self.bp_placed[0..self.bp_node_count], self.bp_node_ids[0..self.bp_node_count], self.bp_node_kind[0..self.bp_node_count], true, &self.bp_sel, &self.bp_op, &self.bp_op_pending, "bp_node_{d}", input);
+        } else if (self.ed.workspace == .shader) {
+            self.canvasDragPump(&self.sh_drag, self.sh_placed[0..self.sh_node_count], self.sh_node_ids[0..self.sh_node_count], self.sh_node_kind[0..self.sh_node_count], false, &self.sh_sel, &self.sh_op, &self.sh_op_pending, "sh_node_{d}", input);
+        }
+        if (input.mouse.pressed[0] and self.ed.workspace == .script and self.overBox("code_minimap", input.mouse.x, input.mouse.y)) {
+            self.minimapJump(input.mouse.y);
+        } else if (input.mouse.pressed[0] and self.overCodePane(input.mouse.x, input.mouse.y)) {
+            if (self.bufferEditingActive()) {
+                if (input.mouse.ctrl) {
+                    self.edit_buffer.toggleExtraCaret(self.caretOffsetAt(input.mouse.x, input.mouse.y));
+                } else {
+                    self.placeCaretAt(input.mouse.x, input.mouse.y, input.mouse.shift);
+                }
+            } else {
+                self.clickCodeRow(input.mouse.y);
+            }
+        }
         // This RmlUI build dispatches no right-click event, so the driver owns
         // the gesture: a right press inside a visible tile opens the file
         // menu, a left press anywhere else dismisses it. The hit test is the
@@ -1821,17 +2436,86 @@ pub const UiDriver = struct {
         if (!wheel_used and (input.mouse.wheel_x != 0 or input.mouse.wheel_y != 0))
             self.router.wheel(input.mouse.wheel_x, -input.mouse.wheel_y, m);
 
+        // Buffer-backed editing owns the keyboard while active (the main
+        // loop's shortcuts read the same Input directly, so Ctrl+S etc.
+        // still fire); RmlUI gets nothing, so the hidden textarea mirror
+        // never sees the keys either.
+        // Graph canvases: Delete removes the selected node (queued; main
+        // applies + persists in preFrame). Forwarded to RmlUI as well —
+        // no text field is focused in these workspaces.
+        if ((self.ed.workspace == .weave or self.ed.workspace == .shader) and
+            (input.pressed(platform.glfw.KEY_DELETE) or input.pressed(platform.glfw.KEY_BACKSPACE)))
+        {
+            if (self.ed.workspace == .weave) {
+                if (self.bp_sel) |sel| {
+                    if (sel < self.bp_node_ids.len and sel < self.bp_node_count) {
+                        self.bp_op = .{ .kind = .delete_node, .node_id = self.bp_node_ids[sel] };
+                        self.bp_op_pending = true;
+                        self.bp_sel = null;
+                    }
+                }
+            } else {
+                if (self.sh_sel) |sel| {
+                    if (sel < self.sh_node_ids.len and sel < self.sh_node_count) {
+                        self.sh_op = .{ .kind = .delete_node, .node_id = self.sh_node_ids[sel] };
+                        self.sh_op_pending = true;
+                        self.sh_sel = null;
+                    }
+                }
+            }
+        }
+        // F2 rename (F9): starts label editing on the selected graph node.
+        if (!self.rename_active and (self.ed.workspace == .weave or self.ed.workspace == .shader) and
+            input.pressed(platform.glfw.KEY_F2))
+        {
+            const is_sh = self.ed.workspace == .shader;
+            const sel = if (is_sh) self.sh_sel else self.bp_sel;
+            if (sel) |sel_idx| {
+                const count = if (is_sh) self.sh_node_count else self.bp_node_count;
+                if (sel_idx < count) {
+                    const label = if (is_sh) std.mem.sliceTo(&self.sh_node_label[sel_idx], 0) else std.mem.sliceTo(&self.bp_node_label[sel_idx], 0);
+                    const kind = if (is_sh) std.mem.sliceTo(&self.sh_node_kind[sel_idx], 0) else std.mem.sliceTo(&self.bp_node_kind[sel_idx], 0);
+                    copySentinel(&self.rename_buf, if (label.len > 0) label else kind);
+                    self.rename_is_shader = is_sh;
+                    self.rename_active = true;
+                }
+            }
+        }
+        const buf_edit = self.bufferEditingActive();
+        const consume_keys = buf_edit or self.rename_active;
         for (0..352) |k| {
-            if (input.pressed(@intCast(k))) self.router.key(@intCast(k), true, m);
-            if (input.keys[k] == 0 and self.prev_keys[k] != 0) self.router.key(@intCast(k), false, m);
+            if (input.pressed(@intCast(k))) {
+                if (self.rename_active) {
+                    self.renameKey(@intCast(k));
+                } else if (buf_edit) {
+                    self.bufferKey(@intCast(k), input.mouse.shift, input.mouse.ctrl);
+                } else {
+                    self.router.key(@intCast(k), true, m);
+                }
+            }
+            if (input.keys[k] == 0 and self.prev_keys[k] != 0) {
+                if (!consume_keys) self.router.key(@intCast(k), false, m);
+            }
             self.prev_keys[k] = input.keys[k];
         }
         const text = input.text.slice();
         if (text.len != 0) {
-            const n = @min(text.len, self.text_buf.len - 1);
-            @memcpy(self.text_buf[0..n], text[0..n]);
-            self.text_buf[n] = 0;
-            self.router.text(&self.text_buf);
+            if (self.rename_active) {
+                for (text) |ch| {
+                    if (ch == '\n' or ch == '\r') continue;
+                    const cur = std.mem.sliceTo(&self.rename_buf, 0);
+                    if (cur.len >= self.rename_buf.len - 1) break;
+                    self.rename_buf[cur.len] = ch;
+                    self.rename_buf[cur.len + 1] = 0;
+                }
+            } else if (buf_edit) {
+                if (!input.mouse.ctrl) self.edit_buffer.insertText(text) catch {};
+            } else {
+                const n = @min(text.len, self.text_buf.len - 1);
+                @memcpy(self.text_buf[0..n], text[0..n]);
+                self.text_buf[n] = 0;
+                self.router.text(&self.text_buf);
+            }
         }
         self.pointer_over_ui = self.router.pointerOverUi();
     }
@@ -2627,7 +3311,7 @@ pub const UiDriver = struct {
             "tool_grid",       "tool_snap",      "tool_play",        "tool_pause",
             "tool_step",       "tool_stop",      "tool_frame",       "dock_project",
             "dock_console",    "dock_debug",     "console_clear",    "tab_scene",
-            "tab_game",        "tab_script",     "hierarchy_add",    "hierarchy_collapse",
+            "tab_game",        "tab_script",     "tab_weave",    "tab_shader",       "hierarchy_add",    "hierarchy_collapse",
             "hierarchy_float", "folder_row_0",
             "inspector_float", "inspector_lock", "inspector_search", "add_rb",
             "add_col",         "remove_rb",      "tree_toggle_0",    "hierarchy_row_0",
@@ -2814,6 +3498,7 @@ pub const UiDriver = struct {
             .act_save => ed.requestSave(),
             .act_save_as => ed.requestSaveAs(),
             .act_new_project => ed.requestNewProject(),
+            .act_open_project => ed.requestOpenProject(),
             .act_recover_autosave => ed.requestRecoverAutosave(),
             .act_discard_autosave => ed.requestDiscardAutosave(),
             .act_quit => ed.requestQuit(),
@@ -2882,6 +3567,8 @@ pub const UiDriver = struct {
             .tab_scene => ed.workspace = .scene,
             .tab_game => ed.workspace = .game,
             .tab_script => ed.workspace = .script,
+            .tab_weave => ed.workspace = .weave,
+            .tab_shader => ed.workspace = .shader,
             .dock_project => self.dock = .project,
             .dock_console => self.dock = .console,
             .dock_debug => self.dock = .debug,
@@ -2910,16 +3597,25 @@ pub const UiDriver = struct {
             .code_edit => {
                 self.editing_script = !self.editing_script;
                 if (self.editing_script) {
+                    if (!self.edit_buffer_ready) {
+                        self.edit_buffer = code_pane_data.Buffer.init(std.heap.page_allocator);
+                        self.edit_buffer_ready = true;
+                    }
                     const text = std.mem.sliceTo(self.code_source, 0);
-                    const n = @min(text.len, self.script_edit.len - 1);
-                    @memcpy(self.script_edit[0..n], text[0..n]);
-                    self.script_edit[n] = 0;
-                    self.view.setValue("code_editor", &self.script_edit);
-                    self.view.focus("code_editor");
+                    self.edit_buffer.load(text) catch {};
+                    self.edit_buffer.markSaved();
+                    self.edit_buffer.setCaret(bufferLineStart(text, self.goto_line), false);
+                    self.edit_markup_hash = 0;
+                    self.syncEditMirror();
+                    // The buffer owns the keyboard now; the textarea stays
+                    // an unfocused mirror for the save path and probes.
+                    self.view.clearFocus();
                 }
             },
             .code_save => {
-                if (self.editing_script) {
+                if (self.editing_script and self.edit_buffer_ready) {
+                    self.syncEditMirror();
+                } else if (self.editing_script) {
                     const value = self.view.getValue("code_editor") orelse "";
                     const n = @min(value.len, self.script_edit.len - 1);
                     @memcpy(self.script_edit[0..n], value[0..n]);
@@ -3344,7 +4040,7 @@ pub const UiDriver = struct {
     pub fn probeAll(self: *UiDriver) void {
         for (action_ids, 0..) |id, i| {
             const kind: ActionKind = @fromBackingInt(@intCast(i));
-            if (kind == .act_quit or kind == .act_new_project) continue;
+            if (kind == .act_quit or kind == .act_new_project or kind == .act_open_project) continue;
             self.resetProbeState();
             var before = self.stateSignature();
             self.view.dispatchClick(id.ptr);
@@ -4256,7 +4952,7 @@ pub const UiDriver = struct {
         if (name.len == 0) return;
         self.asset_row = slot;
         switch (assetKindOf(name)) {
-            .script => {
+            .script, .resource => {
                 self.selected_tile = slot;
                 self.openTile(slot);
                 self.pushTab(slot);
@@ -5094,6 +5790,338 @@ pub const UiDriver = struct {
         self.px("import_picker", "top", @max((self.view_height - h) / 2, 0));
     }
 
+    /// Draws the New/Open Project modals from editor state (the scan and
+    /// the writes happen in preFrame; this only mirrors + centres).
+    fn queueGraphAdd(self: *UiDriver, is_shader: bool, kind_z: [*:0]const u8) void {
+        const count = if (is_shader) self.sh_node_count else self.bp_node_count;
+        if (count >= 32) {
+            self.setNotice("graph full (32 nodes)");
+            return;
+        }
+        var op = GraphOp{
+            .kind = .add,
+            .x = @floatFromInt(40 + (count % 5) * 36),
+            .y = @floatFromInt(40 + (count % 7) * 28),
+        };
+        copySentinel(&op.node_kind, std.mem.span(kind_z));
+        if (is_shader) {
+            self.sh_op = op;
+            self.sh_op_pending = true;
+            self.sh_sel = count;
+        } else {
+            self.bp_op = op;
+            self.bp_op_pending = true;
+            self.bp_sel = count;
+        }
+    }
+
+    /// Draws the Blueprint workspace: pane rect from the dock geometry,
+    /// node/wire pools positioned from the compiled graph layout.
+    fn syncBlueprint(self: *UiDriver) void {
+        const active = self.ed.workspace == .weave;
+        self.view.setVisible("bp_pane", active);
+        if (!active) return;
+        const geom = self.current_geometry;
+        const pane_bottom = self.view_height - (geom.status_y - geom.console_h);
+        self.view.setStyle("bp_pane", "width", "auto");
+        self.view.setStyle("bp_pane", "height", "auto");
+        self.px("bp_pane", "left", geom.left);
+        self.px("bp_pane", "right", geom.right);
+        self.px("bp_pane", "top", geom.y0);
+        self.px("bp_pane", "bottom", @max(pane_bottom, 0));
+        self.view.setText("bp_title", std.mem.sliceTo(&self.bp_path_buf, 0));
+        self.view.setText("bp_status", std.mem.sliceTo(&self.bp_status_buf, 0));
+
+        var id_buf: [24:0]u8 = undefined;
+        const shown_nodes = @min(self.bp_node_count, 16);
+        for (0..16) |i| {
+            const id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "bp_node_{d}", .{i}) catch continue;
+            id_buf[id.len] = 0;
+            const visible = i < shown_nodes;
+            self.view.setVisible(&id_buf, visible);
+            if (!visible) continue;
+            const placed = self.bp_placed[i];
+            self.px(&id_buf, "left", 16 + placed.x);
+            self.px(&id_buf, "top", 16 + placed.y);
+            var tid_buf: [28:0]u8 = undefined;
+            const tid = std.fmt.bufPrint(tid_buf[0 .. tid_buf.len - 1], "bp_node_t_{d}", .{i}) catch continue;
+            tid_buf[tid.len] = 0;
+            const kind = std.mem.sliceTo(&self.bp_node_kind[i], 0);
+            const label = std.mem.sliceTo(&self.bp_node_label[i], 0);
+            const display: []const u8 = if (self.rename_active and !self.rename_is_shader and self.bp_sel == i)
+                std.mem.sliceTo(&self.rename_buf, 0)
+            else if (label.len > 0)
+                label
+            else
+                kind;
+            self.view.setText(&tid_buf, display);
+            self.view.setClass(&id_buf, "event", std.mem.startsWith(u8, kind, "Event"));
+            self.view.setClass(&id_buf, "sel", self.bp_sel == i);
+        }
+        const shown_wires = @min(self.bp_link_count, 32);
+        for (0..32) |i| {
+            const id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "bp_wire_{d}", .{i}) catch continue;
+            id_buf[id.len] = 0;
+            const visible = i < shown_wires;
+            self.view.setVisible(&id_buf, visible);
+            if (!visible) continue;
+            const from = self.placedById(self.bp_link_from[i]) orelse continue;
+            const to = self.placedById(self.bp_link_to[i]) orelse continue;
+            const x1 = from.x + 180;
+            const y1 = from.y + 24;
+            const x2 = to.x;
+            const y2 = to.y + 24;
+            const dx = x2 - x1;
+            const dy = y2 - y1;
+            const len = @sqrt(dx * dx + dy * dy);
+            const ang = std.math.atan2(dy, dx) * 57.29578;
+            self.px(&id_buf, "left", 16 + x1);
+            self.px(&id_buf, "top", 16 + y1);
+            var wbuf: [32:0]u8 = @splat(0);
+            const wtext = std.fmt.bufPrint(&wbuf, "{d:.0}px", .{len}) catch "0px";
+            wbuf[wtext.len] = 0;
+            self.view.setStyle(&id_buf, "width", &wbuf);
+            var rbuf: [40:0]u8 = @splat(0);
+            const rtext = std.fmt.bufPrint(&rbuf, "rotate({d:.1}deg)", .{ang}) catch "";
+            rbuf[rtext.len] = 0;
+            self.view.setStyle(&id_buf, "transform", &rbuf);
+        }
+        // Generated Lua readout (escaped markup, rebuilt when changed).
+        const code = std.mem.sliceTo(&self.bp_code_buf, 0);
+        var markup_len: usize = 0;
+        const out = self.bp_markup_buf[0 .. self.bp_markup_buf.len - 1];
+        for (code) |ch| {
+            const piece: []const u8 = switch (ch) {
+                '&' => "&amp;",
+                '<' => "&lt;",
+                '>' => "&gt;",
+                '\n' => "<br/>",
+                else => &[_]u8{ch},
+            };
+            if (markup_len + piece.len >= out.len) break;
+            @memcpy(out[markup_len..][0..piece.len], piece);
+            markup_len += piece.len;
+        }
+        self.bp_markup_buf[markup_len] = 0;
+        self.view.setText("bp_code", out[0..markup_len]);
+        if (self.bp_drag.link_from) |src| {
+            const fp = self.bp_placed[src];
+            const x1 = fp.x + 180;
+            const y1 = fp.y + 24;
+            const mx = self.last_mouse_x - geom.left - 16;
+            const my = self.last_mouse_y - geom.y0 - 78;
+            const dx = mx - x1;
+            const dy = my - y1;
+            const plen = @sqrt(dx * dx + dy * dy);
+            const pang = std.math.atan2(dy, dx) * 57.29578;
+            self.view.setVisible("bp_link_preview", true);
+            self.px("bp_link_preview", "left", 16 + x1);
+            self.px("bp_link_preview", "top", 16 + y1);
+            var pwbuf: [32:0]u8 = @splat(0);
+            const pwtext = std.fmt.bufPrint(&pwbuf, "{d:.0}px", .{plen}) catch "0px";
+            pwbuf[pwtext.len] = 0;
+            self.view.setStyle("bp_link_preview", "width", &pwbuf);
+            var prbuf: [40:0]u8 = @splat(0);
+            const prtext = std.fmt.bufPrint(&prbuf, "rotate({d:.1}deg)", .{pang}) catch "";
+            prbuf[prtext.len] = 0;
+            self.view.setStyle("bp_link_preview", "transform", &prbuf);
+        } else {
+            self.view.setVisible("bp_link_preview", false);
+        }
+    }
+
+    fn placedById(self: *const UiDriver, id: u32) ?weave_layout.Placed {
+        for (self.bp_placed[0..self.bp_node_count], 0..) |p, i| {
+            _ = i;
+            if (p.id == id) return p;
+        }
+        return null;
+    }
+
+    /// Draws the Shader workspace: same fixed pools and geometry as the
+    /// Blueprint canvas, fed by the shader-graph compiler instead.
+    fn syncShader(self: *UiDriver) void {
+        const active = self.ed.workspace == .shader;
+        self.view.setVisible("sh_pane", active);
+        if (!active) return;
+        const geom = self.current_geometry;
+        const pane_bottom = self.view_height - (geom.status_y - geom.console_h);
+        self.view.setStyle("sh_pane", "width", "auto");
+        self.view.setStyle("sh_pane", "height", "auto");
+        self.px("sh_pane", "left", geom.left);
+        self.px("sh_pane", "right", geom.right);
+        self.px("sh_pane", "top", geom.y0);
+        self.px("sh_pane", "bottom", @max(pane_bottom, 0));
+        self.view.setText("sh_title", std.mem.sliceTo(&self.sh_path_buf, 0));
+        self.view.setText("sh_status", std.mem.sliceTo(&self.sh_status_buf, 0));
+
+        var id_buf: [24:0]u8 = undefined;
+        const shown_nodes = @min(self.sh_node_count, 16);
+        for (0..16) |i| {
+            const id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "sh_node_{d}", .{i}) catch continue;
+            id_buf[id.len] = 0;
+            const visible = i < shown_nodes;
+            self.view.setVisible(&id_buf, visible);
+            if (!visible) continue;
+            const placed = self.sh_placed[i];
+            self.px(&id_buf, "left", 16 + placed.x);
+            self.px(&id_buf, "top", 16 + placed.y);
+            var tid_buf: [28:0]u8 = undefined;
+            const tid = std.fmt.bufPrint(tid_buf[0 .. tid_buf.len - 1], "sh_node_t_{d}", .{i}) catch continue;
+            tid_buf[tid.len] = 0;
+            const kind = std.mem.sliceTo(&self.sh_node_kind[i], 0);
+            const label = std.mem.sliceTo(&self.sh_node_label[i], 0);
+            const display: []const u8 = if (self.rename_active and self.rename_is_shader and self.sh_sel == i)
+                std.mem.sliceTo(&self.rename_buf, 0)
+            else if (label.len > 0)
+                label
+            else
+                kind;
+            self.view.setText(&tid_buf, display);
+            self.view.setClass(&id_buf, "discard", std.mem.eql(u8, kind, "ThresholdDiscard"));
+            self.view.setClass(&id_buf, "output", std.mem.eql(u8, kind, "Output"));
+            self.view.setClass(&id_buf, "sel", self.sh_sel == i);
+        }
+        const shown_wires = @min(self.sh_link_count, 32);
+        for (0..32) |i| {
+            const id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "sh_wire_{d}", .{i}) catch continue;
+            id_buf[id.len] = 0;
+            const visible = i < shown_wires;
+            self.view.setVisible(&id_buf, visible);
+            if (!visible) continue;
+            const from = findPlaced(self.sh_placed[0..self.sh_node_count], self.sh_link_from[i]) orelse continue;
+            const to = findPlaced(self.sh_placed[0..self.sh_node_count], self.sh_link_to[i]) orelse continue;
+            const x1 = from.x + 180;
+            const y1 = from.y + 24;
+            const x2 = to.x;
+            const y2 = to.y + 24;
+            const dx = x2 - x1;
+            const dy = y2 - y1;
+            const len = @sqrt(dx * dx + dy * dy);
+            const ang = std.math.atan2(dy, dx) * 57.29578;
+            self.px(&id_buf, "left", 16 + x1);
+            self.px(&id_buf, "top", 16 + y1);
+            var wbuf: [32:0]u8 = @splat(0);
+            const wtext = std.fmt.bufPrint(&wbuf, "{d:.0}px", .{len}) catch "0px";
+            wbuf[wtext.len] = 0;
+            self.view.setStyle(&id_buf, "width", &wbuf);
+            var rbuf: [40:0]u8 = @splat(0);
+            const rtext = std.fmt.bufPrint(&rbuf, "rotate({d:.1}deg)", .{ang}) catch "";
+            rbuf[rtext.len] = 0;
+            self.view.setStyle(&id_buf, "transform", &rbuf);
+        }
+        const code = std.mem.sliceTo(&self.sh_code_buf, 0);
+        var markup_len: usize = 0;
+        const out = self.sh_markup_buf[0 .. self.sh_markup_buf.len - 1];
+        for (code) |ch| {
+            const piece: []const u8 = switch (ch) {
+                '&' => "&amp;",
+                '<' => "&lt;",
+                '>' => "&gt;",
+                '\n' => "<br/>",
+                else => &[_]u8{ch},
+            };
+            if (markup_len + piece.len >= out.len) break;
+            @memcpy(out[markup_len..][0..piece.len], piece);
+            markup_len += piece.len;
+        }
+        self.sh_markup_buf[markup_len] = 0;
+        self.view.setText("sh_code", out[0..markup_len]);
+        if (self.sh_drag.link_from) |src| {
+            const fp = self.sh_placed[src];
+            const x1 = fp.x + 180;
+            const y1 = fp.y + 24;
+            const mx = self.last_mouse_x - geom.left - 16;
+            const my = self.last_mouse_y - geom.y0 - 78;
+            const dx = mx - x1;
+            const dy = my - y1;
+            const plen = @sqrt(dx * dx + dy * dy);
+            const pang = std.math.atan2(dy, dx) * 57.29578;
+            self.view.setVisible("sh_link_preview", true);
+            self.px("sh_link_preview", "left", 16 + x1);
+            self.px("sh_link_preview", "top", 16 + y1);
+            var pwbuf: [32:0]u8 = @splat(0);
+            const pwtext = std.fmt.bufPrint(&pwbuf, "{d:.0}px", .{plen}) catch "0px";
+            pwbuf[pwtext.len] = 0;
+            self.view.setStyle("sh_link_preview", "width", &pwbuf);
+            var prbuf: [40:0]u8 = @splat(0);
+            const prtext = std.fmt.bufPrint(&prbuf, "rotate({d:.1}deg)", .{pang}) catch "";
+            prbuf[prtext.len] = 0;
+            self.view.setStyle("sh_link_preview", "transform", &prbuf);
+        } else {
+            self.view.setVisible("sh_link_preview", false);
+        }
+    }
+
+    fn findPlaced(placed: []const weave_layout.Placed, id: u32) ?weave_layout.Placed {
+        for (placed) |p| {
+            if (p.id == id) return p;
+        }
+        return null;
+    }
+
+    fn syncProjectDialogs(self: *UiDriver) void {
+        const ed = self.ed;
+        if (ed.new_project.open and !self.np_shown) {
+            self.np_shown = true;
+            if (self.np_name_buf[0] == 0) copySentinel(&self.np_name_buf, ed.new_project.request.name);
+            if (self.np_dir_buf[0] == 0) copySentinel(&self.np_dir_buf, ed.new_project.request.dir);
+            self.view.setValue("np_name", &self.np_name_buf);
+            self.view.setValue("np_dir", &self.np_dir_buf);
+            self.view.setVisible("np_backdrop", true);
+            self.view.setVisible("np_modal", true);
+            npFieldChange(self);
+            self.view.focus("np_name");
+        }
+        if (!ed.new_project.open and self.np_shown) {
+            self.np_shown = false;
+            self.view.setVisible("np_modal", false);
+            self.view.setVisible("np_backdrop", false);
+            self.view.clearFocus();
+        }
+        if (self.np_shown) {
+            self.view.setText("np_error", std.mem.sliceTo(&ed.new_project.error_text, 0));
+            self.px("np_modal", "left", @max((self.view_width - 560) / 2, 0));
+            self.px("np_modal", "top", @max((self.view_height - 300) / 2, 0));
+        }
+
+        if (ed.open_project_open and !self.op_shown) {
+            self.op_shown = true;
+            self.view.setVisible("op_backdrop", true);
+            self.view.setVisible("op_modal", true);
+        }
+        if (!ed.open_project_open and self.op_shown) {
+            self.op_shown = false;
+            self.view.setVisible("op_modal", false);
+            self.view.setVisible("op_backdrop", false);
+            self.view.clearFocus();
+        }
+        if (self.op_shown) {
+            var id_buf: [20:0]u8 = undefined;
+            const shown = @min(ed.open_projects_len, 8);
+            for (0..8) |i| {
+                const id = std.fmt.bufPrint(id_buf[0 .. id_buf.len - 1], "op_row_{d}", .{i}) catch continue;
+                id_buf[id.len] = 0;
+                const visible = i < shown;
+                self.view.setVisible(&id_buf, visible);
+                if (!visible) continue;
+                const row = &ed.open_projects[i];
+                self.view.setText(&id_buf, row[0..std.mem.indexOfScalar(u8, row, 0) orelse row.len]);
+                self.view.setClass(&id_buf, "selected", ed.open_project_selected == i);
+            }
+            const err = std.mem.sliceTo(&ed.open_project_error, 0);
+            if (err.len > 0) {
+                self.view.setText("op_status", err);
+            } else {
+                var buf: [96:0]u8 = @splat(0);
+                const text = std.fmt.bufPrint(&buf, "{d} project(s) found", .{ed.open_projects_len}) catch "";
+                self.view.setText("op_status", text);
+            }
+            self.px("op_modal", "left", @max((self.view_width - 560) / 2, 0));
+            self.px("op_modal", "top", @max((self.view_height - 360) / 2, 0));
+        }
+    }
+
     pub fn browserFocusSearch(self: *UiDriver) void {
         self.view.focus("browser_search");
     }
@@ -5558,6 +6586,8 @@ pub const UiDriver = struct {
             19 => if (ed.world().get(e, ecs.components.Sprite)) |sp| sp.size.y else 1,
             20 => if (ed.world().get(e, ecs.components.Sprite)) |sp| @floatFromInt(sp.layer) else 0,
             21 => if (ed.world().get(e, ecs.components.Sprite)) |sp| @floatFromInt(sp.order) else 0,
+            23 => if (ed.world().get(e, ecs.components.Sprite)) |sp| @floatFromInt(@intFromBool(sp.normal_strength > 0)) else 0,
+            24 => if (ed.world().get(e, ecs.components.Sprite)) |sp| sp.normal_strength else 1,
             else => 0,
         };
     }
@@ -5581,6 +6611,17 @@ pub const UiDriver = struct {
                 var next = s.*;
                 if (fi == 18 and next.size.x != value) next.size.x = value else if (fi == 19 and next.size.y != value) next.size.y = value else return;
                 ed.queueSet(e, ecs.components.Sprite, next);
+            },
+            23, 24 => if (ed.world().get(e, ecs.components.Sprite)) |s| {
+                var next = s.*;
+                if (fi == 23) {
+                    next.normal_strength = if (value >= 0.5) (if (s.normal_strength > 0) s.normal_strength else 1.0) else 0;
+                } else {
+                    next.normal_strength = std.math.clamp(value, 0, 2);
+                }
+                if (next.normal_strength != s.normal_strength) {
+                    ed.queueSet(e, ecs.components.Sprite, next);
+                }
             },
             20, 21 => if (ed.world().get(e, ecs.components.Sprite)) |s| {
                 var next = s.*;
@@ -5775,10 +6816,6 @@ pub const UiDriver = struct {
                     var n = l.*;
                     n.base.energy = @max(v, 0);
                     self.ed.queueSet(e, ecs.components.DirectionalLight2D, n);
-                } else if (world.get(e, ecs.components.Light2D)) |l| {
-                    var n = l.*;
-                    n.energy = @max(v, 0);
-                    self.ed.queueSet(e, ecs.components.Light2D, n);
                 }
             },
             .radius => {
@@ -5791,10 +6828,6 @@ pub const UiDriver = struct {
                     var n = l.*;
                     n.radius = r;
                     self.ed.queueSet(e, ecs.components.SpotLight2D, n);
-                } else if (world.get(e, ecs.components.Light2D)) |l| {
-                    var n = l.*;
-                    n.radius = r;
-                    self.ed.queueSet(e, ecs.components.Light2D, n);
                 }
             },
             .cone => {
@@ -5803,10 +6836,6 @@ pub const UiDriver = struct {
                     var n = l.*;
                     n.cone_angle = rad;
                     self.ed.queueSet(e, ecs.components.SpotLight2D, n);
-                } else if (world.get(e, ecs.components.Light2D)) |l| {
-                    var n = l.*;
-                    n.cone_angle = rad;
-                    self.ed.queueSet(e, ecs.components.Light2D, n);
                 }
             },
             .direction => {
@@ -5815,10 +6844,6 @@ pub const UiDriver = struct {
                     var n = l.*;
                     n.angle = rad;
                     self.ed.queueSet(e, ecs.components.DirectionalLight2D, n);
-                } else if (world.get(e, ecs.components.Light2D)) |l| {
-                    var n = l.*;
-                    n.angle = rad;
-                    self.ed.queueSet(e, ecs.components.Light2D, n);
                 }
             },
             .elevation => {
@@ -5878,12 +6903,6 @@ pub const UiDriver = struct {
             n.base.color[1] = rgb[1];
             n.base.color[2] = rgb[2];
             self.ed.queueSet(e, ecs.components.DirectionalLight2D, n);
-        } else if (world.get(e, ecs.components.Light2D)) |l| {
-            var n = l.*;
-            n.color[0] = rgb[0];
-            n.color[1] = rgb[1];
-            n.color[2] = rgb[2];
-            self.ed.queueSet(e, ecs.components.Light2D, n);
         }
     }
 
@@ -5902,10 +6921,6 @@ pub const UiDriver = struct {
             var n = l.*;
             n.base.cast_shadows = !n.base.cast_shadows;
             self.ed.queueSet(e, ecs.components.DirectionalLight2D, n);
-        } else if (world.get(e, ecs.components.Light2D)) |l| {
-            var n = l.*;
-            n.cast_shadows = !n.cast_shadows;
-            self.ed.queueSet(e, ecs.components.Light2D, n);
         }
     }
 
@@ -5930,7 +6945,7 @@ pub const UiDriver = struct {
 
         var buf: [32:0]u8 = undefined;
         // Energy is not in LightInfo; read it from the component per shape.
-        const energy: f32 = if (self.ed.world().get(ent, ecs.components.PointLight2D)) |x| x.base.energy else if (self.ed.world().get(ent, ecs.components.SpotLight2D)) |x| x.base.energy else if (self.ed.world().get(ent, ecs.components.DirectionalLight2D)) |x| x.base.energy else if (self.ed.world().get(ent, ecs.components.Light2D)) |x| x.energy else 1;
+        const energy: f32 = if (self.ed.world().get(ent, ecs.components.PointLight2D)) |x| x.base.energy else if (self.ed.world().get(ent, ecs.components.SpotLight2D)) |x| x.base.energy else if (self.ed.world().get(ent, ecs.components.DirectionalLight2D)) |x| x.base.energy else 1;
         const etext = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{d:.2}", .{energy}) catch "1";
         buf[etext.len] = 0;
         self.view.setValue("light_energy", &buf);
@@ -6083,6 +7098,21 @@ pub const UiDriver = struct {
             const tick_text = std.fmt.bufPrint(tick_buf[0 .. tick_buf.len - 1], "gizmo_tick_{d}", .{i}) catch continue;
             tick_buf[tick_text.len] = 0;
             self.view.setVisible(&tick_buf, false);
+        }
+        self.view.setVisible("collider_box", false);
+        for (0..4) |i| {
+            var h_buf: [24:0]u8 = undefined;
+            const h_text = std.fmt.bufPrint(h_buf[0 .. h_buf.len - 1], "collider_h_{d}", .{i}) catch continue;
+            h_buf[h_text.len] = 0;
+            self.view.setVisible(&h_buf, false);
+            self.view.setClass(&h_buf, "hot", false);
+        }
+        for (0..8) |i| {
+            var h_buf: [24:0]u8 = undefined;
+            const h_text = std.fmt.bufPrint(h_buf[0 .. h_buf.len - 1], "occl_h_{d}", .{i}) catch continue;
+            h_buf[h_text.len] = 0;
+            self.view.setVisible(&h_buf, false);
+            self.view.setClass(&h_buf, "hot", false);
         }
         for (0..light_arc_slices) |i| {
             var arc_buf: [24:0]u8 = undefined;
@@ -6281,6 +7311,54 @@ pub const UiDriver = struct {
         self.view.setStyle("gizmo_box", "transform", &rot_buf);
         self.view.setClass("gizmo_box", "hot", overlay.hover == .body);
         self.view.setClass("gizmo_box", "drag", overlay.held == .body);
+
+        // Shape handles (F9): collider outline + edge squares, occluder
+        // vertex squares — positioned from the same Overlay the hit test
+        // picks against, so what you grab is what you see.
+        if (overlay.has_collider) {
+            const cc = overlay.collider_corners;
+            var ccx: f32 = 0;
+            var ccy: f32 = 0;
+            for (cc) |corner| {
+                ccx += corner.x;
+                ccy += corner.y;
+            }
+            ccx /= 4;
+            ccy /= 4;
+            const cw = std.math.hypot(cc[1].x - cc[0].x, cc[1].y - cc[0].y);
+            const ch = std.math.hypot(cc[2].x - cc[1].x, cc[2].y - cc[1].y);
+            self.view.setVisible("collider_box", true);
+            self.px("collider_box", "left", ccx - ox - cw * 0.5);
+            self.px("collider_box", "top", ccy - oy - ch * 0.5);
+            self.px("collider_box", "width", cw);
+            self.px("collider_box", "height", ch);
+            self.view.setStyle("collider_box", "transform", &rot_buf);
+            const mids = [_]ecs.components.Vec2{
+                .{ .x = (cc[0].x + cc[1].x) * 0.5, .y = (cc[0].y + cc[1].y) * 0.5 },
+                .{ .x = (cc[1].x + cc[2].x) * 0.5, .y = (cc[1].y + cc[2].y) * 0.5 },
+                .{ .x = (cc[2].x + cc[3].x) * 0.5, .y = (cc[2].y + cc[3].y) * 0.5 },
+                .{ .x = (cc[3].x + cc[0].x) * 0.5, .y = (cc[3].y + cc[0].y) * 0.5 },
+            };
+            const handles = [_]viewport_mod.Handle{ .collider_n, .collider_e, .collider_s, .collider_w };
+            for (mids, 0..) |mid, i| {
+                var h_buf: [24:0]u8 = undefined;
+                const h_text = std.fmt.bufPrint(h_buf[0 .. h_buf.len - 1], "collider_h_{d}", .{i}) catch continue;
+                h_buf[h_text.len] = 0;
+                self.view.setVisible(&h_buf, true);
+                self.px(&h_buf, "left", mid.x - ox - 5);
+                self.px(&h_buf, "top", mid.y - oy - 5);
+                self.markGizmo(&h_buf, overlay, handles[i]);
+            }
+        }
+        for (0..overlay.occluder_count) |i| {
+            var h_buf: [24:0]u8 = undefined;
+            const h_text = std.fmt.bufPrint(h_buf[0 .. h_buf.len - 1], "occl_h_{d}", .{i}) catch continue;
+            h_buf[h_text.len] = 0;
+            self.view.setVisible(&h_buf, true);
+            self.px(&h_buf, "left", overlay.occluder_screen[i].x - ox - 5);
+            self.px(&h_buf, "top", overlay.occluder_screen[i].y - oy - 5);
+            self.markGizmo(&h_buf, overlay, .occluder_point);
+        }
 
         switch (overlay.gizmo) {
             .move => {
@@ -6507,6 +7585,11 @@ pub const UiDriver = struct {
                 .scale_s => "Scale S",
                 .scale_w => "Scale W",
                 .scale_center => "Scale uniform",
+                .collider_e => "Collider right",
+                .collider_w => "Collider left",
+                .collider_n => "Collider top",
+                .collider_s => "Collider bottom",
+                .occluder_point => "Occluder point",
                 .light_radius => "Light radius",
                 .light_cone => "Cone angle",
                 .light_dir => "Light direction",
@@ -6525,6 +7608,25 @@ pub const UiDriver = struct {
 
     /// Parse `file:line: message` from the Lua compiler and keep the line for
     /// the error gutter marker.
+    /// F9: rescans the Lua source for calls to engine modules that do not
+    /// exist (`actor.fly_by`), against `metadata.bindings` — the same table
+    /// the bindings gate compiles against, so the editor can never drift
+    /// from the API. Only the first hit is kept for the banner; the count
+    /// feeds the footer. Cached by source hash: typing is the only rescans.
+    fn rescanSemantics(self: *UiDriver, source: []const u8) void {
+        var hash: u64 = 1469598103934665603;
+        for (source) |ch| {
+            hash ^= ch;
+            hash *%= 1099511628211;
+        }
+        if (hash == self.sem_hash and self.sem_hash != 0) return;
+        self.sem_hash = hash;
+        self.sem_count = 0;
+        self.sem_line = 0;
+        self.sem_name = @splat(0);
+        scanUnknownCalls(source, &self.sem_count, &self.sem_line, &self.sem_name);
+    }
+
     fn parseErrorLine(err: []const u8) usize {
         // Walk colon-separated fields and take the first decimal one.
         var i: usize = 0;
@@ -6541,6 +7643,118 @@ pub const UiDriver = struct {
             }
         }
         return 0;
+    }
+
+    /// Minimap shading class per line: 1 = comment, 2 = has a keyword,
+    /// 0 = plain code. Strings are skipped so "end" in a literal is inert.
+    fn miniClassify(line: []const u8) u8 {
+        var i: usize = 0;
+        while (i < line.len and (line[i] == ' ' or line[i] == '\t')) i += 1;
+        if (i + 1 < line.len and line[i] == '-' and line[i + 1] == '-') return 1;
+        const keywords = [_][]const u8{ "local", "function", "if", "then", "else", "end", "return", "for", "while", "do" };
+        var in_str: u8 = 0;
+        while (i < line.len) {
+            const c = line[i];
+            if (in_str != 0) {
+                if (c == '\\') {
+                    i += 2;
+                    continue;
+                }
+                if (c == in_str) in_str = 0;
+                i += 1;
+                continue;
+            }
+            if (c == '"' or c == '\'') {
+                in_str = c;
+                i += 1;
+                continue;
+            }
+            if (c == '-' and i + 1 < line.len and line[i + 1] == '-') return 0;
+            if (std.ascii.isAlphabetic(c) or c == '_') {
+                const start = i;
+                while (i < line.len and (std.ascii.isAlphanumeric(line[i]) or line[i] == '_')) i += 1;
+                for (keywords) |kw| {
+                    if (std.mem.eql(u8, line[start..i], kw)) return 2;
+                }
+                continue;
+            }
+            i += 1;
+        }
+        return 0;
+    }
+
+    /// Line scanner behind `rescanSemantics`, factored out for tests.
+    /// Strings and `--` comments are skipped; a candidate is `mod.fn` (or
+    /// `mod:fn`) where mod is an engine module but fn is not a binding.
+    fn scanUnknownCalls(source: []const u8, count: *usize, first_line: *usize, first_name: *[64:0]u8) void {
+        var line_no: usize = 0;
+        var start: usize = 0;
+        while (start <= source.len) {
+            line_no += 1;
+            const end = std.mem.indexOfScalarPos(u8, source, start, '\n') orelse source.len;
+            const line = source[start..end];
+            var j: usize = 0;
+            var in_str: u8 = 0;
+            while (j < line.len) {
+                const c = line[j];
+                if (in_str != 0) {
+                    if (c == '\\') {
+                        j += 2;
+                        continue;
+                    }
+                    if (c == in_str) in_str = 0;
+                    j += 1;
+                    continue;
+                }
+                if (c == '"' or c == '\'') {
+                    in_str = c;
+                    j += 1;
+                    continue;
+                }
+                if (c == '-' and j + 1 < line.len and line[j + 1] == '-') break;
+                if (std.ascii.isAlphabetic(c) or c == '_') {
+                    const id_start = j;
+                    while (j < line.len and (std.ascii.isAlphanumeric(line[j]) or line[j] == '_')) j += 1;
+                    const mod = line[id_start..j];
+                    if (j + 1 < line.len and (line[j] == '.' or line[j] == ':') and (std.ascii.isAlphabetic(line[j + 1]) or line[j + 1] == '_')) {
+                        const fn_start = j + 1;
+                        var k = fn_start;
+                        while (k < line.len and (std.ascii.isAlphanumeric(line[k]) or line[k] == '_')) k += 1;
+                        const fname = line[fn_start..k];
+                        if (isKnownModule(mod) and !bindingExists(mod, fname)) {
+                            count.* += 1;
+                            if (first_line.* == 0) {
+                                first_line.* = line_no;
+                                const text = std.fmt.bufPrint(first_name[0 .. first_name.len - 1], "{s}.{s}", .{ mod, fname }) catch "";
+                                if (text.len < first_name.len) first_name[text.len] = 0;
+                            }
+                        }
+                        j = k;
+                        continue;
+                    }
+                    continue;
+                }
+                j += 1;
+            }
+            if (end == source.len) break;
+            start = end + 1;
+        }
+    }
+
+    fn isKnownModule(mod: []const u8) bool {
+        for (script.metadata.bindings) |b| {
+            if (std.mem.eql(u8, b.module, mod)) return true;
+        }
+        return false;
+    }
+
+    fn bindingExists(mod: []const u8, fname: []const u8) bool {
+        for (script.metadata.bindings) |b| {
+            if (!std.mem.eql(u8, b.module, mod)) continue;
+            const dot = std.mem.indexOfScalar(u8, b.name, '.') orelse continue;
+            if (std.mem.eql(u8, b.name[dot + 1 ..], fname)) return true;
+        }
+        return false;
     }
 
     /// Highlight the current line and the error line inside the visible window.
@@ -7053,15 +8267,20 @@ pub const UiDriver = struct {
             self.syncDetails();
         }
         self.syncPicker();
+        self.syncProjectDialogs();
+        self.syncBlueprint();
+        self.syncShader();
         self.syncPreview();
-        self.view.setVisible("code_pane", self.ed.workspace == .script and !self.editing_script);
+        self.view.setVisible("code_pane", self.ed.workspace == .script);
         const script_ws = self.ed.workspace == .script;
         self.view.setVisible("code_tabs", script_ws);
         self.view.setVisible("code_edit", script_ws);
         self.view.setVisible("code_save", script_ws);
         self.view.setVisible("code_reload", script_ws);
-        self.view.setVisible("code_editor", self.ed.workspace == .script and self.editing_script);
-        self.view.setVisible("code_footer", self.ed.workspace == .script and !self.editing_script);
+        // The textarea is a hidden mirror now (F5): the buffer-backed pane
+        // renders in both modes; the mirror only feeds the save path/probes.
+        self.view.setVisible("code_editor", false);
+        self.view.setVisible("code_footer", self.ed.workspace == .script);
         // The diagnostic banner is an error surface, not a second status bar:
         // the footer already carries the error count, and a permanent 22 px
         // band stole the last row of source for a green "all good" line.
@@ -7074,22 +8293,67 @@ pub const UiDriver = struct {
         self.view.setVisible("code_replace_one", script_ws);
         const dirty = self.scriptDirty();
         self.view.setText("code_dirty", if (dirty) "*" else "");
-        if (script_ws and !self.editing_script) {
-            if (script.debug.checkSyntax(std.mem.sliceTo(self.code_source, 0))) |err| {
+        // Editing (F5): the buffer is the source of truth — mirror it for
+        // the save path, rebuild the highlighted markup when it changed,
+        // and keep the caret's line the current line + on screen.
+        if (script_ws) {
+            const src_for_diag: []const u8 = if (self.editing_script and self.edit_buffer_ready)
+                self.edit_buffer.textBytes()
+            else
+                std.mem.sliceTo(self.code_source, 0);
+            if (self.editing_script and self.edit_buffer_ready) {
+                self.syncEditMirror();
+                var hash: u64 = 1469598103934665603;
+                for (src_for_diag) |ch| {
+                    hash ^= ch;
+                    hash *%= 1099511628211;
+                }
+                if (hash != self.edit_markup_hash) {
+                    self.edit_markup_hash = hash;
+                    code_pane_data.buildCodeMarkup(src_for_diag, self.code_text);
+                }
+                const lc = self.edit_buffer.lineCol(self.edit_buffer.caret);
+                self.goto_line = lc.line;
+                const rows = self.codeWindowRows();
+                if (lc.line - 1 < self.code_scroll) self.code_scroll = lc.line - 1;
+                if (lc.line - 1 >= self.code_scroll + rows) self.code_scroll = (lc.line - 1) -| (rows - 1);
+            }
+            if (script.debug.checkSyntax(src_for_diag)) |err| {
                 self.syntax_errors = 1;
                 self.error_line = parseErrorLine(err);
                 self.view.setText("code_diag_text", err);
                 self.view.setClass("code_diag", "error", true);
                 self.view.setVisible("code_diag", true);
             } else {
-                self.syntax_errors = 0;
-                self.error_line = 0;
-                self.view.setVisible("code_diag", false);
+                self.rescanSemantics(src_for_diag);
+                if (self.sem_count > 0) {
+                    self.syntax_errors = @intCast(@min(self.sem_count, 999));
+                    self.error_line = self.sem_line;
+                    var diag_buf: [192:0]u8 = @splat(0);
+                    const dtext = std.fmt.bufPrint(&diag_buf, "unknown call {s} at line {d}{s}", .{
+                        std.mem.sliceTo(&self.sem_name, 0),
+                        self.sem_line,
+                        if (self.sem_count > 1) " (and more below)" else "",
+                    }) catch "unknown call";
+                    diag_buf[dtext.len] = 0;
+                    self.view.setText("code_diag_text", &diag_buf);
+                    self.view.setClass("code_diag", "error", true);
+                    self.view.setVisible("code_diag", true);
+                } else {
+                    self.syntax_errors = 0;
+                    self.error_line = 0;
+                    self.view.setVisible("code_diag", false);
+                }
             }
             self.renderHighlighted();
+            self.syncCaretOverlay();
+            self.syncMinimap(src_for_diag);
         }
-        if (self.ed.workspace == .script and !self.editing_script) {
-            const source = std.mem.sliceTo(self.code_source, 0);
+        if (self.ed.workspace == .script) {
+            const source: []const u8 = if (self.editing_script and self.edit_buffer_ready)
+                self.edit_buffer.textBytes()
+            else
+                std.mem.sliceTo(self.code_source, 0);
             var lines: usize = 1;
             for (source) |ch| {
                 if (ch == '\n') lines += 1;
@@ -7146,6 +8410,8 @@ pub const UiDriver = struct {
         self.view.setClass("tab_scene", "active", self.ed.workspace == .scene);
         self.view.setClass("tab_game", "active", self.ed.workspace == .game);
         self.view.setClass("tab_script", "active", self.ed.workspace == .script);
+        self.view.setClass("tab_weave", "active", self.ed.workspace == .weave);
+        self.view.setClass("tab_shader", "active", self.ed.workspace == .shader);
         const vp = &self.ed.viewport;
         self.view.setClass("tool_cursor", "active", vp.tool == .cursor and vp.gizmo == .move);
         self.view.setClass("tool_tile", "active", vp.tool == .tile);
@@ -7548,4 +8814,33 @@ test "the details footer formats sizes and dates without floats" {
     // 0 is "unknown" (a pak entry), never 1970.
     try testing.expectEqualStrings("-", formatDate(&buf, 0));
     try testing.expectEqualStrings("2021-06-05 20:28", formatDate(&buf, 1622924906 * std.time.ns_per_s));
+}
+
+test "semantic scan flags unknown engine calls and ignores strings/comments" {
+    const src =
+        \\local ok = actor.move_by(self, 1, 2)
+        \\actor.fly_by(self, 1)
+        \\-- actor.nope(self)
+        \\local s = "actor.also_nope(self)"
+        \\table.insert({}, 1)
+        \\local t = tree.create()
+        \\tree.explode(t)
+        \\
+    ;
+    var count: usize = 0;
+    var line: usize = 0;
+    var name: [64:0]u8 = @splat(0);
+    UiDriver.scanUnknownCalls(src, &count, &line, &name);
+    try testing.expectEqual(@as(usize, 2), count);
+    try testing.expectEqual(@as(usize, 2), line);
+    try testing.expectEqualStrings("actor.fly_by", std.mem.sliceTo(&name, 0));
+}
+
+test "miniClassify shades comments and keyword lines" {
+    try testing.expectEqual(@as(u8, 1), UiDriver.miniClassify("-- a comment"));
+    try testing.expectEqual(@as(u8, 1), UiDriver.miniClassify("   -- indented comment"));
+    try testing.expectEqual(@as(u8, 2), UiDriver.miniClassify("local x = 1"));
+    try testing.expectEqual(@as(u8, 2), UiDriver.miniClassify("if x then return end"));
+    try testing.expectEqual(@as(u8, 0), UiDriver.miniClassify("actor.move_by(self, 1, 2)"));
+    try testing.expectEqual(@as(u8, 0), UiDriver.miniClassify("s = s .. \"end\""));
 }

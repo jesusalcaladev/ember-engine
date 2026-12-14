@@ -119,6 +119,14 @@ pub const Handle = enum {
     light_cone,
     /// A directional light's arrow: dragging turns its `angle`.
     light_dir,
+    /// Collider edge handles (F9): dragging an edge resizes `Collider2D.size`
+    /// with the opposite edge anchored (the `physics.reshape` gesture).
+    collider_e,
+    collider_w,
+    collider_n,
+    collider_s,
+    /// A manual occluder polygon vertex (`LightOccluder2D.polygon` points).
+    occluder_point,
 };
 
 /// The shape of the light on the selection, if any. The editor draws a
@@ -214,6 +222,16 @@ pub const Region = struct {
 /// space: the pointer's coordinates are window pixels, so a handle that is
 /// drawn in world units would have to be converted before every comparison.
 /// One conversion, here, and the rest of the module never thinks about it.
+/// Half extents a collider HANDLE should use per kind: box = size, circle =
+/// (r, r), capsule approximated as its bounding box (r, r + |cap offset|).
+fn colliderHalf(col: ecs.components.Collider2D) Vec2 {
+    return switch (col.kind) {
+        1 => .{ .x = col.size.x, .y = col.size.x },
+        2 => .{ .x = col.size.x, .y = col.size.x + @abs(col.size.y) },
+        else => col.size,
+    };
+}
+
 const Box = struct {
     entity: Entity,
     /// The four corners in screen space, in the order top-left, top-right,
@@ -256,6 +274,16 @@ const Box = struct {
     /// shadow it casts, which is the one cue that makes the dial feel like a
     /// sun rather than a number.
     light_height: f32 = 0,
+    /// Collider shape on the selection (F9): half extents + centre offset in
+    /// the entity frame (world units, unscaled — physics ignores Transform
+    /// scale for shapes), kind for the drag semantics (1 = circle radius).
+    has_collider: bool = false,
+    collider_half: Vec2 = .{},
+    collider_offset: Vec2 = .{},
+    collider_kind: u8 = 0,
+    /// Manual occluder vertices in SCREEN space (only when mode == manual).
+    occluder_screen: [8]Vec2 = @splat(.{}),
+    occluder_count: u8 = 0,
 };
 
 /// One read of the selection's light components, normalized so the gizmo and
@@ -303,20 +331,6 @@ pub fn readLight(world: *ecs.World, e: Entity) ?LightInfo {
         .cone = 0,
         .cast_shadows = l.base.cast_shadows,
         .height = l.height,
-    };
-    if (world.get(e, ecs.components.Light2D)) |l| return .{
-        .shape = switch (l.kind) {
-            .point => .point,
-            .spot => .spot,
-            .directional => .directional,
-            .ambient => .none,
-        },
-        .enabled = true,
-        .color = l.color,
-        .radius = l.radius,
-        .angle = l.angle,
-        .cone = @abs(l.cone_angle),
-        .cast_shadows = l.cast_shadows,
     };
     return null;
 }
@@ -369,12 +383,30 @@ pub const Viewport = struct {
     grabbed_pos: Vec2 = .{},
     grabbed_rot: f32 = 0,
     grabbed_scale: Vec2 = .{ .x = 1, .y = 1 },
+    // Group transform (F9): when the grabbed entity is one of a
+    // multi-selection, its move/rotate/uniform-scale drag carries the whole
+    // selection around `group_pivot` (centre of the selection bounds at
+    // grab). Snapshots are the grab-time transforms, so the drag applies
+    // deltas and Escape restores exactly. Capped: a selection past the cap
+    // groups its first members (the same policy as the marquee buffer).
+    group_entities: [512]Entity = undefined,
+    group_pos: [512]Vec2 = @splat(.{}),
+    group_rot: [512]f32 = @splat(0),
+    group_scale: [512]Vec2 = @splat(.{ .x = 1, .y = 1 }),
+    group_count: usize = 0,
+    group_pivot: Vec2 = .{},
     grabbed_size: Vec2 = .{ .x = 1, .y = 1 },
     // Grab-time light values, so Escape restores a light handle exactly like
     // it restores a transform.
     grabbed_light_radius: f32 = 0,
     grabbed_light_angle: f32 = 0,
     grabbed_light_cone: f32 = 0,
+    // Grab-time collider/occluder snapshots for the shape handles (F9):
+    // Escape restores them exactly like a transform grab.
+    grabbed_collider_size: Vec2 = .{},
+    grabbed_collider_offset: Vec2 = .{},
+    grabbed_occluder: ecs.components.LightOccluder2D = .{},
+    occluder_point_idx: u8 = 0,
     grabbed_light: LightShape = .none,
     /// The world point under the pointer at the grab. Every drag is measured
     /// from it, so a drag is a DELTA and not an absolute position — which is
@@ -703,6 +735,7 @@ pub const Viewport = struct {
     fn releaseGrab(vp: *Viewport) void {
         vp.grabbed = .none;
         vp.grab_entity = null;
+        vp.group_count = 0;
     }
 
     /// What the pointer is about to do. The shell maps this to an OS cursor,
@@ -723,6 +756,9 @@ pub const Viewport = struct {
             .rotate => .rotate,
             .scale_nw, .scale_ne, .scale_se, .scale_sw, .scale_center => .scale,
             .light_radius => .scale,
+            .collider_e, .collider_w => .axis_x,
+            .collider_n, .collider_s => .axis_y,
+            .occluder_point => .move,
             .light_cone, .light_dir => .rotate,
             .none => .arrow,
         };
@@ -754,6 +790,44 @@ pub const Viewport = struct {
         if (vp.grab_entity) |e| {
             if (ed.world().isAlive(e)) vp.restoreLightGrab(ed, e);
         }
+        // Group members restore to their grab snapshots too.
+        for (0..vp.group_count) |i| {
+            const ge = vp.group_entities[i];
+            if (!ed.world().isAlive(ge)) continue;
+            if (ed.world().get(ge, ecs.components.Transform)) |current| {
+                var gt = current.*;
+                gt.position = vp.group_pos[i];
+                gt.rotation = vp.group_rot[i];
+                gt.scale = vp.group_scale[i];
+                gt.prev_position = gt.position;
+                gt.prev_rotation = gt.rotation;
+                gt.prev_scale = gt.scale;
+                ed.queueSet(ge, ecs.components.Transform, gt);
+            }
+        }
+        // Shape handles restore their own components (the transform restore
+        // above already carried the collider anchor compensation back).
+        if (vp.grab_entity) |e| {
+            if (ed.world().isAlive(e)) {
+                switch (vp.grabbed) {
+                    .collider_e, .collider_w, .collider_n, .collider_s => {
+                        if (ed.world().get(e, ecs.components.Collider2D)) |cur| {
+                            var n = cur.*;
+                            n.size = vp.grabbed_collider_size;
+                            ed.queueSet(e, ecs.components.Collider2D, n);
+                        }
+                    },
+                    .occluder_point => {
+                        if (ed.world().get(e, ecs.components.LightOccluder2D)) |cur| {
+                            var n = cur.*;
+                            n.polygon = vp.grabbed_occluder.polygon;
+                            ed.queueSet(e, ecs.components.LightOccluder2D, n);
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
         vp.releaseGrab();
         vp.edited_this_frame = true;
         return true;
@@ -771,10 +845,6 @@ pub const Viewport = struct {
                     var n = l.*;
                     n.radius = vp.grabbed_light_radius;
                     ed.queueSet(e, ecs.components.SpotLight2D, n);
-                } else if (world.get(e, ecs.components.Light2D)) |l| {
-                    var n = l.*;
-                    n.radius = vp.grabbed_light_radius;
-                    ed.queueSet(e, ecs.components.Light2D, n);
                 }
             },
             .light_cone => {
@@ -782,10 +852,6 @@ pub const Viewport = struct {
                     var n = l.*;
                     n.cone_angle = vp.grabbed_light_cone;
                     ed.queueSet(e, ecs.components.SpotLight2D, n);
-                } else if (world.get(e, ecs.components.Light2D)) |l| {
-                    var n = l.*;
-                    n.cone_angle = vp.grabbed_light_cone;
-                    ed.queueSet(e, ecs.components.Light2D, n);
                 }
             },
             .light_dir => {
@@ -793,10 +859,6 @@ pub const Viewport = struct {
                     var n = l.*;
                     n.angle = vp.grabbed_light_angle;
                     ed.queueSet(e, ecs.components.DirectionalLight2D, n);
-                } else if (world.get(e, ecs.components.Light2D)) |l| {
-                    var n = l.*;
-                    n.angle = vp.grabbed_light_angle;
-                    ed.queueSet(e, ecs.components.Light2D, n);
                 }
             },
             else => {},
@@ -924,6 +986,13 @@ pub const Viewport = struct {
         vp.grabbed_light_radius = if (light) |l| l.radius else 0;
         vp.grabbed_light_angle = if (light) |l| l.angle else 0;
         vp.grabbed_light_cone = if (light) |l| l.cone else 0;
+        if (ed.world().get(e, ecs.components.Collider2D)) |col| {
+            vp.grabbed_collider_size = col.size;
+            vp.grabbed_collider_offset = col.offset;
+        }
+        if (ed.world().get(e, ecs.components.LightOccluder2D)) |occ| {
+            vp.grabbed_occluder = occ.*;
+        }
         // The angle and the radius at the grab: the rotation and the uniform
         // scale are both measured from here, so the handle does not jump when
         // the drag starts.
@@ -932,6 +1001,90 @@ pub const Viewport = struct {
         vp.last_angle = vp.grab_angle;
         vp.turn_accum = 0;
         vp.grab_radius = @sqrt(rel.x * rel.x + rel.y * rel.y);
+        // Group snapshot: the whole selection, when the grabbed entity is
+        // part of a multi-selection. Pivot = bounds centre of positions.
+        vp.group_count = 0;
+        if (ed.selectedCount() > 1 and ed.isSelected(e)) {
+            var lo = t.position;
+            var hi = t.position;
+            for (ed.model.selected()) |se| {
+                if (vp.group_count >= vp.group_entities.len) break;
+                const st = ed.world().get(se, ecs.components.Transform) orelse continue;
+                vp.group_entities[vp.group_count] = se;
+                vp.group_pos[vp.group_count] = st.position;
+                vp.group_rot[vp.group_count] = st.rotation;
+                vp.group_scale[vp.group_count] = st.scale;
+                vp.group_count += 1;
+                lo.x = @min(lo.x, st.position.x);
+                lo.y = @min(lo.y, st.position.y);
+                hi.x = @max(hi.x, st.position.x);
+                hi.y = @max(hi.y, st.position.y);
+            }
+            if (vp.group_count > 1) {
+                vp.group_pivot = .{ .x = (lo.x + hi.x) * 0.5, .y = (lo.y + hi.y) * 0.5 };
+            } else {
+                vp.group_count = 0;
+            }
+        }
+    }
+
+    /// Applies a finished primary drag to the rest of the group. Move uses
+    /// the primary's position delta; rotate turns every member around the
+    /// pivot by the primary's angle delta; uniform scale multiplies offsets
+    /// from the pivot and each member's own scale by the primary's ratio.
+    fn applyGroupDrag(vp: *Viewport, ed: *Editor, primary: Entity, t: *const ecs.components.Transform) void {
+        if (vp.group_count <= 1) return;
+        const world = ed.world();
+        var delta: Vec2 = .{};
+        var turn: f32 = 0;
+        var ratio: Vec2 = .{ .x = 1, .y = 1 };
+        switch (vp.grabbed) {
+            .body, .move_x, .move_y => delta = t.position.sub(vp.grabbed_pos),
+            .rotate => turn = wrapPi(t.rotation - vp.grabbed_rot),
+            .scale_center => {
+                ratio.x = if (vp.grabbed_scale.x != 0) t.scale.x / vp.grabbed_scale.x else 1;
+                ratio.y = if (vp.grabbed_scale.y != 0) t.scale.y / vp.grabbed_scale.y else 1;
+            },
+            else => return,
+        }
+        const c = @cos(turn);
+        const sn = @sin(turn);
+        for (0..vp.group_count) |i| {
+            const ge = vp.group_entities[i];
+            if (ge.index == primary.index and ge.generation == primary.generation) continue;
+            if (!world.isAlive(ge)) continue;
+            const cur = world.get(ge, ecs.components.Transform) orelse continue;
+            var next = cur.*;
+            switch (vp.grabbed) {
+                .body, .move_x, .move_y => {
+                    next.position = vp.group_pos[i].add(delta);
+                },
+                .rotate => {
+                    const rel = vp.group_pos[i].sub(vp.group_pivot);
+                    next.position = .{
+                        .x = vp.group_pivot.x + rel.x * c - rel.y * sn,
+                        .y = vp.group_pivot.y + rel.x * sn + rel.y * c,
+                    };
+                    next.rotation = wrapPi(vp.group_rot[i] + turn);
+                },
+                .scale_center => {
+                    const rel = vp.group_pos[i].sub(vp.group_pivot);
+                    next.position = .{
+                        .x = vp.group_pivot.x + rel.x * ratio.x,
+                        .y = vp.group_pivot.y + rel.y * ratio.y,
+                    };
+                    next.scale = .{
+                        .x = clampScale(vp.group_scale[i].x * ratio.x),
+                        .y = clampScale(vp.group_scale[i].y * ratio.y),
+                    };
+                },
+                else => unreachable,
+            }
+            next.prev_position = next.position;
+            next.prev_rotation = next.rotation;
+            next.prev_scale = next.scale;
+            ed.queueSet(ge, ecs.components.Transform, next);
+        }
     }
 
     /// Light handles edit the LIGHT, not the Transform: a radius drag that
@@ -953,10 +1106,6 @@ pub const Viewport = struct {
                 var n = l.*;
                 n.radius = r;
                 ed.queueSet(e, ecs.components.SpotLight2D, n);
-            } else if (world.get(e, ecs.components.Light2D)) |l| {
-                var n = l.*;
-                n.radius = r;
-                ed.queueSet(e, ecs.components.Light2D, n);
             }
             return;
         }
@@ -970,10 +1119,6 @@ pub const Viewport = struct {
                 var n = l.*;
                 n.cone_angle = cone;
                 ed.queueSet(e, ecs.components.SpotLight2D, n);
-            } else if (world.get(e, ecs.components.Light2D)) |l| {
-                var n = l.*;
-                n.cone_angle = cone;
-                ed.queueSet(e, ecs.components.Light2D, n);
             }
             return;
         }
@@ -985,10 +1130,6 @@ pub const Viewport = struct {
             var n = l.*;
             n.angle = wrapPi(a);
             ed.queueSet(e, ecs.components.DirectionalLight2D, n);
-        } else if (world.get(e, ecs.components.Light2D)) |l| {
-            var n = l.*;
-            n.angle = wrapPi(a);
-            ed.queueSet(e, ecs.components.Light2D, n);
         }
     }
 
@@ -1009,6 +1150,16 @@ pub const Viewport = struct {
         switch (vp.grabbed) {
             .light_radius, .light_cone, .light_dir => {
                 vp.dragLight(ed, e, mouse_w, snap);
+                vp.edited_this_frame = true;
+                return;
+            },
+            .collider_e, .collider_w, .collider_n, .collider_s => {
+                vp.dragCollider(ed, e, mouse_w, snap);
+                vp.edited_this_frame = true;
+                return;
+            },
+            .occluder_point => {
+                vp.dragOccluderPoint(ed, e, mouse_w, snap);
                 vp.edited_this_frame = true;
                 return;
             },
@@ -1188,9 +1339,10 @@ pub const Viewport = struct {
                 }
                 t.scale = s;
             },
-            // Handled above, before the transform write: a light drag edits the
-            // light component, not the Transform.
+            // Handled above, before the transform write: light/shape drags
+            // edit their own components, not the Transform.
             .light_radius, .light_cone, .light_dir => {},
+            .collider_e, .collider_w, .collider_n, .collider_s, .occluder_point => {},
         }
 
         // One undo act per drag (Model.set coalesces the key) — and the
@@ -1200,6 +1352,7 @@ pub const Viewport = struct {
         t.prev_rotation = t.rotation;
         t.prev_scale = t.scale;
         ed.queueSet(e, ecs.components.Transform, t.*);
+        vp.applyGroupDrag(ed, e, t);
         vp.edited_this_frame = true;
     }
 
@@ -1281,6 +1434,22 @@ pub const Viewport = struct {
         // Their length follows the selection: a fixed 86 px arrow disappears
         // inside a large sprite and crowds a small one. The reference's own
         // clamp keeps the gizmo readable at both extremes.
+        const collider = ed.world().get(sel, ecs.components.Collider2D);
+        var occluder_screen: [8]Vec2 = @splat(.{});
+        var occluder_count: u8 = 0;
+        if (ed.world().get(sel, ecs.components.LightOccluder2D)) |occ| {
+            if (occ.mode == .manual) {
+                const n = occ.polygon.vertexCount();
+                occluder_count = @intCast(n);
+                for (0..n) |i| {
+                    const world_pt = Vec2{
+                        .x = t.position.x + occ.polygon.points[i * 2],
+                        .y = t.position.y + occ.polygon.points[i * 2 + 1],
+                    };
+                    occluder_screen[i] = vp.cam.worldToTarget(world_pt);
+                }
+            }
+        }
         const arrow = std.math.clamp(half_diag + arrow_pad, arrow_len_min, arrow_len_max);
         const x_base = centre;
         const y_base = centre;
@@ -1306,6 +1475,12 @@ pub const Viewport = struct {
             .light_angle = light_angle_screen,
             .light_cone = if (light) |l| l.cone else 0,
             .light_height = if (light) |l| l.height else 0,
+            .has_collider = collider != null,
+            .collider_half = if (collider) |col| colliderHalf(col.*) else .{},
+            .collider_offset = if (collider) |col| col.offset else .{},
+            .collider_kind = if (collider) |col| col.kind else 0,
+            .occluder_screen = occluder_screen,
+            .occluder_count = occluder_count,
         };
     }
 
@@ -1318,6 +1493,20 @@ pub const Viewport = struct {
         // but their hit areas do not overlap it except at the pivot.
         if (box.light != .none and box.light_enabled) {
             if (vp.hitLightHandle(box, mouse)) |h| return h;
+        }
+        // Shape handles (F9) win over the transform gizmo like light handles
+        // do: they sit on the collider edges / polygon vertices, exactly
+        // where a move arrow or scale corner would otherwise steal the click.
+        if (box.occluder_count > 0) {
+            for (0..box.occluder_count) |i| {
+                if (near(box.occluder_screen[i], mouse, handle_hit_px)) {
+                    vp.occluder_point_idx = @intCast(i);
+                    return .occluder_point;
+                }
+            }
+        }
+        if (box.has_collider) {
+            if (vp.hitColliderHandle(box, mouse)) |h| return h;
         }
         return switch (vp.gizmo) {
             .move => vp.hitMoveHandle(box, mouse),
@@ -1371,6 +1560,115 @@ pub const Viewport = struct {
             },
         }
         return null;
+    }
+
+    fn colliderEdgeMid(vp: *Viewport, box: Box, dir: Vec2) Vec2 {
+        const c = @cos(box.rotation);
+        const s = @sin(box.rotation);
+        const local = Vec2{
+            .x = box.collider_offset.x + dir.x * box.collider_half.x,
+            .y = box.collider_offset.y + dir.y * box.collider_half.y,
+        };
+        const world_pt = Vec2{
+            .x = box.position.x + local.x * c - local.y * s,
+            .y = box.position.y + local.x * s + local.y * c,
+        };
+        return vp.cam.worldToTarget(world_pt);
+    }
+
+    fn hitColliderHandle(vp: *Viewport, box: Box, mouse: Vec2) ?Handle {
+        if (near(vp.colliderEdgeMid(box, .{ .x = 1, .y = 0 }), mouse, handle_hit_px)) return .collider_e;
+        if (near(vp.colliderEdgeMid(box, .{ .x = -1, .y = 0 }), mouse, handle_hit_px)) return .collider_w;
+        if (near(vp.colliderEdgeMid(box, .{ .x = 0, .y = 1 }), mouse, handle_hit_px)) return .collider_n;
+        if (near(vp.colliderEdgeMid(box, .{ .x = 0, .y = -1 }), mouse, handle_hit_px)) return .collider_s;
+        return null;
+    }
+
+    /// Collider edge drag (F9): the dragged edge follows the pointer in the
+    /// entity frame, the opposite edge stays anchored (position compensates),
+    /// circles resize by radius on either axis.
+    fn dragCollider(vp: *Viewport, ed: *Editor, e: Entity, mouse_w: Vec2, snap: bool) void {
+        const world = ed.world();
+        var t = (world.get(e, ecs.components.Transform) orelse return).*;
+        var col = (world.get(e, ecs.components.Collider2D) orelse return).*;
+        const c = @cos(t.rotation);
+        const sn = @sin(t.rotation);
+        const rel = mouse_w.sub(vp.grabbed_pos);
+        const local = Vec2{
+            .x = rel.x * c + rel.y * sn,
+            .y = -rel.x * sn + rel.y * c,
+        };
+        const half = vp.grabbed_collider_size;
+        const off = vp.grabbed_collider_offset;
+        var new_half = half;
+        var center_local = off;
+        const min_half: f32 = 0.05;
+        switch (vp.grabbed) {
+            .collider_e => {
+                new_half.x = @max(min_half, (local.x - (off.x - half.x)) / 2);
+                center_local.x = (off.x - half.x) + new_half.x;
+            },
+            .collider_w => {
+                new_half.x = @max(min_half, ((off.x + half.x) - local.x) / 2);
+                center_local.x = (off.x + half.x) - new_half.x;
+            },
+            .collider_n => {
+                new_half.y = @max(min_half, (local.y - (off.y - half.y)) / 2);
+                center_local.y = (off.y - half.y) + new_half.y;
+            },
+            .collider_s => {
+                new_half.y = @max(min_half, ((off.y + half.y) - local.y) / 2);
+                center_local.y = (off.y + half.y) - new_half.y;
+            },
+            else => return,
+        }
+        if (snap) {
+            const step = vp.gridCell() * 0.5;
+            new_half.x = @max(min_half, @round(new_half.x / step) * step);
+            new_half.y = @max(min_half, @round(new_half.y / step) * step);
+            // Recompute the centre from the snapped edges so the anchor holds.
+            switch (vp.grabbed) {
+                .collider_e => center_local.x = (off.x - half.x) + new_half.x,
+                .collider_w => center_local.x = (off.x + half.x) - new_half.x,
+                .collider_n => center_local.y = (off.y - half.y) + new_half.y,
+                .collider_s => center_local.y = (off.y + half.y) - new_half.y,
+                else => unreachable,
+            }
+        }
+        if (col.kind == 1) {
+            // Circle: size.x is the radius; keep both axes equal.
+            const r = if (vp.grabbed == .collider_e or vp.grabbed == .collider_w) new_half.x else new_half.y;
+            new_half = .{ .x = r, .y = r };
+        }
+        col.size = new_half;
+        ed.queueSet(e, ecs.components.Collider2D, col);
+        const delta_local = center_local.sub(off);
+        t.position = vp.grabbed_pos.add(.{
+            .x = delta_local.x * c - delta_local.y * sn,
+            .y = delta_local.x * sn + delta_local.y * c,
+        });
+        t.prev_position = t.position;
+        t.prev_rotation = t.rotation;
+        t.prev_scale = t.scale;
+        ed.queueSet(e, ecs.components.Transform, t);
+    }
+
+    /// Occluder vertex drag (F9): points are local offsets from the actor
+    /// position (the rasterizer applies no rotation/scale), so the inverse
+    /// is a plain subtraction.
+    fn dragOccluderPoint(vp: *Viewport, ed: *Editor, e: Entity, mouse_w: Vec2, snap: bool) void {
+        const world = ed.world();
+        var occ = (world.get(e, ecs.components.LightOccluder2D) orelse return).*;
+        const t = (world.get(e, ecs.components.Transform) orelse return).*;
+        const count = occ.polygon.vertexCount();
+        if (count == 0) return;
+        const idx: usize = @min(vp.occluder_point_idx, @as(u8, @intCast(count - 1)));
+        var world_pt = mouse_w;
+        if (snap) world_pt = vp.snapToGrid(world_pt);
+        const local = world_pt.sub(t.position);
+        occ.polygon.points[idx * 2] = local.x;
+        occ.polygon.points[idx * 2 + 1] = local.y;
+        ed.queueSet(e, ecs.components.LightOccluder2D, occ);
     }
 
     fn hitMoveHandle(vp: *Viewport, box: Box, mouse: Vec2) ?Handle {
@@ -1461,6 +1759,13 @@ pub const Viewport = struct {
         /// A sun's elevation dial, carried through so the gizmo can draw its
         /// arrow at the length of the shadow it casts.
         light_height: f32 = 0,
+        /// Collider outline (F9): corners in screen space, same order as
+        /// `corners`; drawn only when `has_collider`.
+        collider_corners: [4]Vec2 = @splat(.{}),
+        has_collider: bool = false,
+        /// Manual occluder vertices in screen space for the handle squares.
+        occluder_screen: [8]Vec2 = @splat(.{}),
+        occluder_count: u8 = 0,
     };
 
     pub fn overlayGeometry(vp: *Viewport, ed: *Editor) ?Overlay {
@@ -1494,7 +1799,27 @@ pub const Viewport = struct {
             .light_angle = box.light_angle,
             .light_cone = box.light_cone,
             .light_height = box.light_height,
+            .has_collider = box.has_collider,
+            .occluder_screen = box.occluder_screen,
+            .occluder_count = box.occluder_count,
         };
+        if (box.has_collider) {
+            const cc = @cos(box.rotation);
+            const cs = @sin(box.rotation);
+            const locals = [_]Vec2{
+                .{ .x = box.collider_offset.x - box.collider_half.x, .y = box.collider_offset.y + box.collider_half.y },
+                .{ .x = box.collider_offset.x + box.collider_half.x, .y = box.collider_offset.y + box.collider_half.y },
+                .{ .x = box.collider_offset.x + box.collider_half.x, .y = box.collider_offset.y - box.collider_half.y },
+                .{ .x = box.collider_offset.x - box.collider_half.x, .y = box.collider_offset.y - box.collider_half.y },
+            };
+            for (locals, 0..) |l, i| {
+                const world_pt = Vec2{
+                    .x = box.position.x + l.x * cc - l.y * cs,
+                    .y = box.position.y + l.x * cs + l.y * cc,
+                };
+                out.collider_corners[i] = vp.cam.worldToTarget(world_pt);
+            }
+        }
         vp.fillReadout(&out, box, ed);
         return out;
     }
@@ -1529,6 +1854,9 @@ pub const Viewport = struct {
             .scale_nw, .scale_ne, .scale_se, .scale_sw,
             .scale_n, .scale_e, .scale_s, .scale_w, .scale_center =>
                 std.fmt.bufPrint(&out.readout, "{d:.2} x {d:.2}", .{ box.scale.x, box.scale.y }) catch "",
+            .collider_e, .collider_w, .collider_n, .collider_s =>
+                std.fmt.bufPrint(&out.readout, "w {d:.1}  h {d:.1}", .{ box.collider_half.x * 2, box.collider_half.y * 2 }) catch "",
+            .occluder_point => std.fmt.bufPrint(&out.readout, "pt {d}", .{vp.occluder_point_idx + 1}) catch "",
             .none => "",
         };
         out.readout_len = written.len;
@@ -2067,4 +2395,152 @@ test "viewport: dragging a sun's direction steers the light, not the transform" 
     const t = ed.world().get(e, ecs.components.Transform) orelse
         return error.TestUnexpectedResult;
     try testing.expectApproxEqAbs(@as(f32, 0), t.rotation, 0.001);
+}
+
+test "viewport: a move drag carries the whole selection (group transform)" {
+    var model = try ed_mod.Model.init(testing.allocator, ecs.World.init(testing.allocator));
+    defer model.deinit();
+    var ed = Editor.init(testing.allocator, &model);
+    defer ed.deinit();
+
+    const a = try ed.world().spawn(.{
+        ecs.components.Transform{ .position = .{ .x = 0, .y = 0 } },
+        ecs.components.Sprite{},
+    });
+    const b = try ed.world().spawn(.{
+        ecs.components.Transform{ .position = .{ .x = 100, .y = 0 } },
+        ecs.components.Sprite{},
+    });
+    ed.select(a);
+    ed.selectAdd(b);
+    ed.preFrame();
+
+    var vp = Viewport{};
+    const ta = ed.world().get(a, ecs.components.Transform).?;
+    vp.snapshot(&ed, a, ta, .{ .x = 0, .y = 0 });
+    try testing.expectEqual(@as(usize, 2), vp.group_count);
+
+    vp.grabbed = .body;
+    vp.dragTo(&ed, .{ .x = 30, .y = 40 }, false, false);
+    ed.preFrame();
+
+    const ta2 = ed.world().get(a, ecs.components.Transform).?;
+    const tb2 = ed.world().get(b, ecs.components.Transform).?;
+    try testing.expectApproxEqAbs(@as(f32, 30), ta2.position.x, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 130), tb2.position.x, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 40), tb2.position.y, 0.001);
+}
+
+test "viewport: a rotate drag turns the selection around its pivot" {
+    var model = try ed_mod.Model.init(testing.allocator, ecs.World.init(testing.allocator));
+    defer model.deinit();
+    var ed = Editor.init(testing.allocator, &model);
+    defer ed.deinit();
+
+    const a = try ed.world().spawn(.{
+        ecs.components.Transform{ .position = .{ .x = 0, .y = 0 } },
+        ecs.components.Sprite{},
+    });
+    const b = try ed.world().spawn(.{
+        ecs.components.Transform{ .position = .{ .x = 100, .y = 0 } },
+        ecs.components.Sprite{},
+    });
+    ed.select(a);
+    ed.selectAdd(b);
+    ed.preFrame();
+
+    var vp = Viewport{};
+    const ta = ed.world().get(a, ecs.components.Transform).?;
+    vp.snapshot(&ed, a, ta, .{ .x = 100, .y = 0 });
+    vp.grabbed = .rotate;
+    // Pointer to +90° around A: B swings from (100,0) to (50,50) around the
+    // pivot (50,0), and both rotations gain +90°.
+    vp.dragTo(&ed, .{ .x = 0, .y = 100 }, false, false);
+    ed.preFrame();
+
+    const tb = ed.world().get(b, ecs.components.Transform).?;
+    try testing.expectApproxEqAbs(@as(f32, 50), tb.position.x, 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 50), tb.position.y, 0.01);
+    try testing.expectApproxEqAbs(std.math.pi * 0.5, tb.rotation, 0.001);
+
+    // Escape restores the whole group to the grab snapshot.
+    try testing.expect(vp.cancelGesture(&ed));
+    ed.preFrame();
+    const tb3 = ed.world().get(b, ecs.components.Transform).?;
+    try testing.expectApproxEqAbs(@as(f32, 100), tb3.position.x, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 0), tb3.rotation, 0.001);
+}
+
+test "viewport: collider east drag resizes anchored at the west edge (F9)" {
+    var model = try ed_mod.Model.init(testing.allocator, ecs.World.init(testing.allocator));
+    defer model.deinit();
+    var ed = Editor.init(testing.allocator, &model);
+    defer ed.deinit();
+
+    const a = try ed.world().spawn(.{
+        ecs.components.Transform{ .position = .{ .x = 0, .y = 0 } },
+        ecs.components.Sprite{},
+        ecs.components.Collider2D{ .size = .{ .x = 20, .y = 10 } },
+    });
+    ed.select(a);
+    ed.preFrame();
+
+    var vp = Viewport{};
+    const ta = ed.world().get(a, ecs.components.Transform).?;
+    vp.snapshot(&ed, a, ta, .{ .x = 20, .y = 0 });
+    vp.grabbed = .collider_e;
+    vp.dragTo(&ed, .{ .x = 35, .y = 0 }, false, false);
+    ed.preFrame();
+
+    const col = ed.world().get(a, ecs.components.Collider2D).?;
+    const t2 = ed.world().get(a, ecs.components.Transform).?;
+    // West edge anchored at world -20: half grows 20 -> 27.5, centre shifts +7.5.
+    try testing.expectApproxEqAbs(@as(f32, 27.5), col.size.x, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 10), col.size.y, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 7.5), t2.position.x, 0.001);
+
+    try testing.expect(vp.cancelGesture(&ed));
+    ed.preFrame();
+    const col3 = ed.world().get(a, ecs.components.Collider2D).?;
+    const t3 = ed.world().get(a, ecs.components.Transform).?;
+    try testing.expectApproxEqAbs(@as(f32, 20), col3.size.x, 0.001);
+    try testing.expectApproxEqAbs(@as(f32, 0), t3.position.x, 0.001);
+}
+
+test "viewport: occluder vertex drag moves the local point, Escape restores (F9)" {
+    var model = try ed_mod.Model.init(testing.allocator, ecs.World.init(testing.allocator));
+    defer model.deinit();
+    var ed = Editor.init(testing.allocator, &model);
+    defer ed.deinit();
+
+    const a = try ed.world().spawn(.{
+        ecs.components.Transform{ .position = .{ .x = 100, .y = 100 } },
+        ecs.components.Sprite{},
+        ecs.components.LightOccluder2D{
+            .mode = .manual,
+            .polygon = .{
+                .points = .{ -10, -10, 10, -10, 10, 10, -10, 10, 0, 0, 0, 0, 0, 0, 0, 0 },
+                .count = 4,
+            },
+        },
+    });
+    ed.select(a);
+    ed.preFrame();
+
+    var vp = Viewport{};
+    const ta = ed.world().get(a, ecs.components.Transform).?;
+    vp.snapshot(&ed, a, ta, .{ .x = 110, .y = 90 });
+    vp.grabbed = .occluder_point;
+    vp.occluder_point_idx = 1;
+    vp.dragTo(&ed, .{ .x = 130, .y = 90 }, false, false);
+    ed.preFrame();
+
+    const occ = ed.world().get(a, ecs.components.LightOccluder2D).?;
+    try testing.expectApproxEqAbs(@as(f32, 30), occ.polygon.points[2], 0.001);
+    try testing.expectApproxEqAbs(@as(f32, -10), occ.polygon.points[3], 0.001);
+
+    try testing.expect(vp.cancelGesture(&ed));
+    ed.preFrame();
+    const occ2 = ed.world().get(a, ecs.components.LightOccluder2D).?;
+    try testing.expectApproxEqAbs(@as(f32, 10), occ2.polygon.points[2], 0.001);
 }

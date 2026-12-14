@@ -642,16 +642,6 @@ fn encodeValue(comptime T: type, w: *Writer, world: *World, bytes: []const u8) !
         try encodeQuoted(w, value.slice());
         return;
     }
-    // `InlineText` is `Name`'s bigger sibling and takes the same treatment: it
-    // is a string in every sense an author cares about, so it encodes as a
-    // quoted string rather than as the `{bytes: [0, 0, ...], len: N}` struct it
-    // happens to be laid out as. Without this, a `Label`'s `text` is a 128-byte
-    // array in every scene file and the inspector has nothing to type into.
-    if (T == components.InlineText) {
-        const value: *const components.InlineText = @ptrCast(@alignCast(bytes.ptr));
-        try encodeQuoted(w, value.slice());
-        return;
-    }
     if (T == Entity) {
         const value: *const Entity = @ptrCast(@alignCast(bytes.ptr));
         try w.print("{d}", .{world.sceneIdOf(value.*)});
@@ -729,15 +719,6 @@ fn decodeValueById(id: ComponentId, cursor: *Cursor, bytes: []u8, tags: *Tags) !
 fn decodeValue(comptime T: type, cursor: *Cursor, bytes: []u8, tags: *Tags) !void {
     if (T == components.Name) {
         const value: *components.Name = @ptrCast(@alignCast(bytes.ptr));
-        const text = try cursor.quoted();
-        value.set(text);
-        return;
-    }
-    // The decode half of `InlineText`'s quoted form. `set` truncates at
-    // `max_len` the same way `Name` does, so a scene file with a long label
-    // loses the tail silently rather than failing to load.
-    if (T == components.InlineText) {
-        const value: *components.InlineText = @ptrCast(@alignCast(bytes.ptr));
         const text = try cursor.quoted();
         value.set(text);
         return;
@@ -1592,29 +1573,6 @@ test "a field's names come from the type, not from a table" {
         if (std.mem.eql(u8, n, "tint")) found_tint = true;
     }
     try std.testing.expect(found_tint);
-}
-
-test "a Label's text is a quoted string, and it round-trips" {
-    // The M14 UI components carry `InlineText`, which is `Name` at 128 bytes.
-    // Special-cased so a scene file reads `text: "Wave 3"` rather than a
-    // 128-element byte array — and so the inspector has a string to edit.
-    var world = World.init(std.testing.allocator);
-    defer world.deinit();
-    const e = try world.spawn(.{
-        components.Name.init("hud"),
-        components.Label{ .text = components.InlineText.init("Wave 3") },
-        components.UiProgressBar{ .text = components.InlineText.init("72%"), .show_text = true },
-    });
-
-    const text = try encodeToString(&world, std.testing.allocator);
-    defer std.testing.allocator.free(text);
-    try std.testing.expect(std.mem.indexOf(u8, text, "text: \"Wave 3\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "bytes:") == null);
-
-    var reloaded = try decode(std.testing.allocator, text);
-    defer reloaded.deinit();
-    const label = reloaded.get(reloaded.entityAtSlot(e.index).?, components.Label).?;
-    try std.testing.expect(label.text.eql("Wave 3"));
 }
 
 // ── Flat prefab tests ────────────────────────────────────────────────────────

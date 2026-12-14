@@ -181,23 +181,6 @@ pub const GlobalsHooks = struct {
 /// Null in a harness with no renderer wired (a headless tool, a unit test): the
 /// queries then report `false` and `font_load` returns 0, so a missing UI fails
 /// safe instead of dereferencing a null pointer.
-pub const UiHooks = struct {
-    ctx: ?*anyopaque,
-    /// Measures `text` in the font `font_id` (0 = the engine default) and writes
-    /// (width, height) into `out`. False when the id is unknown, in which case
-    /// the binding returns nil rather than a zero that looks like an empty
-    /// string.
-    measure: *const fn (ctx: ?*anyopaque, font_id: u32, text: []const u8, out: *[2]f32) bool,
-    /// Loads `path` at `pixel_height` (or returns an already-loaded font with
-    /// the same pair) and returns its id, or 0 when it could not be read. 0 is
-    /// the engine default and is only the answer to a failed load.
-    font_load: *const fn (ctx: ?*anyopaque, path: []const u8, pixel_height: f32) u32,
-    /// True when `entity_bits` (`Entity.bits()`) is the widget the pointer is
-    /// over this frame.
-    hovered: *const fn (ctx: ?*anyopaque, entity_bits: u64) bool,
-    /// True when `entity_bits` is the button currently being held down.
-    pressed: *const fn (ctx: ?*anyopaque, entity_bits: u64) bool,
-};
 
 pub const World = ecs.World;
 pub const Actor = ecs.Actor;
@@ -352,6 +335,9 @@ pub const Context = struct {
     /// M13: animation system, for clip length queries. Null means `anim.length`
     /// returns nil; component writes still work.
     animations: ?*ecs.animation.System = null,
+    /// F9: animation-tree registry for the `tree.*` bindings. Null in
+    /// headless tools/tests; `tree.create` then reports failure honestly.
+    anim_trees: ?*ecs.animation_tree.Registry = null,
 
     /// The game clock and the global time scale (M4.5 follow-up), behind the
     /// `time.*` bindings. Null when the runtime has no clock wired (a headless
@@ -404,7 +390,6 @@ pub const Context = struct {
     /// tool, a test): `ui.measure`/`ui.font_load` then fail cleanly and the
     /// hover queries answer false, the same rule every optional system here
     /// follows.
-    ui: ?*const UiHooks = null,
 
     /// The camera's view for RENDER culling, which is a different rectangle from
     /// the physics one on purpose: the renderer asks "can I see it", physics asks

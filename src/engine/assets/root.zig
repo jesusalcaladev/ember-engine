@@ -53,6 +53,8 @@ pub const script_asset = @import("script_asset.zig");
 pub const font_asset = @import("font_asset.zig");
 /// Hot reload: < 250 ms asset updates, driven by file mtimes.
 pub const hot_reload = @import("hot_reload.zig");
+/// The `.ember` resource format: Material/Shader/Blueprint/Curve documents.
+pub const resource = @import("resource.zig");
 
 /// Re-exports for convenience.
 pub const AssetHandle = asset.AssetHandle;
@@ -77,6 +79,7 @@ pub const Compression = compress.Method;
 pub const VFS = vfs.VFS;
 pub const VFSSize = vfs.Stats;
 pub const HotReload = hot_reload.HotReload;
+pub const EmberResource = resource.Resource;
 
 /// The import result vocabulary.
 pub const ImportedAsset = import.ImportedAsset;
@@ -89,6 +92,7 @@ test {
     // no ref
     // The end-to-end suite: import -> pak -> vfs -> hot reload.
     _ = @import("assets_test.zig");
+    _ = @import("resource.zig");
     // NOTE: `tileset.zig` (3 parsing tests) cannot be named here: it reaches
     // `../ecs/components.zig` by relative path, and that file already belongs
     // to the `ecs` module, so importing it here is a "file exists in modules

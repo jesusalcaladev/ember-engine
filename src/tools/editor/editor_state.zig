@@ -145,7 +145,7 @@ pub const RenderBridge = struct {
 /// The centre of the editor. One tab bar, and switching a tab swaps ONLY the
 /// centre — the docks stay put, and the selection, the open scene and the undo
 /// history belong to the editor and survive the switch (ROADMAP M5.7).
-pub const Workspace = enum { scene, game, script, sprite, curve, audio };
+pub const Workspace = enum { scene, game, script, weave, shader, sprite, curve, audio };
 
 /// The live mixer is owned by `main`; the panel only borrows it. A pointer
 /// rather than a copy keeps the device thread's state single-owned.
@@ -603,6 +603,14 @@ pub const Editor = struct {
     /// The Result is consumed by `main` after preFrame.
     new_project: new_project.NewProject = .{},
     new_project_created: ?new_project.Result = null,
+    /// Open Project dialog (F8): candidate roots scanned in preFrame, the
+    /// choice resolves through the same Result slot as New Project.
+    open_project_open: bool = false,
+    open_project_pending_scan: bool = false,
+    open_project_error: [128]u8 = @splat(0),
+    open_projects: [16][512:0]u8 = @splat(@splat(0)),
+    open_projects_len: usize = 0,
+    open_project_selected: ?usize = null,
     pending_rename: bool = false,
     actions: [16]Action = undefined,
     actions_len: usize = 0,
@@ -1137,10 +1145,47 @@ pub const Editor = struct {
         self.new_project.openDialog();
     }
 
+    /// File \u{25B8} Open Project\u{2026} The scan is a disk walk, so it is queued
+    /// here and runs in preFrame beside the other file work.
+    pub fn requestOpenProject(self: *Editor) void {
+        self.open_project_open = true;
+        self.open_project_pending_scan = true;
+        self.open_project_selected = null;
+    }
+
+    pub fn applyOpenProjectScan(self: *Editor) void {
+        if (!self.open_project_pending_scan) return;
+        self.open_project_pending_scan = false;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.open_projects_len = engine.project.create.findProjects(io, self.allocator, ".", &self.open_projects) catch 0;
+        if (self.open_projects_len > 0) self.open_project_selected = 0;
+    }
+
+    pub fn applyOpenProjectChoice(self: *Editor, index: usize) void {
+        if (index >= self.open_projects_len) return;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const row = &self.open_projects[index];
+        const root = row[0..std.mem.indexOfScalar(u8, row, 0) orelse row.len];
+        const result = new_project.resolveOpen(io, root) catch |err| {
+            const text = @errorName(err);
+            const n = @min(text.len, self.open_project_error.len - 1);
+            @memcpy(self.open_project_error[0..n], text[0..n]);
+            self.open_project_error[n] = 0;
+            self.log(.err, "open project: {s}", .{text});
+            return;
+        };
+        self.open_project_error = @splat(0);
+        self.open_project_open = false;
+        self.log(.success, "opening project at {s}", .{result.dirSlice()});
+        self.new_project_created = result;
+    }
+
     pub fn applyNewProject(self: *Editor) void {
         const req = self.new_project.takeRequest() orelse return;
-        const result = new_project.create(&req) catch |err| {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const result = new_project.create(io, &req) catch |err| {
             self.new_project.fail(err);
+            self.new_project.open = true; // reopen: the dialog shows the error
             self.log(.err, "new project: {s}", .{@errorName(err)});
             return;
         };
@@ -1701,6 +1746,7 @@ pub const Editor = struct {
         // allocate, so the dialog only queues and the work happens here.
         self.new_project.tick();
         self.applyNewProject();
+        self.applyOpenProjectScan();
         if (self.pending_save_layout) {
             self.pending_save_layout = false;
             self.writeLayout();
@@ -2558,7 +2604,6 @@ pub const Editor = struct {
         if (w.get(src, ecs.components.Velocity)) |v| self.model.add(dst, v.*) catch {};
         if (w.get(src, ecs.components.Camera2D)) |c| self.model.add(dst, c.*) catch {};
         if (w.get(src, ecs.components.Timer)) |t| self.model.add(dst, t.*) catch {};
-        if (w.get(src, ecs.components.Light2D)) |l| self.model.add(dst, l.*) catch {};
         if (w.get(src, ecs.components.RigidBody2D)) |rb| {
             var copy = rb.*;
             copy.body = ecs.components.RigidBody2D.invalid_body;

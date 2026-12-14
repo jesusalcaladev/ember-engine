@@ -1,0 +1,21 @@
+; Ember Resource 1
+uid = "asset_00000000000000bb"
+type = "Weave"
+version = 1
+variables = [ { name = "speed", kind = "float", default = 240.0 }, { name = "alive", kind = "bool", default = true } ]
+nodes = [
+  { id = 1, kind = "EventBeginPlay" },
+  { id = 2, kind = "SetVariable", var = "speed", value = 120.0 },
+  { id = 3, kind = "EventTick" },
+  { id = 4, kind = "Branch", cond = "$alive" },
+  { id = 5, kind = "MoveBy", dx = "$speed", dy = 0.0, scale_by_dt = true },
+  { id = 6, kind = "Delay", seconds = 0.5 },
+  { id = 7, kind = "SetMaterial", slot = 1 },
+]
+links = [
+  { from_node = 1, from_port = "then", to_node = 2 },
+  { from_node = 3, from_port = "then", to_node = 4 },
+  { from_node = 4, from_port = "then", to_node = 5 },
+  { from_node = 5, from_port = "then", to_node = 6 },
+  { from_node = 6, from_port = "then", to_node = 7 },
+]

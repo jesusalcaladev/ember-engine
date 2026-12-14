@@ -16,12 +16,18 @@ pub const light_mod = @import("light.zig");
 // every file under `render/` already lives in this module and a second relative
 // import from `engine/root.zig` is the "file exists in two modules" error.
 pub const batcher = @import("batcher.zig");
+/// F2: user-shader registry (schema, assembly, material packing). CPU half;
+/// pipeline creation stays in `backend_dawn`.
+pub const shader_registry = @import("shader_registry.zig");
+/// F3: visual shader graph (`.ember`) compiler to `ember_fragment` WGSL.
+pub const shader_graph = @import("shader_graph.zig");
+/// F2/F9: shared material loading (runtime + editor).
+pub const materials = @import("materials.zig");
 pub const atlas = @import("atlas.zig");
 pub const render2d = @import("2d.zig");
 /// M14: text — TrueType rasterizing, metrics and string layout.
 pub const font = @import("font.zig");
 /// M14: game-UI instance emission — panels, buttons, bars and glyphs.
-pub const ui_draw = @import("ui_draw.zig");
 /// M9: the CPU particle system (the GPU simulator is `particles_gpu`).
 pub const particles = @import("particles.zig");
 /// M15: the tilemap renderer — the chunks drawn as instances.
@@ -403,8 +409,18 @@ pub const Renderer = struct {
         /// offscreen target's color attachment.
         endScene: *const fn (ptr: *anyopaque, enable_smaa: bool, smaa_quality: SMAAQuality) void,
         /// Submits a batch of sprites, already ordered by the CPU batcher. The
-        /// backend issues one instanced draw per (slot, blend) run.
-        drawSprites: *const fn (ptr: *anyopaque, instances: []const SpriteInstance, count: usize) void,
+        /// backend issues one instanced draw per (slot, material) run inside a
+        /// single pass. `materials` is parallel to `instances` (0 = stock) or
+        /// empty when no sprite carries a user material (the fast path).
+        drawSprites: *const fn (ptr: *anyopaque, instances: []const SpriteInstance, count: usize, material_slots: []const u8) void,
+        /// F2: creates (or replaces) the pipeline for a user-material slot
+        /// (1..63) from assembled WGSL, and uploads its 16-float params.
+        /// Load-time only (spec §3.6). False = slot unusable, stock fallback.
+        registerMaterial: *const fn (ptr: *anyopaque, slot: u32, assembled_glsl: []const u8, params: []const f32) bool,
+        /// F2: rewrites one slot's param block (16 floats, zero-padded).
+        setMaterialParams: *const fn (ptr: *anyopaque, slot: u32, params: []const f32) void,
+        /// F2: binds a slot's `tex1` texture (RGBA8). Load-time only.
+        setMaterialTexture: *const fn (ptr: *anyopaque, slot: u32, width: u32, height: u32, pixels: []const u8) bool,
         /// M9 (GPU): uploads the emitters' recipes and runs the particle
         /// simulation in a compute shader.
         ///
@@ -574,8 +590,20 @@ pub const Renderer = struct {
     pub fn endScene(self: Renderer, enable_smaa: bool, smaa_quality: SMAAQuality) void {
         self.vtable.endScene(self.ptr, enable_smaa, smaa_quality);
     }
-    pub fn drawSprites(self: Renderer, instances: []const SpriteInstance, count: usize) void {
-        self.vtable.drawSprites(self.ptr, instances, count);
+    pub fn drawSprites(self: Renderer, instances: []const SpriteInstance, count: usize, material_slots: []const u8) void {
+        self.vtable.drawSprites(self.ptr, instances, count, material_slots);
+    }
+    /// F2: see `VTable.registerMaterial`.
+    pub fn registerMaterial(self: Renderer, slot: u32, assembled_glsl: []const u8, params: []const f32) bool {
+        return self.vtable.registerMaterial(self.ptr, slot, assembled_glsl, params);
+    }
+    /// F2: see `VTable.setMaterialParams`.
+    pub fn setMaterialParams(self: Renderer, slot: u32, params: []const f32) void {
+        self.vtable.setMaterialParams(self.ptr, slot, params);
+    }
+    /// F2: see `VTable.setMaterialTexture`.
+    pub fn setMaterialTexture(self: Renderer, slot: u32, width: u32, height: u32, pixels: []const u8) bool {
+        return self.vtable.setMaterialTexture(self.ptr, slot, width, height, pixels);
     }
     /// M9 (GPU): runs the particle simulation on the GPU.
     pub fn gpuParticlesSimulate(self: Renderer, dt: f32, params: []const u8, emitter_count: u32) void {

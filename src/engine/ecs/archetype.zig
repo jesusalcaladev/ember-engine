@@ -45,6 +45,34 @@ pub const Archetype = struct {
     columns: []Column,
     /// Rows in use. `capacity` is `entities.len`.
     len: usize,
+    /// Archetype-graph edges, indexed directly by ComponentId: `add_edges[id]`
+    /// is the archetype reached by ADDING `id` to this component set, and
+    /// `remove_edges[id]` the one reached by REMOVING it. `invalid_edge` until
+    /// the transition has been taken once; afterwards the move is a single
+    /// array read — no key building, no mask comparison (the classic Flecs
+    /// archetype graph). Sized over the whole registry on purpose: indexing is
+    /// direct, and archetypes are few.
+    add_edges: []u32,
+    remove_edges: []u32,
+
+    /// "No edge recorded yet" sentinel for `add_edges`/`remove_edges`.
+    pub const invalid_edge: u32 = std.math.maxInt(u32);
+
+    pub fn edgeAdd(self: *const Archetype, id: ComponentId) u32 {
+        return self.add_edges[id];
+    }
+
+    pub fn edgeRemove(self: *const Archetype, id: ComponentId) u32 {
+        return self.remove_edges[id];
+    }
+
+    pub fn setEdgeAdd(self: *Archetype, id: ComponentId, dst: u32) void {
+        self.add_edges[id] = dst;
+    }
+
+    pub fn setEdgeRemove(self: *Archetype, id: ComponentId, dst: u32) void {
+        self.remove_edges[id] = dst;
+    }
 
     pub fn init(allocator: std.mem.Allocator, ids: []const ComponentId) !Archetype {
         const owned_ids = try allocator.alloc(ComponentId, ids.len);
@@ -61,12 +89,20 @@ pub const Archetype = struct {
                 .data = &.{},
             };
         }
+        // Graph edges over the whole registry, all "not taken yet". Direct
+        // indexing by ComponentId is the entire point: no map, no search.
+        const add_edges = try allocator.alloc(u32, components.max_components);
+        @memset(add_edges, invalid_edge);
+        const remove_edges = try allocator.alloc(u32, components.max_components);
+        @memset(remove_edges, invalid_edge);
         return .{
             .ids = owned_ids,
             .mask = mask,
             .entities = &.{},
             .columns = columns,
             .len = 0,
+            .add_edges = add_edges,
+            .remove_edges = remove_edges,
         };
     }
 
@@ -76,6 +112,8 @@ pub const Archetype = struct {
         }
         allocator.free(self.columns);
         allocator.free(self.ids);
+        allocator.free(self.add_edges);
+        allocator.free(self.remove_edges);
         if (self.entities.len > 0) allocator.free(self.entities);
         self.* = undefined;
     }

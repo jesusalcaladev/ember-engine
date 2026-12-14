@@ -4,9 +4,13 @@
 //! - **Slots** hold identity (generation, scene id) and location (archetype,
 //!   row). Handles are only `{index, generation}`, so any stale handle fails
 //!   the generation test: use-after-free is impossible by construction.
-//! - **Archetypes** are found by mask equality (linear scan: a world has tens
-//!   of archetypes and each test is 4 word comparisons) — no hash map, no
-//!   allocation, deterministic discovery order.
+//! - **Archetypes** are found in O(1): a hash map from component mask to
+//!   archetype index (`archetype_map`), and a graph of edges
+//!   (`Archetype.add_edges`/`remove_edges`) so add/remove transitions are a
+//!   single array read once taken. Queries resolve their archetype list
+//!   through a per-generation cache (`queryMatches`); a query first seen
+//!   inside a locked frame scans the slow way once and is materialized
+//!   between frames (`unlockAllocs`).
 //! - **Growth** (slots, free list, rows, archetypes) is the only allocation.
 //!   The runtime locks the world inside the frame (`lockAllocs`) so a missing
 //!   `reserve` at load time fails loudly instead of becoming a spike
@@ -21,6 +25,7 @@ const entity = @import("entity.zig");
 const hierarchy_mod = @import("hierarchy.zig");
 const signals_mod = @import("signals.zig");
 const query_mod = @import("query.zig");
+const observers_mod = @import("observers.zig");
 
 const Archetype = archetype_mod.Archetype;
 const Entity = entity.Entity;
@@ -48,6 +53,29 @@ pub const Row = struct {
     row: usize,
 };
 
+/// One cached query resolution: the archetypes matching (required, excluded)
+/// as of `generation`. Rebuilt lazily the first time a query asks after the
+/// generation moved; see `World.queryMatches`.
+const QueryCacheEntry = struct {
+    required: Mask,
+    excluded: Mask,
+    generation: u32,
+    matches: []u32,
+};
+
+/// A query first seen inside a locked frame, remembered so `unlockAllocs`
+/// can materialize its cache entry between frames. Fixed-size on purpose:
+/// remembering must never allocate inside the frame (spec §3.1). A query
+/// beyond this table simply keeps scanning — correct, only slower.
+const PendingQuery = struct {
+    required: Mask,
+    excluded: Mask,
+};
+pub const max_pending_queries = 64;
+
+// (No key-width assumption to guard: the archetype map keys on `Mask`
+// itself, whatever `max_components` is.)
+
 pub const World = struct {
     allocator: std.mem.Allocator,
     slots: std.ArrayList(Slot) = .empty,
@@ -73,6 +101,22 @@ pub const World = struct {
     /// ONCE, at boot, and never has to think about scene loads again. There
     /// is no "did you remember to re-wire it?" left to get wrong.
     hooks: std.ArrayListUnmanaged(ReloadHook) = .empty,
+    /// Mask -> archetype index, so finding (or creating) an archetype is O(1)
+    /// instead of a scan over every archetype the world has ever seen.
+    archetype_map: std.AutoHashMap(Mask, u32) = undefined,
+    /// Bumped every time an archetype is created. Query cache entries key on
+    /// it: a query re-resolves its archetype list only when this moved.
+    archetype_generation: u32 = 0,
+    /// Resolved (required, excluded) -> matching archetypes, per generation.
+    query_cache: std.ArrayListUnmanaged(QueryCacheEntry) = .empty,
+    pending_queries: [max_pending_queries]PendingQuery = undefined,
+    pending_queries_len: usize = 0,
+    /// Lifecycle observers, in registration order (see `observers.zig`).
+    observers: std.ArrayListUnmanaged(observers_mod.Observer) = .empty,
+    /// Non-zero while an observer callback runs: structural changes are
+    /// refused there, so a callback can never invalidate the entity this
+    /// same operation is in the middle of moving.
+    observer_depth: u32 = 0,
 
     const Self = @This();
 
@@ -100,6 +144,11 @@ pub const World = struct {
     /// hooks are what re-establish the wiring, so a subsystem that registered
     /// one is re-established for free.
     pub fn notifyReloaded(self: *Self) void {
+        // Defensive invalidation: contents were replaced, so any cached
+        // query resolution is suspect until re-resolved against the new
+        // archetype set. (`findOrCreateArchetype` bumps this too, per
+        // archetype; a reload simply makes sure the bump always happens.)
+        self.archetype_generation +%= 1;
         for (self.hooks.items) |hook| {
             hook.run(hook.ctx, self);
         }
@@ -108,6 +157,7 @@ pub const World = struct {
     pub fn init(allocator: std.mem.Allocator) World {
         var world = World{ .allocator = allocator };
         world.signals.allocator = allocator;
+        world.archetype_map = std.AutoHashMap(Mask, u32).init(allocator);
         return world;
     }
 
@@ -120,6 +170,12 @@ pub const World = struct {
         self.hierarchy.deinit(alloc);
         self.hooks.deinit(alloc);
         self.signals.deinit();
+        self.archetype_map.deinit();
+        for (self.query_cache.items) |entry| {
+            if (entry.matches.len > 0) alloc.free(entry.matches);
+        }
+        self.query_cache.deinit(self.allocator);
+        self.observers.deinit(self.allocator);
         self.* = undefined;
     }
 
@@ -210,6 +266,90 @@ pub const World = struct {
     pub fn unlockAllocs(self: *Self) void {
         self.alloc_locked = false;
         self.signals.locked = false;
+        // Between frames is where deferred cache work lands: queries first
+        // seen inside the locked frame (scanned the slow way, remembered in
+        // `pending_queries`) get their entries now, and entries a new
+        // archetype made stale are rebuilt. Both are allocation points the
+        // frame guard would refuse — which is exactly why they live here.
+        var i: usize = 0;
+        while (i < self.pending_queries_len) : (i += 1) {
+            const p = self.pending_queries[i];
+            _ = self.queryMatches(p.required, p.excluded);
+        }
+        self.pending_queries_len = 0;
+        for (self.query_cache.items) |*entry| {
+            if (entry.generation != self.archetype_generation) {
+                self.rebuildQueryEntry(entry) catch {};
+            }
+        }
+    }
+
+    /// The archetypes matching (required, excluded) at the CURRENT
+    /// archetype generation, or `null` when no cached list is available
+    /// (the world is locked and this query was never resolved outside a
+    /// frame). This is the query hot path's only world call:
+    ///
+    /// - resolved and fresh: returns the list, O(cache size) to find it.
+    /// - resolved but stale (an archetype was created since): rebuilt in
+    ///   place when allocations are allowed; `null` (scan) when locked.
+    /// - never resolved: created on the spot when allowed; when locked the
+    ///   query is remembered in `pending_queries` and `unlockAllocs`
+    ///   materializes it between frames.
+    ///
+    /// `null` is NEVER a wrong answer, only a slower one: the caller scans
+    /// archetypes directly, which is what queries did before this cache
+    /// existed. Cache failures (OOM) degrade the same way.
+    pub fn queryMatches(self: *Self, required: Mask, excluded: Mask) ?[]const u32 {
+        for (self.query_cache.items) |*entry| {
+            if (!entry.required.eql(required) or !entry.excluded.eql(excluded)) continue;
+            if (entry.generation == self.archetype_generation) return entry.matches;
+            if (self.alloc_locked) return null;
+            self.rebuildQueryEntry(entry) catch return null;
+            return entry.matches;
+        }
+        if (self.alloc_locked) {
+            self.rememberPending(required, excluded);
+            return null;
+        }
+        const entry = self.query_cache.addOne(self.allocator) catch return null;
+        entry.* = .{
+            .required = required,
+            .excluded = excluded,
+            .generation = 0,
+            .matches = &.{},
+        };
+        self.rebuildQueryEntry(entry) catch return null;
+        return entry.matches;
+    }
+
+    fn rebuildQueryEntry(self: *Self, entry: *QueryCacheEntry) !void {
+        var count: usize = 0;
+        for (self.archetypes.items) |*arch| {
+            if (arch.matches(entry.required, entry.excluded)) count += 1;
+        }
+        const buf = try self.allocator.alloc(u32, count);
+        var n: usize = 0;
+        for (self.archetypes.items, 0..) |*arch, i| {
+            if (arch.matches(entry.required, entry.excluded)) {
+                buf[n] = @intCast(i);
+                n += 1;
+            }
+        }
+        if (entry.matches.len > 0) self.allocator.free(entry.matches);
+        entry.matches = buf;
+        entry.generation = self.archetype_generation;
+    }
+
+    fn rememberPending(self: *Self, required: Mask, excluded: Mask) void {
+        for (self.pending_queries[0..self.pending_queries_len]) |p| {
+            if (p.required.eql(required) and p.excluded.eql(excluded)) return;
+        }
+        if (self.pending_queries_len >= self.pending_queries.len) return;
+        self.pending_queries[self.pending_queries_len] = .{
+            .required = required,
+            .excluded = excluded,
+        };
+        self.pending_queries_len += 1;
     }
 
     /// Slots in existence (dead ones included): indices of the hierarchy
@@ -273,22 +413,88 @@ pub const World = struct {
         }
     }
 
+    // ── Observers ───────────────────────────────────────────────────────────
+
+    /// Registers a lifecycle observer (see `observers.zig` for the contract).
+    /// Load-time only, like every hook: registering inside a locked frame
+    /// panics, because the new entry would allocate.
+    pub fn observe(self: *Self, obs: observers_mod.Observer) !void {
+        self.guardNotDispatching("registering an observer");
+        self.guard("registering an observer");
+        try self.observers.append(self.allocator, obs);
+    }
+
+    /// Structural changes are refused inside an observer callback: the
+    /// operation that fired the callback is mid-move, and a nested move
+    /// would corrupt the row it is carrying.
+    fn guardNotDispatching(self: *const Self, comptime what: []const u8) void {
+        if (self.observer_depth != 0) {
+            std.debug.panic("world: {s} inside an observer callback; defer structural changes until the dispatch returns", .{what});
+        }
+    }
+
+    fn dispatchAdd(self: *Self, e: Entity, id: ComponentId) void {
+        if (self.observers.items.len == 0) return;
+        self.observer_depth += 1;
+        defer self.observer_depth -= 1;
+        for (self.observers.items) |obs| {
+            if (obs.on_add) |cb| cb(obs.ctx, self, e, id);
+        }
+    }
+
+    fn dispatchRemove(self: *Self, e: Entity, id: ComponentId) void {
+        if (self.observers.items.len == 0) return;
+        self.observer_depth += 1;
+        defer self.observer_depth -= 1;
+        for (self.observers.items) |obs| {
+            if (obs.on_remove) |cb| cb(obs.ctx, self, e, id);
+        }
+    }
+
+    fn dispatchSet(self: *Self, e: Entity, id: ComponentId) void {
+        if (self.observers.items.len == 0) return;
+        self.observer_depth += 1;
+        defer self.observer_depth -= 1;
+        for (self.observers.items) |obs| {
+            if (obs.on_set) |cb| cb(obs.ctx, self, e, id);
+        }
+    }
+
+    fn dispatchDespawn(self: *Self, e: Entity) void {
+        if (self.observers.items.len == 0) return;
+        self.observer_depth += 1;
+        defer self.observer_depth -= 1;
+        for (self.observers.items) |obs| {
+            if (obs.on_despawn) |cb| cb(obs.ctx, self, e);
+        }
+    }
+
     // ── Spawning / component changes ────────────────────────────────────────
 
     /// Creates an entity with exactly the components in `values` (a tuple of
     /// component values): `world.spawn(.{ Transform{...}, Parent{...} })`.
     pub fn spawn(self: *Self, values: anytype) !Entity {
+        self.guardNotDispatching("spawning");
         const key = comptime keyOfValueTypes(@TypeOf(values));
         const arch_index = try self.findOrCreateArchetype(key);
         const e = try self.allocSlot(arch_index);
         const row = try self.pushRow(arch_index, e);
         self.slots.items[e.index].row = @intCast(row);
         self.fillRow(arch_index, row, values);
+        // Observers see each component arriving, with its value in place.
+        // (The `zson` load path does not go through here and stays silent.)
+        if (self.observers.items.len > 0) {
+            inline for (values) |value| {
+                const id = comptime components.componentId(@TypeOf(value));
+                self.dispatchAdd(e, id);
+            }
+        }
         return e;
     }
 
     /// Entity with no components at all (useful as a grouping node).
     pub fn spawnEmpty(self: *Self) !Entity {
+        self.guardNotDispatching("spawning");
         const key = comptime keyOfValueTypes(@TypeOf(struct {}));
         const arch_index = try self.findOrCreateArchetype(key);
         const e = try self.allocSlot(arch_index);
@@ -300,6 +506,7 @@ pub const World = struct {
     /// Adds (or overwrites) one component, moving the entity to its new
     /// archetype if the set changes: everything else is copied verbatim.
     pub fn add(self: *Self, e: Entity, value: anytype) !void {
+        self.guardNotDispatching("adding a component");
         const T = @TypeOf(value);
         const id = comptime components.componentId(T);
         if (!self.isAlive(e)) return error.DeadEntity;
@@ -311,23 +518,35 @@ pub const World = struct {
             const col = src.findColumn(id).?;
             const row = self.slots.items[e.index].row;
             src.cellPtr(T, col, row).* = value;
+            self.dispatchSet(e, id);
             return;
         }
 
-        const dst_mask = src.mask.unionWith(single(id));
-        const heap_key = src.ids.len + 1 > stack_ids;
-        var stack_buf: [stack_ids]ComponentId = undefined;
-        const dst_ids = if (!heap_key)
-            mergeIds(stack_buf[0 .. src.ids.len + 1], src.ids, id)
-        else blk: {
-            self.guard("building a wide archetype key");
-            const heap = self.allocator.alloc(ComponentId, src.ids.len + 1) catch
-                std.debug.panic("world: cannot build an archetype key", .{});
-            break :blk mergeIds(heap, src.ids, id);
-        };
-        defer if (heap_key) self.allocator.free(dst_ids);
+        // Graph edge first: if this exact transition was taken before, the
+        // destination is one array read away — no key building, no lookup.
+        const dst_index = blk: {
+            const edge = src.edgeAdd(id);
+            if (edge != Archetype.invalid_edge) break :blk edge;
 
-        const dst_index = try self.findOrCreateArchetype(.{ .mask = dst_mask, .ids = dst_ids });
+            const dst_mask = src.mask.unionWith(single(id));
+            const heap_key = src.ids.len + 1 > stack_ids;
+            var stack_buf: [stack_ids]ComponentId = undefined;
+            const dst_ids = if (!heap_key)
+                mergeIds(stack_buf[0 .. src.ids.len + 1], src.ids, id)
+            else blk2: {
+                self.guard("building a wide archetype key");
+                const heap = self.allocator.alloc(ComponentId, src.ids.len + 1) catch
+                    std.debug.panic("world: cannot build an archetype key", .{});
+                break :blk2 mergeIds(heap, src.ids, id);
+            };
+            defer if (heap_key) self.allocator.free(dst_ids);
+
+            const created = try self.findOrCreateArchetype(.{ .mask = dst_mask, .ids = dst_ids });
+            // `findOrCreateArchetype` may have reallocated the archetype
+            // list: re-index (never reuse the pre-call pointer).
+            self.archetypes.items[src_index].setEdgeAdd(id, created);
+            break :blk created;
+        };
         self.moveRow(e, dst_index);
 
         // The moved row carries the default baseline for `id`: set the value.
@@ -336,10 +555,12 @@ pub const World = struct {
         const cell = dst.cellPtr(T, col, self.slots.items[e.index].row);
         cell.* = value;
         if (comptime hasPreviousState(T)) seedPrevious(cell);
+        self.dispatchAdd(e, id);
     }
 
     /// Removes one component. Returns false when the entity never had it.
     pub fn remove(self: *Self, e: Entity, comptime T: type) bool {
+        self.guardNotDispatching("removing a component");
         const id = comptime components.componentId(T);
         if (!self.isAlive(e)) return false;
 
@@ -347,21 +568,33 @@ pub const World = struct {
         const src = &self.archetypes.items[src_index];
         if (!src.has(id)) return false;
 
-        const dst_mask = src.mask.differenceWith(single(id));
-        const heap_key = src.ids.len > stack_ids;
-        var stack_buf: [stack_ids]ComponentId = undefined;
-        const dst_ids = if (!heap_key)
-            withoutId(stack_buf[0..src.ids.len], src.ids, id)
-        else blk: {
-            self.guard("building a wide archetype key");
-            const heap = self.allocator.alloc(ComponentId, src.ids.len) catch
-                std.debug.panic("world: cannot build an archetype key", .{});
-            break :blk withoutId(heap, src.ids, id);
-        };
-        defer if (heap_key) self.allocator.free(dst_ids);
+        // Graph edge first, same as `add`: one read when the transition is
+        // already known.
+        const dst_index = blk: {
+            const edge = src.edgeRemove(id);
+            if (edge != Archetype.invalid_edge) break :blk edge;
 
-        const dst_index = self.findOrCreateArchetype(.{ .mask = dst_mask, .ids = dst_ids }) catch
-            std.debug.panic("world: cannot create an archetype while removing a component", .{});
+            const dst_mask = src.mask.differenceWith(single(id));
+            const heap_key = src.ids.len > stack_ids;
+            var stack_buf: [stack_ids]ComponentId = undefined;
+            const dst_ids = if (!heap_key)
+                withoutId(stack_buf[0..src.ids.len], src.ids, id)
+            else blk2: {
+                self.guard("building a wide archetype key");
+                const heap = self.allocator.alloc(ComponentId, src.ids.len) catch
+                    std.debug.panic("world: cannot build an archetype key", .{});
+                break :blk2 withoutId(heap, src.ids, id);
+            };
+            defer if (heap_key) self.allocator.free(dst_ids);
+
+            const created = self.findOrCreateArchetype(.{ .mask = dst_mask, .ids = dst_ids }) catch
+                std.debug.panic("world: cannot create an archetype while removing a component", .{});
+            self.archetypes.items[src_index].setEdgeRemove(id, created);
+            break :blk created;
+        };
+        // Observers run BEFORE the move: the departing value is still there
+        // to read (and a callback that reads it must see the real thing).
+        self.dispatchRemove(e, id);
         self.moveRow(e, dst_index);
         return true;
     }
@@ -434,7 +667,10 @@ pub const World = struct {
     }
 
     pub fn despawn(self: *Self, e: Entity) bool {
+        self.guardNotDispatching("despawning");
         if (!self.isAlive(e)) return false;
+        // First, while the entity is still entirely readable.
+        self.dispatchDespawn(e);
         const slot = &self.slots.items[e.index];
         var arch = &self.archetypes.items[slot.archetype];
         const row = slot.row;
@@ -590,14 +826,16 @@ pub const World = struct {
     }
 
     /// Archetype for a key, creating it if this is the first time the world
-    /// sees that component set. `ids` must be sorted.
+    /// sees that component set. `ids` must be sorted. Lookup is O(1) through
+    /// `archetype_map` (the mask's integer form is the key); creation bumps
+    /// `archetype_generation`, which is what query caches key on.
     pub fn findOrCreateArchetype(self: *Self, key: anytype) !u32 {
-        for (self.archetypes.items, 0..) |*arch, i| {
-            if (arch.mask.eql(key.mask)) return @intCast(i);
-        }
+        if (self.archetype_map.get(key.mask)) |existing| return existing;
         self.guard("creating an archetype");
         const index: u32 = @intCast(self.archetypes.items.len);
         try self.archetypes.append(self.allocator, try Archetype.init(self.allocator, key.ids[0..]));
+        try self.archetype_map.put(key.mask, index);
+        self.archetype_generation +%= 1;
         return index;
     }
 };
@@ -847,5 +1085,208 @@ test "add/remove across a wide archetype key uses the heap" {
     try std.testing.expect(world.has(e, components.Parent));
     try std.testing.expect(world.has(e, components.Velocity));
     try std.testing.expect(world.has(e, components.Transform));
+}
+
+test "archetype map: repeated spawns of one set share one archetype" {
+    var world = World.init(std.testing.allocator);
+    defer world.deinit();
+
+    var i: usize = 0;
+    while (i < 100) : (i += 1) {
+        _ = try world.spawn(.{
+            components.Transform{ .position = .{ .x = @floatFromInt(i), .y = 0 } },
+            components.Velocity{},
+        });
+    }
+    // One component set, one archetype — the map found it every time.
+    try std.testing.expectEqual(@as(usize, 1), world.archetypes.items.len);
+    try std.testing.expectEqual(@as(usize, 100), world.entityCount());
+    // And the generation moved exactly once (the creation), not per spawn.
+    try std.testing.expectEqual(@as(u32, 1), world.archetype_generation);
+}
+
+test "archetype graph edges: add/remove cycles never create archetypes twice" {
+    var world = World.init(std.testing.allocator);
+    defer world.deinit();
+
+    const e = try world.spawn(.{components.Transform{ .position = .{ .x = 3, .y = 4 } }});
+    try world.add(e, components.Velocity{ .linear = .{ .x = 9, .y = 9 } });
+    const with_velocity = world.archetypes.items.len;
+    try std.testing.expectEqual(@as(usize, 2), with_velocity);
+
+    // The second cycle must ride the recorded edges: no new archetypes, and
+    // the data that round-trips through the moves stays intact.
+    try std.testing.expect(world.remove(e, components.Velocity));
+    try world.add(e, components.Velocity{ .linear = .{ .x = 5, .y = 0 } });
+    try std.testing.expect(world.remove(e, components.Velocity));
+    try std.testing.expectEqual(with_velocity, world.archetypes.items.len);
+    try std.testing.expectApproxEqAbs(@as(f32, 3), world.get(e, components.Transform).?.position.x, 0.0001);
+
+    // The edges themselves point where they should: the entity sits in the
+    // Transform-only archetype (created first, index 0), its add-Velocity
+    // edge leads to the other archetype, and that one's remove-Velocity
+    // edge leads straight back.
+    const vel_id = comptime components.componentId(components.Velocity);
+    const src = world.archIndexOf(e).?;
+    try std.testing.expectEqual(@as(u32, 0), src);
+    const dst = world.archetypes.items[src].edgeAdd(vel_id);
+    try std.testing.expect(dst != Archetype.invalid_edge);
+    try std.testing.expectEqual(src, world.archetypes.items[dst].edgeRemove(vel_id));
+}
+
+test "query cache resolves per generation and sees new archetypes" {
+    var world = World.init(std.testing.allocator);
+    defer world.deinit();
+
+    _ = try world.spawn(.{components.Transform{ .position = .{ .x = 1, .y = 0 } }});
+    var q = world.query(.{components.Transform});
+    var seen: usize = 0;
+    while (q.next()) |row| {
+        _ = row.get(components.Transform);
+        seen += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), seen);
+    try std.testing.expectEqual(@as(usize, 1), world.query_cache.items.len);
+
+    // A new matching archetype appears; the SAME query object must re-resolve
+    // (generation mismatch) instead of iterating its stale list to the end.
+    _ = try world.spawn(.{
+        components.Transform{ .position = .{ .x = 2, .y = 0 } },
+        components.Velocity{},
+    });
+    seen = 0;
+    while (q.next()) |_| seen += 1;
+    try std.testing.expectEqual(@as(usize, 2), seen);
+}
+
+test "locked query scans, then the cache materializes on unlock" {
+    var world = World.init(std.testing.allocator);
+    defer world.deinit();
+
+    _ = try world.spawn(.{components.Transform{}});
+    _ = try world.spawn(.{components.Transform{}});
+
+    world.lockAllocs();
+    var q = world.query(.{components.Transform});
+    var seen: usize = 0;
+    while (q.next()) |_| seen += 1;
+    // Correct answer via the scan fallback — and the query is remembered.
+    try std.testing.expectEqual(@as(usize, 2), seen);
+    try std.testing.expectEqual(@as(usize, 0), world.query_cache.items.len);
+    try std.testing.expectEqual(@as(usize, 1), world.pending_queries_len);
+
+    world.unlockAllocs();
+    try std.testing.expectEqual(@as(usize, 1), world.query_cache.items.len);
+    try std.testing.expectEqual(@as(usize, 0), world.pending_queries_len);
+
+    // And the materialized cache resolves the same rows.
+    var q2 = world.query(.{components.Transform});
+    seen = 0;
+    while (q2.next()) |_| seen += 1;
+    try std.testing.expectEqual(@as(usize, 2), seen);
+}
+
+const ObsRecorder = struct {
+    adds: [16]ComponentId = undefined,
+    adds_len: usize = 0,
+    removes: [8]ComponentId = undefined,
+    removes_len: usize = 0,
+    sets: usize = 0,
+    despawns: usize = 0,
+    /// Velocity.linear.x seen from inside `on_remove` (−1 = never fired):
+    /// proves the departing value is still readable at callback time.
+    removed_velocity_x: f32 = -1,
+    /// Transform.position.x seen from inside `on_add` (−1 = never fired).
+    added_transform_x: f32 = -1,
+
+    fn onAdd(ctx: ?*anyopaque, w: *World, e: Entity, id: ComponentId) void {
+        const self: *ObsRecorder = @ptrCast(@alignCast(ctx.?));
+        self.adds[self.adds_len] = id;
+        self.adds_len += 1;
+        if (id == comptime components.componentId(components.Transform)) {
+            self.added_transform_x = w.get(e, components.Transform).?.position.x;
+        }
+    }
+    fn onRemove(ctx: ?*anyopaque, w: *World, e: Entity, id: ComponentId) void {
+        const self: *ObsRecorder = @ptrCast(@alignCast(ctx.?));
+        self.removes[self.removes_len] = id;
+        self.removes_len += 1;
+        if (id == comptime components.componentId(components.Velocity)) {
+            self.removed_velocity_x = w.get(e, components.Velocity).?.linear.x;
+        }
+    }
+    fn onSet(ctx: ?*anyopaque, _: *World, _: Entity, _: ComponentId) void {
+        const self: *ObsRecorder = @ptrCast(@alignCast(ctx.?));
+        self.sets += 1;
+    }
+    fn onDespawn(ctx: ?*anyopaque, _: *World, _: Entity) void {
+        const self: *ObsRecorder = @ptrCast(@alignCast(ctx.?));
+        self.despawns += 1;
+    }
+};
+
+test "observers: add/set/remove/despawn fire with readable values" {
+    var world = World.init(std.testing.allocator);
+    defer world.deinit();
+
+    var rec = ObsRecorder{};
+    try world.observe(.{
+        .ctx = &rec,
+        .on_add = ObsRecorder.onAdd,
+        .on_remove = ObsRecorder.onRemove,
+        .on_set = ObsRecorder.onSet,
+        .on_despawn = ObsRecorder.onDespawn,
+    });
+
+    const e = try world.spawn(.{components.Transform{ .position = .{ .x = 7, .y = 0 } }});
+    try std.testing.expectEqual(@as(usize, 1), rec.adds_len);
+    try std.testing.expectApproxEqAbs(@as(f32, 7), rec.added_transform_x, 0.0001);
+
+    try world.add(e, components.Velocity{ .linear = .{ .x = 11, .y = 0 } });
+    try std.testing.expectEqual(@as(usize, 2), rec.adds_len);
+
+    // Overwrite: set, not add. No row moved, no on_add.
+    try world.add(e, components.Velocity{ .linear = .{ .x = 12, .y = 0 } });
+    try std.testing.expectEqual(@as(usize, 1), rec.sets);
+    try std.testing.expectEqual(@as(usize, 2), rec.adds_len);
+
+    // Remove: the callback still reads the departing value (12).
+    try std.testing.expect(world.remove(e, components.Velocity));
+    try std.testing.expectEqual(@as(usize, 1), rec.removes_len);
+    try std.testing.expectApproxEqAbs(@as(f32, 12), rec.removed_velocity_x, 0.0001);
+
+    try std.testing.expect(world.despawn(e));
+    try std.testing.expectEqual(@as(usize, 1), rec.despawns);
+    // A second despawn of a dead handle fires nothing.
+    try std.testing.expect(!world.despawn(e));
+    try std.testing.expectEqual(@as(usize, 1), rec.despawns);
+}
+
+test "observers: callbacks run under the structural-change guard" {
+    // The guard itself panics (by design — a nested structural change would
+    // corrupt the row being moved), and Zig 0.17 has no expectPanic, so this
+    // test pins the observable half: while any callback runs, the world is
+    // in the guarded state (`observer_depth > 0`) that makes spawn/add/
+    // remove/despawn refuse. The counter is bumped around every dispatch.
+    const Probe = struct {
+        depth_seen: u32 = 0,
+        calls: usize = 0,
+        fn onAdd(ctx: ?*anyopaque, w: *World, _: Entity, _: ComponentId) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.depth_seen = w.observer_depth;
+            self.calls += 1;
+        }
+    };
+    var world = World.init(std.testing.allocator);
+    defer world.deinit();
+
+    var probe = Probe{};
+    try world.observe(.{ .ctx = &probe, .on_add = Probe.onAdd });
+
+    _ = try world.spawn(.{components.Transform{}});
+    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    try std.testing.expect(probe.depth_seen > 0);
+    // And outside any callback the guard is fully released.
+    try std.testing.expectEqual(@as(u32, 0), world.observer_depth);
 }
 

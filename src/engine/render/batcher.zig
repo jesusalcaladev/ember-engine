@@ -46,13 +46,19 @@ pub const SpriteCommand = struct {
     /// Rotation around the center (radians).
     rotation: f32,
     /// key packs: layer in the low 16 bits, texture slot in bits 16..23,
-    /// blend in bits 24..25. Packing keeps the struct at 48 bytes and makes
-    /// the sort key a single integer compare.
+    /// material slot in bits 24..29, blend in bits 30..31 (F2: materials join
+    /// the batch identity — two sprites share a draw only under the same
+    /// material). Packing keeps the struct size unchanged and makes the sort
+    /// key a single integer compare: `key >> 16` IS the batch identity.
+    /// Material slots are 6 bits (0 = stock sprite shader, 1..63 = user
+    /// materials); the shader registry never hands out slot ≥ 64.
     key: u32,
 
     pub const LayerShift = 0;
     pub const TextureShift = 16;
-    pub const BlendShift = 24;
+    pub const MaterialShift = 24;
+    pub const BlendShift = 30;
+    pub const max_material_slot: u16 = 63;
 
     pub fn layer(self: SpriteCommand) u16 {
         return @truncate(self.key >> LayerShift);
@@ -62,6 +68,10 @@ pub const SpriteCommand = struct {
     }
     pub fn blend(self: SpriteCommand) BlendMode {
         return @enumFromInt(@as(u2, @truncate(self.key >> BlendShift)));
+    }
+
+    pub fn material(self: SpriteCommand) u16 {
+        return @as(u6, @truncate(self.key >> MaterialShift));
     }
 
     pub fn make(
@@ -75,6 +85,25 @@ pub const SpriteCommand = struct {
         tex: u8,
         blend_mode: BlendMode,
     ) SpriteCommand {
+        return makeWithMaterial(x, y, half_w, half_h, uv, color, layer_index, tex, blend_mode, 0);
+    }
+
+    /// As `make`, under a user material slot (0 = stock). Slots ≥ 64 would
+    /// alias into the blend bits, so they clamp to the last legal slot
+    /// rather than silently changing the blend mode.
+    pub fn makeWithMaterial(
+        x: f32,
+        y: f32,
+        half_w: f32,
+        half_h: f32,
+        uv: [4]f32,
+        color: [4]f32,
+        layer_index: u16,
+        tex: u8,
+        blend_mode: BlendMode,
+        material_slot: u16,
+    ) SpriteCommand {
+        const slot: u32 = @min(material_slot, max_material_slot);
         return .{
             .x = x,
             .y = y,
@@ -91,11 +120,13 @@ pub const SpriteCommand = struct {
             .rotation = 0,
             .key = @as(u32, layer_index) |
                 (@as(u32, tex) << TextureShift) |
+                (slot << MaterialShift) |
                 (@as(u32, @intFromEnum(blend_mode)) << BlendShift),
         };
     }
 
-    /// True when two commands can share a draw call: same texture, same blend.
+    /// True when two commands can share a draw call: same texture, same
+    /// material and same blend (everything at or above bit 16).
     pub fn sameBatch(a: SpriteCommand, b: SpriteCommand) bool {
         return (a.key >> TextureShift) == (b.key >> TextureShift);
     }
@@ -161,6 +192,9 @@ pub const Batcher = struct {
         texture: u8,
         blend: BlendMode,
         layer: u16,
+        /// Material slot of the run (0 = stock). The backend binds that
+        /// material's pipeline/uniforms for the whole draw.
+        material: u16 = 0,
     };
 
     pub fn init(allocator: std.mem.Allocator) Batcher {
@@ -351,6 +385,11 @@ pub const Batcher = struct {
                 const la = a.layer();
                 const lb = b.layer();
                 if (la != lb) return la < lb;
+                // Material before area: an area sort that interleaved two
+                // materials would split every run into its own draw call.
+                const ma = a.material();
+                const mb = b.material();
+                if (ma != mb) return ma < mb;
                 if (ctx.mode == .by_layer) return false;
                 const aa = a.half_w * a.half_h;
                 const bb = b.half_w * b.half_h;
@@ -431,6 +470,7 @@ pub const Batcher = struct {
                     .texture = prev.textureSlot(),
                     .blend = prev.blend(),
                     .layer = prev.layer(),
+                    .material = prev.material(),
                 });
                 self.draw_calls += 1;
                 first = i;
@@ -444,6 +484,7 @@ pub const Batcher = struct {
             .texture = last.textureSlot(),
             .blend = last.blend(),
             .layer = last.layer(),
+            .material = last.material(),
         });
         self.draw_calls += 1;
     }
@@ -561,4 +602,30 @@ test "a scene with more than 64 atlas runs grows the batch table safely" {
     b.buildBatches(.none);
     try std.testing.expect(!b.overflowed);
     try std.testing.expectEqual(@as(u32, 128), b.draw_calls);
+}
+
+test "materials split batches and never alias the blend bits" {
+    // Stock vs user material, same texture/blend/layer: two draws.
+    const stock = SpriteCommand.make(0, 0, 1, 1, .{ 0, 0, 1, 1 }, .{ 1, 1, 1, 1 }, 0, 0, .alpha);
+    const custom = SpriteCommand.makeWithMaterial(0, 0, 1, 1, .{ 0, 0, 1, 1 }, .{ 1, 1, 1, 1 }, 0, 0, .alpha, 7);
+    try std.testing.expectEqual(@as(u16, 0), stock.material());
+    try std.testing.expectEqual(@as(u16, 7), custom.material());
+    try std.testing.expectEqual(BlendMode.alpha, custom.blend());
+    try std.testing.expect(!SpriteCommand.sameBatch(stock, custom));
+    // An out-of-range slot clamps instead of corrupting the blend field.
+    const clamped = SpriteCommand.makeWithMaterial(0, 0, 1, 1, .{ 0, 0, 1, 1 }, .{ 1, 1, 1, 1 }, 0, 0, .additive, 999);
+    try std.testing.expectEqual(SpriteCommand.max_material_slot, clamped.material());
+    try std.testing.expectEqual(BlendMode.additive, clamped.blend());
+
+    var b = Batcher.init(std.testing.allocator);
+    defer b.deinit();
+    try b.reserve(4);
+    _ = b.push(stock);
+    _ = b.push(custom);
+    _ = b.push(SpriteCommand.makeWithMaterial(0, 0, 1, 1, .{ 0, 0, 1, 1 }, .{ 1, 1, 1, 1 }, 0, 0, .alpha, 7));
+    b.buildBatches(.none);
+    try std.testing.expectEqual(@as(u32, 2), b.draw_calls);
+    try std.testing.expectEqual(@as(u16, 0), b.batches.items[0].material);
+    try std.testing.expectEqual(@as(u16, 7), b.batches.items[1].material);
+    try std.testing.expectEqual(@as(u32, 2), b.batches.items[1].count);
 }

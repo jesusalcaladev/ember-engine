@@ -801,3 +801,52 @@ test "project.config: the lighting section round-trips and its range is enforced
         schema.validate(&too_big),
     );
 }
+
+// ── New Project scaffold + discovery (F8) ───────────────────────────────────
+
+test "project.create: scaffold writes a loadable project and refuses the second" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var base_buf: [256]u8 = undefined;
+    const base = try std.fmt.bufPrint(&base_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    const created = try project.create.scaffold(io, base, "MyGame");
+    try std.testing.expectEqualStrings("MyGame", created.dirSlice()[base.len + 1 ..]);
+
+    var loaded = try config.load(std.testing.allocator, created.configSlice());
+    defer loaded.destroy(std.testing.allocator);
+    try std.testing.expectEqualStrings("MyGame", loaded.project);
+    try std.testing.expectEqualStrings("MyGame", loaded.application.name);
+    try std.testing.expectEqualStrings("scripts/player.lua", loaded.scripts.behavior[0]);
+
+    const scene = std.Io.Dir.cwd().readFileAlloc(io, created.sceneSlice(), std.testing.allocator, .limited(1 << 20)) catch unreachable;
+    defer std.testing.allocator.free(scene);
+    try std.testing.expect(std.mem.indexOf(u8, scene, "Name \"player\"") != null);
+
+    try std.testing.expectError(error.ProjectExists, project.create.scaffold(io, base, "MyGame"));
+    try std.testing.expectError(error.InvalidName, project.create.scaffold(io, base, "../escape"));
+    try std.testing.expectError(error.InvalidName, project.create.scaffold(io, base, ""));
+}
+
+test "project.create: findProjects locates nested projects, sorted, without dotdirs" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var base_buf: [256]u8 = undefined;
+    const base = try std.fmt.bufPrint(&base_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    _ = try project.create.scaffold(io, base, "Beta");
+    _ = try project.create.scaffold(io, base, "Alpha");
+    // A dotdir with a config must not be offered as a project.
+    var dot_buf: [256]u8 = undefined;
+    const dot_cfg = try std.fmt.bufPrint(&dot_buf, "{s}/.hidden/project.config", .{base});
+    try std.Io.Dir.cwd().createDirPath(io, try std.fmt.bufPrint(&dot_buf, "{s}/.hidden", .{base}));
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = dot_cfg, .data = "" });
+
+    var out: [project.create.max_projects][project.create.max_path:0]u8 = undefined;
+    const n = try project.create.findProjects(io, std.testing.allocator, base, &out);
+    try std.testing.expectEqual(@as(usize, 2), n);
+    try std.testing.expect(std.mem.endsWith(u8, out[0][0..std.mem.indexOfScalar(u8, &out[0], 0) orelse out[0].len], "Alpha"));
+    try std.testing.expect(std.mem.endsWith(u8, out[1][0..std.mem.indexOfScalar(u8, &out[1], 0) orelse out[1].len], "Beta"));
+}

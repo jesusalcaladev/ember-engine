@@ -73,6 +73,10 @@ without blocking, every run emits a verdict against `spec.md`, and
 ## Building
 
 ```bash
+# 0. Fast inner loop (assets+project+script+render suites, seconds warm):
+zig build check
+
+```bash
 # 1. Native deps (cmake/ninja/venv + GLFW + Dawn; idempotent, several minutes)
 bash libs/bootstrap.sh
 
@@ -104,6 +108,13 @@ zig build pak                  # just the archive tool: zig-out/bin/ember-pak
 ./zig-out/bin/ember-pak list zig-out/dist/game.pak
 ./scripts/verify-export.sh      # runs the bundle OUTSIDE the project tree
 ```
+
+**No GPU?** The Dawn backend falls back to a software adapter
+(SwiftShader, built by `libs/bootstrap.sh` via `DAWN_ENABLE_SWIFTSHADER`):
+hardware adapter first, software retry when none answers, or force it with
+`EMBER_GPU=software zig build run`. The chosen adapter is logged at boot
+(`gpu adapter: <name> ...`). On a machine with no Vulkan ICD at all the
+backend fails cleanly instead of crashing.
 
 The runtime mounts `game.pak` (or `--pak <path>`) and serves every asset from
 it: `./ember --headless --frames 2 --scene samples/scene.zson` works with no

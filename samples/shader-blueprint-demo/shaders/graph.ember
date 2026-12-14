@@ -1,0 +1,19 @@
+; Ember Resource 1
+uid = "asset_00000000000000dd"
+type = "Shader"
+version = 1
+params = [ { name = "threshold", kind = "float", default = 0.35, min = 0.0, max = 1.0 }, { name = "edge_color", kind = "color", default = (1.0, 0.55, 0.1, 1.0) } ]
+nodes = [
+  { id = 1, kind = "SpriteTex" },
+  { id = 2, kind = "ConstColor", r = 1.0, g = 0.55, b = 0.1, a = 1.0 },
+  { id = 3, kind = "TimePulse", speed = 2.0 },
+  { id = 4, kind = "Mix" },
+  { id = 5, kind = "ThresholdDiscard", param = "threshold" },
+  { id = 6, kind = "Output" },
+]
+links = [
+  { from_node = 1, to_node = 4, to_port = "a" },
+  { from_node = 2, to_node = 4, to_port = "b" },
+  { from_node = 3, to_node = 4, to_port = "t" },
+  { from_node = 4, to_node = 6, to_port = "color" },
+]

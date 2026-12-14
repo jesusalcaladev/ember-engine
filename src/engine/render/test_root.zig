@@ -49,10 +49,12 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 pub const batcher = @import("batcher.zig");
+pub const shader_registry = @import("shader_registry.zig");
+pub const shader_graph = @import("shader_graph.zig");
+pub const materials = @import("materials.zig");
 pub const atlas = @import("atlas.zig");
 pub const two_d = @import("2d.zig");
 pub const font = @import("font.zig");
-pub const ui_draw = @import("ui_draw.zig");
 pub const particles = @import("particles.zig");
 pub const particles_gpu = @import("particles_gpu.zig");
 pub const fade = @import("fade.zig");
@@ -73,10 +75,12 @@ pub const render = @import("render.zig");
 
 test {
     _ = batcher;
+    _ = shader_registry;
+    _ = shader_graph;
+    _ = materials;
     _ = atlas;
     _ = two_d;
     _ = font;
-    _ = ui_draw;
     _ = particles;
     _ = particles_gpu;
     _ = fade;
@@ -178,6 +182,8 @@ test "the renderer's tests are in this binary, not just its code" {
             @compileError("backend_null.zig is reachable as a module, so its tests are compiled and never run");
         if (!isRootModule(batcher.Batcher))
             @compileError("batcher.zig is reachable as a module, so its tests are compiled and never run");
+        if (!isRootModule(shader_registry.Registry))
+            @compileError("shader_registry.zig is reachable as a module, so its tests are compiled and never run");
         if (!isRootModule(atlas.AtlasPacker))
             @compileError("atlas.zig is reachable as a module, so its tests are compiled and never run");
         if (!isRootModule(atlas_bridge.AtlasManager))
@@ -196,8 +202,6 @@ test "the renderer's tests are in this binary, not just its code" {
             @compileError("tint.zig is reachable as a module, so its tests are compiled and never run");
         if (!isRootModule(font.Font))
             @compileError("font.zig is reachable as a module, so its tests are compiled and never run");
-        if (!isRootModule(ui_draw.FontSource))
-            @compileError("ui_draw.zig is reachable as a module, so its tests are compiled and never run");
         if (!isRootModule(tilemap.TileMapRenderer))
             @compileError("tilemap.zig is reachable as a module, so its tests are compiled and never run");
         if (!isRootModule(render.Renderer))

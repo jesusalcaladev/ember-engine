@@ -37,6 +37,10 @@ const save_mod = @import("save.zig");
 const assets_mod = @import("assets");
 const ecs = @import("ecs");
 const rmlui_hooks = @import("rmlui_hooks.zig");
+const data_mod = @import("data.zig");
+const material_hooks = @import("material_hooks.zig");
+const animation_tree_mod = ecs.animation_tree;
+const resource_mod = assets_mod.resource;
 
 const lua_State = lua.lua_State;
 const luaL_Reg = lua.luaL_Reg;
@@ -944,6 +948,150 @@ fn lua_sm_state(L: ?*lua_State) callconv(.c) c_int {
     if (cur == statemachine_mod.Binding.no_state) return 0;
     lua.pushSlice(L, reg.stateName(reg.bindings[bi].machine, cur));
     return 1;
+}
+
+// ── Animation trees (F9): Blend1D + state-machine selection ─────────────────
+
+fn treesOf(L: ?*lua_State) ?*animation_tree_mod.Registry {
+    return ctxOf(L).anim_trees;
+}
+
+fn treeIdArg(L: ?*lua_State, idx: c_int) u32 {
+    return @intFromFloat(@max(lua.lua_tonumber(L, idx), 0));
+}
+
+/// `tree.create() -> number` — new tree id (0 when no registry is wired).
+fn lua_tree_create(L: ?*lua_State) callconv(.c) c_int {
+    const reg = treesOf(L) orelse {
+        lua.pushF32(L, 0);
+        return 1;
+    };
+    const id = reg.create() catch {
+        lua.pushF32(L, 0);
+        return 1;
+    };
+    lua.pushF32(L, @floatFromInt(id));
+    return 1;
+}
+
+/// `tree.blend1d(id, param) -> boolean` — root = Blend1D on a float param.
+fn lua_tree_blend1d(L: ?*lua_State) callconv(.c) c_int {
+    const reg = treesOf(L) orelse return pushBool(L, false);
+    const param = lua.toSlice(L, 2) orelse return pushBool(L, false);
+    return pushBool(L, reg.setRootBlend(treeIdArg(L, 1), param) catch false);
+}
+
+/// `tree.add_point(id, value, clip) -> boolean` — root Blend1D point.
+fn lua_tree_add_point(L: ?*lua_State) callconv(.c) c_int {
+    const reg = treesOf(L) orelse return pushBool(L, false);
+    return pushBool(L, reg.addPoint(treeIdArg(L, 1), lua.toF32(L, 2), treeIdArg(L, 3)) catch false);
+}
+
+/// `tree.states(id) -> boolean` — root = state machine.
+fn lua_tree_states(L: ?*lua_State) callconv(.c) c_int {
+    const reg = treesOf(L) orelse return pushBool(L, false);
+    return pushBool(L, reg.setRootStates(treeIdArg(L, 1)) catch false);
+}
+
+/// `tree.add_state(id, name, clip) -> number` — state id, 0 on failure.
+fn lua_tree_add_state(L: ?*lua_State) callconv(.c) c_int {
+    const reg = treesOf(L) orelse {
+        lua.pushF32(L, 0);
+        return 1;
+    };
+    const name = lua.toSlice(L, 2) orelse {
+        lua.pushF32(L, 0);
+        return 1;
+    };
+    const state_id = reg.addState(treeIdArg(L, 1), name, treeIdArg(L, 3)) catch 0;
+    lua.pushF32(L, @floatFromInt(state_id));
+    return 1;
+}
+
+/// `tree.set_state_blend(id, state, param) -> boolean`.
+fn lua_tree_set_state_blend(L: ?*lua_State) callconv(.c) c_int {
+    const reg = treesOf(L) orelse return pushBool(L, false);
+    const param = lua.toSlice(L, 3) orelse return pushBool(L, false);
+    return pushBool(L, reg.setStateBlend(treeIdArg(L, 1), treeIdArg(L, 2), param) catch false);
+}
+
+/// `tree.add_state_point(id, state, value, clip) -> boolean`.
+fn lua_tree_add_state_point(L: ?*lua_State) callconv(.c) c_int {
+    const reg = treesOf(L) orelse return pushBool(L, false);
+    return pushBool(L, reg.addStatePoint(treeIdArg(L, 1), treeIdArg(L, 2), lua.toF32(L, 3), treeIdArg(L, 4)) catch false);
+}
+
+/// `tree.add_transition(id, from, event, to) -> boolean`.
+fn lua_tree_add_transition(L: ?*lua_State) callconv(.c) c_int {
+    const reg = treesOf(L) orelse return pushBool(L, false);
+    const event = lua.toSlice(L, 3) orelse return pushBool(L, false);
+    return pushBool(L, reg.addTransition(treeIdArg(L, 1), treeIdArg(L, 2), event, treeIdArg(L, 4)) catch false);
+}
+
+/// `tree.set_initial(id, state) -> boolean`.
+fn lua_tree_set_initial(L: ?*lua_State) callconv(.c) c_int {
+    const reg = treesOf(L) orelse return pushBool(L, false);
+    return pushBool(L, reg.setInitial(treeIdArg(L, 1), treeIdArg(L, 2)));
+}
+
+/// `tree.set_param(id, name, value) -> boolean`.
+fn lua_tree_set_param(L: ?*lua_State) callconv(.c) c_int {
+    const reg = treesOf(L) orelse return pushBool(L, false);
+    const name = lua.toSlice(L, 2) orelse return pushBool(L, false);
+    return pushBool(L, reg.setParam(treeIdArg(L, 1), name, lua.toF32(L, 3)) catch false);
+}
+
+/// `tree.get_param(id, name) -> number`.
+fn lua_tree_get_param(L: ?*lua_State) callconv(.c) c_int {
+    const reg = treesOf(L) orelse {
+        lua.pushF32(L, 0);
+        return 1;
+    };
+    const name = lua.toSlice(L, 2) orelse {
+        lua.pushF32(L, 0);
+        return 1;
+    };
+    lua.pushF32(L, reg.getParam(treeIdArg(L, 1), name));
+    return 1;
+}
+
+/// `tree.fire(id, event) -> boolean` — queues a transition for the next step.
+fn lua_tree_fire(L: ?*lua_State) callconv(.c) c_int {
+    const reg = treesOf(L) orelse return pushBool(L, false);
+    const event = lua.toSlice(L, 2) orelse return pushBool(L, false);
+    return pushBool(L, reg.fire(treeIdArg(L, 1), event) catch false);
+}
+
+/// `tree.attach(self, id) -> boolean` — binds the tree to this actor
+/// (adding AnimationPlayer if absent, so the tree drives immediately).
+fn lua_tree_attach(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const e = entityOf(L, 1) orelse return pushBool(L, false);
+    const id = treeIdArg(L, 2);
+    if (id == 0) return pushBool(L, false);
+    if (ctx.world.get(e, components.AnimationPlayer) == null) {
+        ctx.world.add(e, components.AnimationPlayer{}) catch return pushBool(L, false);
+    }
+    if (ctx.world.get(e, components.AnimationTree)) |comp| {
+        comp.tree_id = id;
+    } else {
+        ctx.world.add(e, components.AnimationTree{ .tree_id = id }) catch return pushBool(L, false);
+    }
+    return pushBool(L, true);
+}
+
+/// `tree.current(id) -> string` — active state name, "" for Blend1D roots.
+fn lua_tree_current(L: ?*lua_State) callconv(.c) c_int {
+    const reg = treesOf(L) orelse return 0;
+    lua.pushSlice(L, reg.currentStateName(treeIdArg(L, 1)));
+    return 1;
+}
+
+/// `tree.is_state(id, name) -> boolean`.
+fn lua_tree_is_state(L: ?*lua_State) callconv(.c) c_int {
+    const reg = treesOf(L) orelse return pushBool(L, false);
+    const name = lua.toSlice(L, 2) orelse return pushBool(L, false);
+    return pushBool(L, std.mem.eql(u8, reg.currentStateName(treeIdArg(L, 1)), name));
 }
 
 /// `self:sm_is_in(name) -> boolean`.
@@ -2748,16 +2896,6 @@ fn lua_actor_has_component(L: ?*lua_State) callconv(.c) c_int {
         ctx.world.get(e, context_mod.components.Name) != null
     else if (std.mem.eql(u8, name, "SoundEmitter2D"))
         ctx.world.get(e, SoundEmitter2D) != null
-    else if (std.mem.eql(u8, name, "UiCanvas"))
-        ctx.world.get(e, components.UiCanvas) != null
-    else if (std.mem.eql(u8, name, "Label"))
-        ctx.world.get(e, components.Label) != null
-    else if (std.mem.eql(u8, name, "UiButton"))
-        ctx.world.get(e, components.UiButton) != null
-    else if (std.mem.eql(u8, name, "UiPanel"))
-        ctx.world.get(e, components.UiPanel) != null
-    else if (std.mem.eql(u8, name, "UiProgressBar"))
-        ctx.world.get(e, components.UiProgressBar) != null
     else
         false;
     return pushBool(L, present);
@@ -2782,16 +2920,6 @@ fn lua_actor_remove_component(L: ?*lua_State) callconv(.c) c_int {
         ctx.world.remove(e, Collider2D)
     else if (std.mem.eql(u8, name, "SoundEmitter2D"))
         ctx.world.remove(e, SoundEmitter2D)
-    else if (std.mem.eql(u8, name, "UiCanvas"))
-        ctx.world.remove(e, components.UiCanvas)
-    else if (std.mem.eql(u8, name, "Label"))
-        ctx.world.remove(e, components.Label)
-    else if (std.mem.eql(u8, name, "UiButton"))
-        ctx.world.remove(e, components.UiButton)
-    else if (std.mem.eql(u8, name, "UiPanel"))
-        ctx.world.remove(e, components.UiPanel)
-    else if (std.mem.eql(u8, name, "UiProgressBar"))
-        ctx.world.remove(e, components.UiProgressBar)
     else
         false;
     return pushBool(L, removed);
@@ -3041,6 +3169,21 @@ fn lua_sprite_get_tint(L: ?*lua_State) callconv(.c) c_int {
     return 4;
 }
 
+/// `sprite.set_normal_strength(self, v)` — 0 disables the automatic
+/// alpha-derived normal (flat legacy look), 1 is full relief, 2 exaggerates.
+fn lua_sprite_set_normal_strength(L: ?*lua_State) callconv(.c) c_int {
+    const sprite = spriteOf(L) orelse return 0;
+    sprite.normal_strength = std.math.clamp(lua.toF32(L, 2), 0, 2);
+    return 0;
+}
+
+/// `sprite.get_normal_strength(self) -> number`
+fn lua_sprite_get_normal_strength(L: ?*lua_State) callconv(.c) c_int {
+    const sprite = spriteOf(L) orelse return 0;
+    lua.pushF32(L, sprite.normal_strength);
+    return 1;
+}
+
 fn spriteOf(L: ?*lua_State) ?*Sprite {
     const ctx = ctxOf(L);
     const e = entityOf(L, 1) orelse return null;
@@ -3058,363 +3201,71 @@ fn pushFalse(L: ?*lua_State) c_int {
     return pushBool(L, false);
 }
 
-// ── Game UI (M14) ────────────────────────────────────────────────────────────
-//
-// `ui.*` styles an actor's WIDGET component. It is a setter API over plain-data
-// components, the same shape as `sprite.*` and `sound.*`: `ui.set_text` writes
-// the label's bytes, `ui.set_anchor` writes the layout, and the per-frame
-// system — which runs in Zig, never in Lua — turns those fields into quads. No
-// node tree, no allocation, and nothing here touches the GPU.
-//
-// The one thing that is NOT a component write is the query half (`measure`,
-// `font_load`, `hovered`, `pressed`): those need the glyph rasterizer and the
-// frame's resolved state, which live in the runtime, so they cross through the
-// `Context.ui` vtable (see `context.UiHooks`).
-
-/// The widget layout of the entity in argument 1, whichever widget kind it
-/// carries, or null when the actor has no widget component. Precedence matches
-/// `ui_system.gather` (button, panel, bar, label) so a malformed entity lays out
-/// and draws the same way.
-fn uiLayoutOf(L: ?*lua_State) ?*components.UiLayout {
-    const ctx = ctxOf(L);
-    const e = entityOf(L, 1) orelse return null;
-    if (ctx.world.get(e, components.UiButton)) |b| return &b.layout;
-    if (ctx.world.get(e, components.UiPanel)) |p| return &p.layout;
-    if (ctx.world.get(e, components.UiProgressBar)) |p| return &p.layout;
-    if (ctx.world.get(e, components.Label)) |l| return &l.layout;
-    return null;
-}
-
-/// The font id of a widget, 0 when it has none. Only the three text-bearing
-/// widgets carry one.
-fn uiFontOf(ctx: *Context, e: context_mod.Entity) u32 {
-    if (ctx.world.get(e, components.UiButton)) |b| return b.font;
-    if (ctx.world.get(e, components.UiProgressBar)) |p| return p.font;
-    if (ctx.world.get(e, components.Label)) |l| return l.font;
-    return 0;
-}
-
-/// Reads a `{ r, g, b, a }` ARRAY at `idx` into `out`. `a` defaults to 1 when
-/// the array has only three entries, and every component is clamped to 0..1.
-/// False (and `out` untouched) when `idx` is not a table, so a nil colour
-/// argument is a no-op rather than a black flash.
-fn readColor(L: ?*lua_State, idx: c_int, out: *[4]f32) bool {
-    if (!lua.isTable(L, idx)) return false;
-    var c: [4]f32 = .{ 0, 0, 0, 1 };
-    var i: usize = 0;
-    while (i < 4) : (i += 1) {
-        lua.lua_rawgeti(L, idx, @intCast(i + 1));
-        // A missing 4th entry reads as nil; `toF32` would call it 0, so the
-        // "alpha omitted means opaque" case is handled explicitly.
-        if (!(i == 3 and lua.isNil(L, -1))) c[i] = lua.toF32(L, -1);
-        lua.pop(L, 1);
-    }
-    out.* = .{
-        std.math.clamp(c[0], 0, 1),
-        std.math.clamp(c[1], 0, 1),
-        std.math.clamp(c[2], 0, 1),
-        std.math.clamp(c[3], 0, 1),
-    };
-    return true;
-}
-
-/// `ui.set_anchor(self, anchor)` — one of the twelve preset names: top_left,
-/// top_center, top_right, middle_left, center, middle_right, bottom_left,
-/// bottom_center, bottom_right, stretch_h, stretch_v, full_rect.
-fn lua_ui_set_anchor(L: ?*lua_State) callconv(.c) c_int {
-    const layout = uiLayoutOf(L) orelse return 0;
-    const name = lua.toSlice(L, 2) orelse return 0;
-    layout.anchor = std.meta.stringToEnum(components.UiAnchor, name) orelse return 0;
-    return 0;
-}
-
-/// `ui.set_offset(self, x, y)` — displacement from the resolved anchor point.
-fn lua_ui_set_offset(L: ?*lua_State) callconv(.c) c_int {
-    const layout = uiLayoutOf(L) orelse return 0;
-    layout.offset = .{ .x = lua.toF32(L, 2), .y = lua.toF32(L, 3) };
-    return 0;
-}
-
-/// `ui.set_size(self, w, h)` — widget size in canvas pixels (ignored by the
-/// axis a stretch preset fills).
-fn lua_ui_set_size(L: ?*lua_State) callconv(.c) c_int {
-    const layout = uiLayoutOf(L) orelse return 0;
-    layout.size = .{ .x = lua.toF32(L, 2), .y = lua.toF32(L, 3) };
-    return 0;
-}
-
-/// `ui.set_pivot(self, x, y)` — 0,0 puts the widget's top-left on the anchor,
-/// 0.5,0.5 centres it.
-fn lua_ui_set_pivot(L: ?*lua_State) callconv(.c) c_int {
-    const layout = uiLayoutOf(L) orelse return 0;
-    layout.pivot = .{ .x = lua.toF32(L, 2), .y = lua.toF32(L, 3) };
-    return 0;
-}
-
-/// `ui.set_margin(self, top, right, bottom, left)` — the insets the stretch
-/// presets use. Ignored by the nine point presets.
-fn lua_ui_set_margin(L: ?*lua_State) callconv(.c) c_int {
-    const layout = uiLayoutOf(L) orelse return 0;
-    layout.margin = .{
-        lua.toF32(L, 2),
-        lua.toF32(L, 3),
-        lua.toF32(L, 4),
-        lua.toF32(L, 5),
-    };
-    return 0;
-}
-
-/// `ui.set_order(self, order)` — the paint and hit-test tie-break. Higher draws
-/// later and wins a click.
-fn lua_ui_set_order(L: ?*lua_State) callconv(.c) c_int {
-    const layout = uiLayoutOf(L) orelse return 0;
-    layout.order = @intFromFloat(lua.toF32(L, 2));
-    return 0;
-}
-
-/// `ui.set_visible(self, visible)` — whether the widget is drawn.
-fn lua_ui_set_visible(L: ?*lua_State) callconv(.c) c_int {
-    const layout = uiLayoutOf(L) orelse return 0;
-    layout.visible = lua.toBool(L, 2);
-    return 0;
-}
-
-/// `ui.set_interactive(self, interactive)` — whether the widget blocks world
-/// input and can be hovered/clicked. Labels and bars never capture regardless.
-fn lua_ui_set_interactive(L: ?*lua_State) callconv(.c) c_int {
-    const layout = uiLayoutOf(L) orelse return 0;
-    layout.interactive = lua.toBool(L, 2);
-    return 0;
-}
-
-/// `ui.set_text(self, text)` — the widget's string (label, button caption, bar
-/// text). Truncated silently at 128 bytes, like every inline text here.
-fn lua_ui_set_text(L: ?*lua_State) callconv(.c) c_int {
-    const ctx = ctxOf(L);
-    const e = entityOf(L, 1) orelse return 0;
-    const text = lua.toSlice(L, 2) orelse return 0;
-    if (ctx.world.get(e, components.UiButton)) |b| {
-        b.text.set(text);
-        return 0;
-    }
-    if (ctx.world.get(e, components.UiProgressBar)) |p| {
-        p.text.set(text);
-        return 0;
-    }
-    if (ctx.world.get(e, components.Label)) |l| {
-        l.text.set(text);
-        return 0;
-    }
-    return 0;
-}
-
-/// `ui.set_font(self, id)` — which font the text uses; 0 is the engine default,
-/// any other id comes from `ui.font_load`.
-fn lua_ui_set_font(L: ?*lua_State) callconv(.c) c_int {
-    const ctx = ctxOf(L);
-    const e = entityOf(L, 1) orelse return 0;
-    const id: u32 = @truncate(@as(u32, @intFromFloat(@max(lua.toF32(L, 2), 0))));
-    if (ctx.world.get(e, components.UiButton)) |b| {
-        b.font = id;
-        return 0;
-    }
-    if (ctx.world.get(e, components.UiProgressBar)) |p| {
-        p.font = id;
-        return 0;
-    }
-    if (ctx.world.get(e, components.Label)) |l| {
-        l.font = id;
-        return 0;
-    }
-    return 0;
-}
-
-/// `ui.set_color(self, r, g, b, a)` — the widget's primary colour: a label's
-/// text, a panel's fill, a button's caption, a bar's fill.
-fn lua_ui_set_color(L: ?*lua_State) callconv(.c) c_int {
-    const ctx = ctxOf(L);
-    const e = entityOf(L, 1) orelse return 0;
-    const rgba = [4]f32{ lua.toF32(L, 2), lua.toF32(L, 3), lua.toF32(L, 4), lua.toF32(L, 5) };
-    if (ctx.world.get(e, components.Label)) |l| {
-        l.color = rgba;
-        return 0;
-    }
-    if (ctx.world.get(e, components.UiPanel)) |p| {
-        p.color = rgba;
-        return 0;
-    }
-    if (ctx.world.get(e, components.UiButton)) |b| {
-        b.text_color = rgba;
-        return 0;
-    }
-    if (ctx.world.get(e, components.UiProgressBar)) |p| {
-        p.fill_color = rgba;
-        return 0;
-    }
-    return 0;
-}
-
-/// `ui.set_colors(self, normal, hover, pressed, text)` — a button's four
-/// colours, each a `{r, g, b, a}` table. A nil table leaves that colour alone.
-fn lua_ui_set_colors(L: ?*lua_State) callconv(.c) c_int {
-    const ctx = ctxOf(L);
-    const e = entityOf(L, 1) orelse return 0;
-    const b = ctx.world.get(e, components.UiButton) orelse return 0;
-    var c: [4]f32 = undefined;
-    if (readColor(L, 2, &c)) b.color_normal = c;
-    if (readColor(L, 3, &c)) b.color_hover = c;
-    if (readColor(L, 4, &c)) b.color_pressed = c;
-    if (readColor(L, 5, &c)) b.text_color = c;
-    return 0;
-}
-
-/// `ui.set_border(self, r, g, b, a, width)` — a panel's outline. Zero width (or
-/// zero alpha) draws none.
-fn lua_ui_set_border(L: ?*lua_State) callconv(.c) c_int {
-    const ctx = ctxOf(L);
-    const e = entityOf(L, 1) orelse return 0;
-    const p = ctx.world.get(e, components.UiPanel) orelse return 0;
-    p.border_color = .{ lua.toF32(L, 2), lua.toF32(L, 3), lua.toF32(L, 4), lua.toF32(L, 5) };
-    p.border_width = @max(lua.toF32(L, 6), 0);
-    return 0;
-}
-
-/// `ui.set_show_text(self, show)` — whether a progress bar draws its text.
-fn lua_ui_set_show_text(L: ?*lua_State) callconv(.c) c_int {
-    const ctx = ctxOf(L);
-    const e = entityOf(L, 1) orelse return 0;
-    const p = ctx.world.get(e, components.UiProgressBar) orelse return 0;
-    p.show_text = lua.toBool(L, 2);
-    return 0;
-}
-
-/// `ui.set_value(self, value)` — a progress bar's fill, clamped to 0..1.
-fn lua_ui_set_value(L: ?*lua_State) callconv(.c) c_int {
-    const ctx = ctxOf(L);
-    const e = entityOf(L, 1) orelse return 0;
-    const p = ctx.world.get(e, components.UiProgressBar) orelse return 0;
-    p.value = std.math.clamp(lua.toF32(L, 2), 0, 1);
-    return 0;
-}
-
-/// `ui.set_align(self, align)` — a label's horizontal alignment: "left",
-/// "center" or "right".
-fn lua_ui_set_align(L: ?*lua_State) callconv(.c) c_int {
-    const ctx = ctxOf(L);
-    const e = entityOf(L, 1) orelse return 0;
-    const l = ctx.world.get(e, components.Label) orelse return 0;
-    const name = lua.toSlice(L, 2) orelse return 0;
-    l.alignment = std.meta.stringToEnum(components.TextAlign, name) orelse return 0;
-    return 0;
-}
-
-/// `ui.set_enabled(self, enabled)` — a button's enabled flag. A disabled button
-/// is inert: no hover, no click, and no pointer capture.
-fn lua_ui_set_enabled(L: ?*lua_State) callconv(.c) c_int {
-    const ctx = ctxOf(L);
-    const e = entityOf(L, 1) orelse return 0;
-    const b = ctx.world.get(e, components.UiButton) orelse return 0;
-    b.enabled = lua.toBool(L, 2);
-    return 0;
-}
-
-/// `ui.measure(self, text) -> w, h` — the pixel size `text` would occupy in this
-/// widget's font. Returns nil when no UI system is wired (a headless tool).
-fn lua_ui_measure(L: ?*lua_State) callconv(.c) c_int {
-    const ctx = ctxOf(L);
-    const hooks = ctx.ui orelse return 0;
-    const e = entityOf(L, 1) orelse return 0;
-    const text = lua.toSlice(L, 2) orelse "";
-    var out = [2]f32{ 0, 0 };
-    if (!hooks.measure(hooks.ctx, uiFontOf(ctx, e), text, &out)) return 0;
-    lua.pushF32(L, out[0]);
-    lua.pushF32(L, out[1]);
-    return 2;
-}
-
-/// `ui.rect(self) -> x, y, w, h` — the screen-pixel rect the UI system resolved
-/// this frame (the previous frame's, if called before the first layout).
-fn lua_ui_rect(L: ?*lua_State) callconv(.c) c_int {
-    const layout = uiLayoutOf(L) orelse return 0;
-    const r = layout.resolved;
-    lua.pushF32(L, r.position.x);
-    lua.pushF32(L, r.position.y);
-    lua.pushF32(L, r.size.x);
-    lua.pushF32(L, r.size.y);
-    return 4;
-}
-
-/// `ui.hovered(self) -> boolean` — true while the pointer is over this widget.
-fn lua_ui_hovered(L: ?*lua_State) callconv(.c) c_int {
-    const ctx = ctxOf(L);
-    const hooks = ctx.ui orelse return pushFalse(L);
-    const e = entityOf(L, 1) orelse return pushFalse(L);
-    return pushBool(L, hooks.hovered(hooks.ctx, e.bits()));
-}
-
-/// `ui.pressed(self) -> boolean` — true while this button is being held down.
-fn lua_ui_pressed(L: ?*lua_State) callconv(.c) c_int {
-    const ctx = ctxOf(L);
-    const hooks = ctx.ui orelse return pushFalse(L);
-    const e = entityOf(L, 1) orelse return pushFalse(L);
-    return pushBool(L, hooks.pressed(hooks.ctx, e.bits()));
-}
-
-/// `ui.font_load(path, px) -> id` — loads (or returns a cached) TTF at `px`
-/// pixels and returns its id for `ui.set_font`. 0 when the file cannot be read.
-/// Reads a file, so call it at load time, not per frame.
-fn lua_ui_font_load(L: ?*lua_State) callconv(.c) c_int {
-    const ctx = ctxOf(L);
-    const hooks = ctx.ui orelse {
-        lua.lua_pushinteger(L, 0);
-        return 1;
-    };
-    const path = lua.toSlice(L, 1) orelse {
-        lua.lua_pushinteger(L, 0);
-        return 1;
-    };
-    const id = hooks.font_load(hooks.ctx, path, lua.toF32(L, 2));
-    lua.lua_pushinteger(L, @intCast(id));
-    return 1;
-}
-
 // ── Shader materials ─────────────────────────────────────────────────────────
 //
 // A small, deliberate surface: pick a shader, set four floats. Not a general
 // uniform system -- a wider block needs a std140 layout and turns a hook into a
 // project.
 
-/// `material.new(self, shader)` — attaches a material to an actor.
-fn lua_material_new(L: ?*lua_State) callconv(.c) c_int {
+
+
+
+
+/// `material.set_material(self, slot)` — binds a `.ember` Material resource
+/// slot (0 = stock). Creates the component when absent, like `new`.
+fn lua_material_set_material(L: ?*lua_State) callconv(.c) c_int {
     const ctx = ctxOf(L);
     const e = entityOf(L, 1) orelse return 0;
     if (ctx.world.get(e, ShaderMaterial) == null) {
         _ = ctx.world.add(e, ShaderMaterial{}) catch return 0;
     }
     const mat = ctx.world.get(e, ShaderMaterial) orelse return 0;
-    mat.shader = @truncate(@as(u32, @intFromFloat(@max(lua.toF32(L, 2), 0))));
+    mat.material = @intFromFloat(@max(lua.toF32(L, 2), 0));
     return 0;
 }
 
-/// `material.set_params(self, p0, p1, p2, p3)`
-fn lua_material_set_params(L: ?*lua_State) callconv(.c) c_int {
-    const mat = materialOf(L) orelse return 0;
-    var i: usize = 2;
-    while (i < 6) : (i += 1) mat.params[i - 2] = lua.toF32(L, @intCast(i));
-    return 0;
+/// `material.get_material(self) -> number` — the bound material slot, 0 when
+/// the actor carries no material component (the stock look).
+fn lua_material_get_material(L: ?*lua_State) callconv(.c) c_int {
+    const mat = materialOf(L);
+    lua.pushF32(L, if (mat) |mat_ptr| @floatFromInt(mat_ptr.material) else 0);
+    return 1;
 }
 
-/// `material.get_params(self) -> p0, p1, p2, p3`
-fn lua_material_get_params(L: ?*lua_State) callconv(.c) c_int {
-    const mat = materialOf(L) orelse return 0;
-    for (mat.params) |p| lua.pushF32(L, p);
-    return 4;
+/// `material.set_param(self, name, value) -> boolean` — writes one named
+/// param on the actor's material instance (clamped to the shader schema).
+/// False when the actor has no material or no runtime material host.
+fn lua_material_set_param(L: ?*lua_State) callconv(.c) c_int {
+    return materialSetParam(L, 1);
 }
 
-/// `material.get_shader(self) -> number`
-fn lua_material_get_shader(L: ?*lua_State) callconv(.c) c_int {
-    const mat = materialOf(L) orelse return 0;
-    lua.pushF32(L, @floatFromInt(mat.shader));
+/// `material.set_param4(self, name, x, y, z, w) -> boolean` — the vec4 form.
+fn lua_material_set_param4(L: ?*lua_State) callconv(.c) c_int {
+    return materialSetParam(L, 4);
+}
+
+fn materialSetParam(L: ?*lua_State, ncomp: usize) c_int {
+    const mat = materialOf(L);
+    var ok = false;
+    if (mat) |mat_ptr| {
+        if (mat_ptr.material != 0) {
+            if (lua.toSlice(L, 2)) |name| {
+                var name_buf: [128:0]u8 = @splat(0);
+                if (data_mod.sentinel(name, &name_buf)) |name_z| {
+                    if (material_hooks.hooks.set_param) |hook| {
+                        const v = [_]f64{
+                            lua.lua_tonumber(L, 3),
+                            if (ncomp == 4) lua.lua_tonumber(L, 4) else 0,
+                            if (ncomp == 4) lua.lua_tonumber(L, 5) else 0,
+                            if (ncomp == 4) lua.lua_tonumber(L, 6) else 0,
+                        };
+                        ok = hook(material_hooks.hooks.ctx, mat_ptr.material, name_z, v[0], v[1], v[2], v[3]);
+                    }
+                }
+            }
+        }
+    }
+    lua.lua_pushboolean(L, if (ok) 1 else 0);
     return 1;
 }
 
@@ -3422,6 +3273,106 @@ fn materialOf(L: ?*lua_State) ?*ShaderMaterial {
     const ctx = ctxOf(L);
     const e = entityOf(L, 1) orelse return null;
     return ctx.world.get(e, ShaderMaterial);
+}
+
+// ── Gameplay data (F8): .ember Data resources as Lua tables ─────────────────
+
+/// Pushes one resource value as a Lua value (recursive; load-time cost only).
+fn pushDataValue(L: ?*lua_State, v: *const resource_mod.Value) void {
+    switch (v.*) {
+        .boolean => |b| lua.lua_pushboolean(L, if (b) 1 else 0),
+        .integer => |i| lua.lua_pushnumber(L, @floatFromInt(i)),
+        .float => |f| lua.lua_pushnumber(L, f),
+        .string => |str| lua.pushSlice(L, str),
+        .vec => |vec| {
+            lua.lua_createtable(L, @intCast(vec.len), 0);
+            for (vec, 1..) |c, idx| {
+                lua.lua_pushnumber(L, @floatFromInt(idx));
+                lua.lua_pushnumber(L, c);
+                lua.lua_rawset(L, -3);
+            }
+        },
+        .array => |items| {
+            lua.lua_createtable(L, @intCast(items.len), 0);
+            for (items, 1..) |*item, idx| {
+                lua.lua_pushnumber(L, @floatFromInt(idx));
+                pushDataValue(L, item);
+                lua.lua_rawset(L, -3);
+            }
+        },
+        .table => |*t| {
+            lua.lua_createtable(L, 0, @intCast(t.fields.len + 1));
+            if (t.type_name) |tn| {
+                lua.pushSlice(L, "_type");
+                lua.pushSlice(L, tn);
+                lua.lua_rawset(L, -3);
+            }
+            for (t.fields) |*f| {
+                lua.lua_pushlstring(L, f.name.ptr, f.name.len);
+                pushDataValue(L, &f.value);
+                lua.lua_rawset(L, -3);
+            }
+        },
+    }
+}
+
+
+fn setDataStringField(L: ?*lua_State, key: []const u8, value: []const u8) void {
+    lua.lua_pushlstring(L, key.ptr, key.len);
+    lua.pushSlice(L, value);
+    lua.lua_rawset(L, -3);
+}
+
+/// `data.get(path) -> table|nil` — parses (first call) and caches an `.ember`
+/// resource, returning it as a nested Lua table. Nil when no registry is
+/// installed, the file is missing, or the document is invalid.
+fn lua_data_get(L: ?*lua_State) callconv(.c) c_int {
+    const path = lua.toSlice(L, 1) orelse {
+        lua.pushNil(L);
+        return 1;
+    };
+    const reg = data_mod.active orelse {
+        lua.pushNil(L);
+        return 1;
+    };
+    const res = reg.get(path) catch {
+        lua.pushNil(L);
+        return 1;
+    };
+    const resource_ptr = res orelse {
+        lua.pushNil(L);
+        return 1;
+    };
+    lua.lua_createtable(L, 0, @intCast(resource_ptr.fields.len + 3));
+    setDataStringField(L, "uid", resource_ptr.uid);
+    setDataStringField(L, "type", resource_ptr.type_name);
+    lua.pushSlice(L, "version");
+    lua.lua_pushnumber(L, @floatFromInt(resource_ptr.version));
+    lua.lua_rawset(L, -3);
+    for (resource_ptr.fields) |*f| {
+        lua.lua_pushlstring(L, f.name.ptr, f.name.len);
+        pushDataValue(L, &f.value);
+        lua.lua_rawset(L, -3);
+    }
+    return 1;
+}
+
+/// `data.has(path) -> boolean` — true when the resource loads (and parses).
+fn lua_data_has(L: ?*lua_State) callconv(.c) c_int {
+    const path = lua.toSlice(L, 1) orelse {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    };
+    const reg = data_mod.active orelse {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    };
+    const res = reg.get(path) catch {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    };
+    lua.lua_pushboolean(L, if (res != null) 1 else 0);
+    return 1;
 }
 
 /// `render.set_resident(slot, loaded)` — marks an atlas page as present or
@@ -3478,9 +3429,6 @@ const TTable: c_int = 5;
 // than a copy-pasted block that a fix to the shadow filter would miss.
 
 const PointLight = components.PointLight2D;
-/// The legacy single-component light. Kept distinct here because `kind_of` has
-/// to report it: an actor carrying both it and a `PointLight2D` lights twice.
-const LegacyLight = components.Light2D;
 const SpotLight = components.SpotLight2D;
 const DirLight = components.DirectionalLight2D;
 const AmbientLight = components.AmbientLight2D;
@@ -4237,7 +4185,6 @@ fn lua_light_kind_of(L: ?*lua_State) callconv(.c) c_int {
         else if (ctx.world.get(e, SpotLight)) |_| "spot"
         else if (ctx.world.get(e, DirLight)) |_| "directional"
         else if (ctx.world.get(e, AmbientLight)) |_| "ambient"
-        else if (ctx.world.get(e, LegacyLight)) |_| "legacy"
         else
             null;
     const n = name orelse {
@@ -5659,11 +5606,17 @@ const tween_regs = [_]luaL_Reg{
     .{ .name = null, .func = null },
 };
 
+const data_regs = [_]luaL_Reg{
+    .{ .name = "get", .func = lua_data_get },
+    .{ .name = "has", .func = lua_data_has },
+    .{ .name = null, .func = null },
+};
+
 const material_regs = [_]luaL_Reg{
-    .{ .name = "new", .func = lua_material_new },
-    .{ .name = "set_params", .func = lua_material_set_params },
-    .{ .name = "get_params", .func = lua_material_get_params },
-    .{ .name = "get_shader", .func = lua_material_get_shader },
+    .{ .name = "set_material", .func = lua_material_set_material },
+    .{ .name = "get_material", .func = lua_material_get_material },
+    .{ .name = "set_param", .func = lua_material_set_param },
+    .{ .name = "set_param4", .func = lua_material_set_param4 },
     .{ .name = null, .func = null },
 };
 
@@ -5684,6 +5637,8 @@ const sprite_regs = [_]luaL_Reg{
     .{ .name = "set_blend", .func = lua_sprite_set_blend },
     .{ .name = "get_size", .func = lua_sprite_get_size },
     .{ .name = "get_tint", .func = lua_sprite_get_tint },
+    .{ .name = "set_normal_strength", .func = lua_sprite_set_normal_strength },
+    .{ .name = "get_normal_strength", .func = lua_sprite_get_normal_strength },
     .{ .name = null, .func = null },
 };
 
@@ -5721,6 +5676,25 @@ const world_regs = [_]luaL_Reg{
 
 /// Declarative state machines (ROADMAP M4.5). Methods on `self`; the same set
 /// covers enemy AI, the player, spawners, UI screens and game flow.
+const tree_regs = [_]luaL_Reg{
+    .{ .name = "create", .func = lua_tree_create },
+    .{ .name = "blend1d", .func = lua_tree_blend1d },
+    .{ .name = "add_point", .func = lua_tree_add_point },
+    .{ .name = "states", .func = lua_tree_states },
+    .{ .name = "add_state", .func = lua_tree_add_state },
+    .{ .name = "set_state_blend", .func = lua_tree_set_state_blend },
+    .{ .name = "add_state_point", .func = lua_tree_add_state_point },
+    .{ .name = "add_transition", .func = lua_tree_add_transition },
+    .{ .name = "set_initial", .func = lua_tree_set_initial },
+    .{ .name = "set_param", .func = lua_tree_set_param },
+    .{ .name = "get_param", .func = lua_tree_get_param },
+    .{ .name = "fire", .func = lua_tree_fire },
+    .{ .name = "attach", .func = lua_tree_attach },
+    .{ .name = "current", .func = lua_tree_current },
+    .{ .name = "is_state", .func = lua_tree_is_state },
+    .{ .name = null, .func = null },
+};
+
 const sm_regs = [_]luaL_Reg{
     .{ .name = "add_child_state", .func = lua_sm_add_child_state },
     .{ .name = "path", .func = lua_sm_path },
@@ -5746,28 +5720,6 @@ const input_regs = [_]luaL_Reg{
 /// need the runtime (`measure`, `font_load`) and the two that read the frame
 /// (`hovered`, `pressed`).
 const ui_regs = [_]luaL_Reg{
-    .{ .name = "set_anchor", .func = lua_ui_set_anchor },
-    .{ .name = "set_offset", .func = lua_ui_set_offset },
-    .{ .name = "set_size", .func = lua_ui_set_size },
-    .{ .name = "set_pivot", .func = lua_ui_set_pivot },
-    .{ .name = "set_margin", .func = lua_ui_set_margin },
-    .{ .name = "set_order", .func = lua_ui_set_order },
-    .{ .name = "set_visible", .func = lua_ui_set_visible },
-    .{ .name = "set_interactive", .func = lua_ui_set_interactive },
-    .{ .name = "set_text", .func = lua_ui_set_text },
-    .{ .name = "set_font", .func = lua_ui_set_font },
-    .{ .name = "set_color", .func = lua_ui_set_color },
-    .{ .name = "set_colors", .func = lua_ui_set_colors },
-    .{ .name = "set_border", .func = lua_ui_set_border },
-    .{ .name = "set_show_text", .func = lua_ui_set_show_text },
-    .{ .name = "set_value", .func = lua_ui_set_value },
-    .{ .name = "set_align", .func = lua_ui_set_align },
-    .{ .name = "set_enabled", .func = lua_ui_set_enabled },
-    .{ .name = "measure", .func = lua_ui_measure },
-    .{ .name = "rect", .func = lua_ui_rect },
-    .{ .name = "hovered", .func = lua_ui_hovered },
-    .{ .name = "pressed", .func = lua_ui_pressed },
-    .{ .name = "font_load", .func = lua_ui_font_load },
     .{ .name = "rml_load", .func = lua_ui_rml_load },
     .{ .name = "rml_text", .func = lua_ui_rml_text },
     .{ .name = "rml_value", .func = lua_ui_rml_value },
@@ -7349,6 +7301,10 @@ pub const registered_names = [_][]const u8{
     "noise.domain_warp",         "noise.fbm_tuned",
     "noise.range01",
     // state machines (M4.5)
+    "tree.create", "tree.blend1d", "tree.add_point", "tree.states",
+    "tree.add_state", "tree.set_state_blend", "tree.add_state_point",
+    "tree.add_transition", "tree.set_initial", "tree.set_param",
+    "tree.get_param", "tree.fire", "tree.attach", "tree.current", "tree.is_state",
                  "sm.add_state",
     "sm.add_transition",         "sm.set_initial",
     "sm.fire",                   "sm.set_state",
@@ -7487,10 +7443,12 @@ pub const registered_names = [_][]const u8{
     "occluder.get_threshold",
     "occluder.get_mask",
     "occluder.get_polygon",
-    "material.new",
-    "material.set_params",
-    "material.get_params",
-    "material.get_shader",
+    "material.set_material",
+    "material.get_material",
+    "material.set_param",
+    "material.set_param4",
+    "data.get",
+    "data.has",
     "sprite.rect",
     "sprite.circle",
     "sprite.texture",
@@ -7507,6 +7465,8 @@ pub const registered_names = [_][]const u8{
     "sprite.set_blend",
     "sprite.get_size",
     "sprite.get_tint",
+    "sprite.set_normal_strength",
+    "sprite.get_normal_strength",
     "actor.add_component",
     "actor.has_component",
     "actor.remove_component",
@@ -7629,28 +7589,7 @@ pub const registered_names = [_][]const u8{
     "anim.is_playing",
     // M14: the game UI. Same rule as everything above — every name here needs a
     // `metadata.bindings` entry or `assertAllDocumented` fails to compile.
-    "ui.set_anchor",
-    "ui.set_offset",
-    "ui.set_size",
-    "ui.set_pivot",
-    "ui.set_margin",
-    "ui.set_order",
-    "ui.set_visible",
-    "ui.set_interactive",
-    "ui.set_text",
-    "ui.set_font",
-    "ui.set_color",
-    "ui.set_colors",
-    "ui.set_border",
-    "ui.set_show_text",
-    "ui.set_value",
-    "ui.set_align",
-    "ui.set_enabled",
-    "ui.measure",
-    "ui.rect",
-    "ui.hovered",
-    "ui.pressed",
-    "ui.font_load", "ui.rml_load", "ui.rml_text", "ui.rml_value",
+    "ui.rml_load", "ui.rml_text", "ui.rml_value",
     "ui.rml_style", "ui.rml_class", "ui.rml_click", "ui.rml_pointer",
 };
 
@@ -7704,6 +7643,7 @@ pub fn registerAll(L: ?*lua_State, ctx: *Context) void {
     installModule(L, ctx, "rand", &rand_regs);
     installModule(L, ctx, "noise", &noise_regs);
     installModule(L, ctx, "sm", &sm_regs);
+    installModule(L, ctx, "tree", &tree_regs);
     // Behind `-Dsteering`: `world.nearby` measures ~16 us per call, about 100x
     // what the grid should cost, and the cause is not yet known. Compiling the
     // table in by default would put that number inside the frame.
@@ -7712,6 +7652,7 @@ pub fn registerAll(L: ?*lua_State, ctx: *Context) void {
     installModule(L, ctx, "render", &render_regs);
     installModule(L, ctx, "sprite", &sprite_regs);
     installModule(L, ctx, "material", &material_regs);
+    installModule(L, ctx, "data", &data_regs);
     installModule(L, ctx, "light", &light_regs);
     installModule(L, ctx, "lighting", &lighting_regs);
     installModule(L, ctx, "point", &point_regs);
@@ -7936,10 +7877,11 @@ test "every binding in a module table is in the registry" {
             "to", "chain", "start", "kill", "kill_entity", "kill_all", "is_alive",
             "count", "time_scale", "set_time_scale", "properties",
         } },
-        .{ .module = "material", .names = &.{ "new", "set_params", "get_params", "get_shader" } },
+        .{ .module = "material", .names = &.{ "set_material", "get_material", "set_param", "set_param4" } },
+        .{ .module = "data", .names = &.{ "get", "has" } },
         .{ .module = "sprite", .names = &.{
             "rect", "circle", "texture", "set_layer", "set_visible", "set_size",
-            "set_tint", "set_uv", "set_atlas", "set_image", "set_shape",
+            "set_tint", "set_uv", "set_atlas", "set_image", "set_shape", "set_normal_strength", "get_normal_strength",
             "set_blend", "get_size", "get_tint",
         } },
         .{ .module = "physics", .names = &.{
@@ -7954,15 +7896,18 @@ test "every binding in a module table is in the registry" {
             "add_state", "add_transition", "set_initial", "fire", "set_state",
             "state", "is_in",
         } },
+        .{ .module = "tree", .names = &.{
+            "create", "blend1d", "add_point", "states", "add_state",
+            "set_state_blend", "add_state_point", "add_transition",
+            "set_initial", "set_param", "get_param", "fire", "attach",
+            "current", "is_state",
+        } },
         .{ .module = "input", .names = &.{
             "is_action_pressed", "is_action_down", "get_axis", "pointer_over_ui",
         } },
         .{ .module = "ui", .names = &.{
-            "set_anchor", "set_offset", "set_size", "set_pivot", "set_margin",
-            "set_order", "set_visible", "set_interactive", "set_text", "set_font",
-            "set_color", "set_colors", "set_border", "set_show_text", "set_value",
-            "set_align", "set_enabled", "measure", "rect", "hovered", "pressed",
-            "font_load",
+            "rml_load", "rml_text", "rml_value", "rml_style", "rml_class",
+            "rml_click", "rml_pointer",
         } },
         .{ .module = "rand", .names = &.{
             "seed", "float", "range", "int", "chance", "sign", "gauss", "choice",

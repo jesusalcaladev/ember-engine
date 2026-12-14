@@ -35,6 +35,8 @@ pub const fields = [_]Field{
     .{ .row = "row_sprite_layer", .fi = 20, .input = "insp_sprite_layer", .label = "Layer",       .kind = .number,     .owner = .sprite,      .default = 0 },
     .{ .row = "row_sprite_order", .fi = 21, .input = "insp_sprite_order", .label = "Order",       .kind = .number,     .owner = .sprite,      .default = 0 },
     .{ .row = "row_sprite_shape", .fi = 22, .input = null,          .label = "Shape",            .kind = .enumeration, .owner = .sprite,      .default = 0 },
+    .{ .row = "row_sprite_normal", .fi = 23, .input = "insp_sprite_normal", .label = "Auto Normal", .kind = .boolean, .owner = .sprite, .default = 1 },
+    .{ .row = "row_sprite_normal_strength", .fi = 24, .input = "insp_sprite_normal_strength", .label = "Normal strength", .kind = .number, .owner = .sprite, .default = 1 },
     .{ .row = "row_insp_f2", .fi = 2,      .input = "insp_f2",     .label = "Gravity scale",    .kind = .number,     .owner = .rigid_body,  .default = 1 },
     .{ .row = "row_insp_f3", .fi = 3,      .input = "insp_f3",     .label = "Linear damping",   .kind = .number,     .owner = .rigid_body,  .default = 0 },
     .{ .row = "row_insp_f4", .fi = 4,      .input = "insp_f4",     .label = "Angular damping",  .kind = .number,     .owner = .rigid_body,  .default = 0 },

@@ -26,6 +26,8 @@ const behavior_mod = @import("behavior.zig");
 const build_options = @import("options");
 const core_loop = @import("core").loop;
 const tween_mod = @import("tween.zig");
+const data_mod = @import("data.zig");
+const animation_tree_mod = @import("ecs").animation_tree;
 const fmt_compat = @import("fmt_compat");
 
 /// One named check. `text` is Lua source that must evaluate to `true`; the
@@ -1914,6 +1916,134 @@ fn checkTween(allocator: std.mem.Allocator) bool {
     return ok;
 }
 
+
+// ── Gameplay data (F8): data.get over a real registry ───────────────────────
+
+fn dataTestLoad(_: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) ?[]u8 {
+    const fox =
+        \\; Ember Resource 1
+        \\uid = "asset_00000000000000fa"
+        \\type = "Data"
+        \\version = 1
+        \\name = "Red Fox"
+        \\stats = { speed = 6.5, diet = ["berries", "voles"] }
+        \\
+    ;
+    if (std.mem.endsWith(u8, path, "fox.ember")) return allocator.dupe(u8, fox) catch null;
+    return null;
+}
+
+fn checkData(allocator: std.mem.Allocator) bool {
+    var reg = data_mod.Registry.init(allocator, dataTestLoad, null);
+    defer reg.deinit();
+    const prev = data_mod.active;
+    data_mod.install(&reg);
+    defer data_mod.install(prev);
+
+    var vm = vm_mod.Vm.init(allocator) catch return false;
+    defer vm.deinit();
+    const L = vm.state() orelse return false;
+    var world = ecs.World.init(allocator);
+    defer world.deinit();
+    const input = context_mod.Input{};
+    var ctx = bindings.Context.init(&world, &input);
+    bindings.registerAll(L, &ctx);
+
+    const src =
+        \\local reasons = {}
+        \\local function chk(cond, why) if not cond then reasons[#reasons + 1] = why end end
+        \\local fox = data.get("data/animals/fox.ember")
+        \\chk(fox ~= nil, "fox nil")
+        \\if fox then
+        \\  chk(fox.uid == "asset_00000000000000fa", "uid=" .. tostring(fox.uid))
+        \\  chk(fox.type == "Data", "type=" .. tostring(fox.type))
+        \\  chk(fox.stats ~= nil, "stats nil")
+        \\  if fox.stats then
+        \\    chk(fox.stats.speed == 6.5, "speed=" .. tostring(fox.stats.speed))
+        \\    chk(fox.stats.diet ~= nil and fox.stats.diet[2] == "voles", "diet=" .. tostring(fox.stats.diet and fox.stats.diet[2]))
+        \\  end
+        \\end
+        \\chk(data.has("data/animals/fox.ember") == true, "has fox")
+        \\chk(data.has("data/missing.ember") == false, "has missing")
+        \\chk(data.get("data/missing.ember") == nil, "get missing")
+        \\if #reasons == 0 then return "ok" end
+        \\return table.concat(reasons, ";")
+        \\
+    ;
+    var buf: [2048]u8 = undefined;
+    const source = fmt_compat.bufPrintZ(&buf, "{s}", .{src}) catch return false;
+    vm.loadBuffer(source, "data_acceptance") catch {
+        std.debug.print("  data load failed\n", .{});
+        return false;
+    };
+    if (lua.lua_pcall(L, 0, 1, 0) != 0) {
+        std.debug.print("  data lua error: {s}\n", .{lua.toSlice(L, -1) orelse "?"});
+        return false;
+    }
+    defer lua.pop(L, 1);
+    const out = lua.toSlice(L, -1) orelse "?";
+    if (std.mem.eql(u8, out, "ok")) return true;
+    std.debug.print("  data check: {s}\n", .{out});
+    return false;
+}
+
+
+// ── Animation trees (F9): tree.* bindings over a real registry ─────────────
+
+fn checkTree(allocator: std.mem.Allocator) bool {
+    var reg = animation_tree_mod.Registry.init(allocator);
+    defer reg.deinit();
+
+    var vm = vm_mod.Vm.init(allocator) catch return false;
+    defer vm.deinit();
+    const L = vm.state() orelse return false;
+    var world = ecs.World.init(allocator);
+    defer world.deinit();
+    const input = context_mod.Input{};
+    var ctx = bindings.Context.init(&world, &input);
+    ctx.anim_trees = &reg;
+    bindings.registerAll(L, &ctx);
+
+    const src =
+        \\local t = tree.create()
+        \\if t == 0 then return "create failed" end
+        \\if not tree.states(t) then return "states failed" end
+        \\local idle = tree.add_state(t, "idle", 10)
+        \\local run = tree.add_state(t, "run", 20)
+        \\if idle == 0 or run == 0 then return "add_state failed" end
+        \\if not tree.add_transition(t, idle, "move", run) then return "transition failed" end
+        \\tree.set_initial(t, idle)
+        \\if not tree.is_state(t, "idle") then return "initial state wrong" end
+        \\if not tree.fire(t, "move") then return "fire failed" end
+        \\if not tree.set_param(t, "speed", 2.5) then return "set_param failed" end
+        \\if tree.get_param(t, "speed") ~= 2.5 then return "get_param wrong" end
+        \\local bt = tree.create()
+        \\if not tree.blend1d(bt, "speed") then return "blend1d failed" end
+        \\if not tree.add_point(bt, 0, 10) then return "add_point failed" end
+        \\if not tree.add_point(bt, 1, 20) then return "add_point 2 failed" end
+        \\local a = actor.spawn(10, 10, {})
+        \\if not a then return "spawn failed" end
+        \\if not tree.attach(a, t) then return "attach failed" end
+        \\return "ok"
+        \\
+    ;
+    var buf: [4096]u8 = undefined;
+    const source = fmt_compat.bufPrintZ(&buf, "{s}", .{src}) catch return false;
+    vm.loadBuffer(source, "tree_acceptance") catch {
+        std.debug.print("  tree load failed\n", .{});
+        return false;
+    };
+    if (lua.lua_pcall(L, 0, 1, 0) != 0) {
+        std.debug.print("  tree lua error: {s}\n", .{lua.toSlice(L, -1) orelse "?"});
+        return false;
+    }
+    defer lua.pop(L, 1);
+    const out = lua.toSlice(L, -1) orelse "?";
+    if (std.mem.eql(u8, out, "ok")) return true;
+    std.debug.print("  tree check: {s}\n", .{out});
+    return false;
+}
+
 pub fn main() !void {
     // A page allocator: each check builds and tears down its own VM and world,
     // and the process is short-lived, so there is nothing to interleave and no
@@ -1935,6 +2065,22 @@ pub fn main() !void {
 
     // State machines need their own driver (a real VM per scenario), so they
     // run after the source-level checks rather than inside the same loop.
+    std.debug.print("\ngameplay data (F8):\n", .{});
+    if (!checkData(allocator)) {
+        std.debug.print("  FAIL  data.get returns .ember Data as a Lua table\n", .{});
+        failed += 1;
+    } else {
+        std.debug.print("  ok    data.get returns .ember Data as a Lua table\n", .{});
+    }
+
+    std.debug.print("\nanimation trees (F9):\n", .{});
+    if (!checkTree(allocator)) {
+        std.debug.print("  FAIL  tree.* bindings drive a real registry\n", .{});
+        failed += 1;
+    } else {
+        std.debug.print("  ok    tree.* bindings drive a real registry\n", .{});
+    }
+
     std.debug.print("\nstate machines (M4.5):\n", .{});
     if (!checkStateMachines(allocator)) failed += 1;
 

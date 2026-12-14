@@ -1,0 +1,9 @@
+; Ember Resource 1
+uid = "asset_00000000000000ab"
+type = "Material"
+version = 1
+deps = ["res://shaders/dissolve.wgsl", "res://shaders/dissolve.ember"]
+shader = "res://shaders/dissolve.wgsl"
+blend = "alpha"
+priority = 0
+params = { threshold = 0.35, edge_color = (1.0, 0.55, 0.1, 1.0) }

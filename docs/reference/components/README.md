@@ -17,7 +17,7 @@ This is the engine's own reference. If you are looking for how to *build* someth
 | 2 | [`Parent`](Parent.md) | Who it hangs off | `hierarchy.zig` |
 | 3 | [`Velocity`](Velocity.md) | Drift, for a body that does not collide | `hierarchy.zig` |
 | 4 | [`Sprite`](Sprite.md) | What it looks like | `sprite.zig` |
-| 5 | [`ShaderMaterial`](ShaderMaterial.md) | A shared custom-shader hook (**no consumer yet**) | `material.zig` |
+| 5 | [`ShaderMaterial`](ShaderMaterial.md) | A shared custom-shader hook (`.ember` material slot; see shader-materials) | `material.zig` |
 | 6 | [`Script`](Script.md) | The Lua behaviour attached to it | `script.zig` |
 | 7 | [`StateMachine`](StateMachine.md) | A handle to a Lua-defined state machine | `script.zig` |
 | 8 | [`RigidBody2D`](RigidBody2D.md) | "This is a physical object" | `physics.zig` |
@@ -68,7 +68,7 @@ This is the engine's own reference. If you are looking for how to *build* someth
 | `StateMachine` | the state-machine registry | The machine behind it |
 | The UI widgets | `UiCanvas` + their own `UiLayout` | Where they are drawn |
 | `SoundEmitter2D` | the entity's `Transform` | Where the sound is placed |
-| `ShaderMaterial` | — | **No consumer** |
+| `ShaderMaterial` | the shader registry + sprite batcher | The `material` slot (0 = stock) |
 
 ### The three rules that explain most of it
 
@@ -112,7 +112,7 @@ The order inside the fixed step is a **contract**, not an accident: a script tha
 5. `Light2D` is a generic component that dispatches on `kind`; the `light.*` setters never write it.
 6. `Light2D` cannot be deleted: its id is part of the `.zson` encoding.
 7. `Environment`'s `clear_color`, `bloom_*`, `tonemap` and `fog` are not mapped by `toScene` (only `ambient` is).
-8. `ShaderMaterial` has **no consumer**.
+8. `ShaderMaterial.shader`/`params` are the legacy hook; the live binding is `material` (a `.ember` Material slot, 0 = stock).
 9. `SoundEmitter2D.autoplay` is **never acted on**.
 10. `Velocity` is **not integrated** by any engine system.
 11. The hierarchy resolver is not called by the shipped frame loops.

@@ -1150,8 +1150,13 @@ pub const Lighting = struct {
     /// would leave the buffers sized for the old tier while every read went to
     /// the new one. An editor's quality dropdown calls this.
     ///
-    /// Not frame work: `setAngles` reallocates, and spec §3.1 forbids that inside
-    /// a frame. The editor's setting panel is not in a frame.
+    /// Frame-safe once `reserve` has run: it sizes the shadow buffer to
+    /// the maximum tier up front, so `setAngles` here is a re-slice and a
+    /// memset, never an allocation (spec §3.1). Without `reserve` the
+    /// first call allocates — load-time work, like every other buffer.
+    /// The automatic-quality policy in the driver relies on this: it
+    /// applies tier changes from inside the frame, and the frame guard
+    /// correctly panicked when `setAngles` still reallocated.
     pub fn setQuality(self: *Lighting, tier: Quality) !bool {
         if (tier == self.cfg) return true;
 
@@ -1361,13 +1366,6 @@ pub const Lighting = struct {
         gather(components.SpotLight2D, self, world, view);
         gather(components.DirectionalLight2D, self, world, view);
         gather(components.AmbientLight2D, self, world, view);
-        // The legacy single-component light, gathered too. It is still a
-        // REGISTERED component with a dense id, and a dense id is the `.zson`
-        // encoding -- so scenes committed before the four kinds existed carry it,
-        // and a renderer that stopped gathering it would turn every one of them
-        // into an unlit scene. It costs one more query and it keeps those scenes
-        // working.
-        gather(components.Light2D, self, world, view);
 
         // Occluders.
         //
@@ -3049,30 +3047,6 @@ pub fn descFor(comptime C: type, c: C, view_diag: f32) LightDesc {
                     .can_shadow = false,
                 },
             };
-        },
-        components.Light2D => .{
-            // The legacy shape carries the shared fields flat rather than in a
-            // `LightBase`, so it is assembled into one here. That is the whole
-            // cost of keeping it: eight field reads in one arm, and every
-            // downstream function sees the same descriptor either way.
-            .base = .{
-                .color = c.color,
-                .energy = c.energy,
-                .blend = c.blend,
-                .cast_shadows = c.cast_shadows,
-                .shadow_filter = c.shadow_filter,
-                .shadow_filter_smooth = c.shadow_filter_smooth,
-                .item_cull_mask = c.item_cull_mask,
-            },
-            .kind = c.kind,
-            .shape = .{
-                .offset = c.offset,
-                .angle = c.angle,
-                .radius = c.radius,
-                .attenuation = c.attenuation,
-                .cone = if (c.kind == .point) null else @abs(c.cone_angle),
-                .penumbra = c.penumbra,
-            },
         },
         else => @compileError("not a light component: " ++ @typeName(C)),
     };

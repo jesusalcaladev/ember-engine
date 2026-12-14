@@ -1369,6 +1369,36 @@ pub const bindings = [_]Binding{
         ,
     },
     .{
+        .name = "sprite.set_normal_strength",
+        .module = "sprite",
+        .signature = "sprite.set_normal_strength(self, v)",
+        .summary = "Strength of the automatic normal derived from this sprite's alpha. 0 is flat (no relief), 1 is full strength, up to 2 exaggerates. There is no normal map to author: the relief comes from the sprite's own alpha gradient (a `<path>.normal.png` beside the image wins where authored).",
+        .params = &.{
+            .{ .name = "self", .kind = .actor, .doc = "" },
+            .{ .name = "v", .kind = .number, .doc = "strength, clamped to 0..2" },
+        },
+        .returns = &.{
+        },
+        .example =
+        \\sprite.set_normal_strength(self, 0)
+        ,
+    },
+    .{
+        .name = "sprite.get_normal_strength",
+        .module = "sprite",
+        .signature = "sprite.get_normal_strength(self) -> number",
+        .summary = "This sprite's automatic-normal strength (the Inspector's Auto Normal checkbox reads as strength > 0).",
+        .params = &.{
+            .{ .name = "self", .kind = .actor, .doc = "" },
+        },
+        .returns = &.{
+            .{ .kind = .number, .doc = "strength, 0..2" },
+        },
+        .example =
+        \\local s = sprite.get_normal_strength(self)
+        ,
+    },
+    .{
         .name = "render.set_resident",
         .module = "render",
         .signature = "render.set_resident(slot, loaded)",
@@ -1867,69 +1897,100 @@ pub const bindings = [_]Binding{
         ,
     },
     .{
-        .name = "material.new",
+        .name = "material.set_material",
         .module = "material",
-        .signature = "material.new(self, shader)",
-        .summary = "Attaches a shader material to an actor. Shader 0 is the stock sprite shader.",
+        .signature = "material.set_material(self, slot)",
+        .summary = "Binds a .ember Material resource slot to this actor. 0 is the stock sprite look; an unknown slot falls back to stock rather than failing to render.",
         .params = &.{
             .{ .name = "self", .kind = .actor, .doc = "" },
-            .{ .name = "shader", .kind = .integer, .doc = "index into the shader table" },
+            .{ .name = "slot", .kind = .integer, .doc = "material slot from the shader registry (0 = stock)" },
         },
         .returns = &.{
         },
         .example =
-        \\\material.new(self, 1)  -- a dissolve
+        \\\material.set_material(self, 1)  -- the dissolve material
         ,
     },
     .{
-        .name = "material.set_params",
+        .name = "material.get_material",
         .module = "material",
-        .signature = "material.set_params(self, p0, p1, p2, p3)",
-        .summary = "The material's four floats. Enough for a colour, a threshold, a time.",
+        .signature = "material.get_material(self) -> number",
+        .summary = "The .ember material slot bound to this actor, 0 (stock) when it carries no material component.",
         .params = &.{
             .{ .name = "self", .kind = .actor, .doc = "" },
-            .{ .name = "p0", .kind = .number, .doc = "param 0" },
-            .{ .name = "p1", .kind = .number, .doc = "param 1" },
-            .{ .name = "p2", .kind = .number, .doc = "param 2" },
-            .{ .name = "p3", .kind = .number, .doc = "param 3" },
         },
         .returns = &.{
+            .{ .kind = .number, .doc = "material slot" },
         },
         .example =
-        \\\material.set_params(self, 0.5, 0, time, 0)
+        \\\local slot = material.get_material(self)
         ,
     },
     .{
-        .name = "material.get_params",
+        .name = "material.set_param",
         .module = "material",
-        .signature = "material.get_params(self) -> number, number, number, number",
-        .summary = "The material's four floats. The inspector reads as well as writes.",
+        .signature = "material.set_param(self, name, value) -> boolean",
+        .summary = "Writes one named param on this actor's .ember material instance, clamped to the shader schema range. False when the actor has no material slot or the param is unknown.",
         .params = &.{
             .{ .name = "self", .kind = .actor, .doc = "" },
+            .{ .name = "name", .kind = .string, .doc = "param name from the shader schema" },
+            .{ .name = "value", .kind = .number, .doc = "scalar value" },
         },
         .returns = &.{
-            .{ .kind = .number, .doc = "param 0" },
-            .{ .kind = .number, .doc = "param 1" },
-            .{ .kind = .number, .doc = "param 2" },
-            .{ .kind = .number, .doc = "param 3" },
+            .{ .kind = .boolean, .doc = "whether the param was written" },
         },
         .example =
-        \\\local a, b, c, d = material.get_params(self)
+        \\material.set_param(self, "threshold", 0.8)
         ,
     },
     .{
-        .name = "material.get_shader",
+        .name = "material.set_param4",
         .module = "material",
-        .signature = "material.get_shader(self) -> number",
-        .summary = "Which shader this material uses.",
+        .signature = "material.set_param4(self, name, x, y, z, w) -> boolean",
+        .summary = "The vec4 form of material.set_param, for colour and vector params.",
         .params = &.{
             .{ .name = "self", .kind = .actor, .doc = "" },
+            .{ .name = "name", .kind = .string, .doc = "param name from the shader schema" },
+            .{ .name = "x", .kind = .number, .doc = "component 0" },
+            .{ .name = "y", .kind = .number, .doc = "component 1" },
+            .{ .name = "z", .kind = .number, .doc = "component 2" },
+            .{ .name = "w", .kind = .number, .doc = "component 3" },
         },
         .returns = &.{
-            .{ .kind = .number, .doc = "shader index" },
+            .{ .kind = .boolean, .doc = "whether the param was written" },
         },
         .example =
-        \\\local which = material.get_shader(self)
+        \\material.set_param4(self, "edge_color", 1, 0.2, 0.1, 1)
+        ,
+    },
+    .{
+        .name = "data.get",
+        .module = "data",
+        .signature = "data.get(path) -> table|nil",
+        .summary = "Loads a .ember Data resource (animal stats, missions, item tables) as a nested Lua table, cached after first load. Nil when the file is missing or invalid. The result also carries uid, type and version fields. Call at setup, not per frame.",
+        .params = &.{
+            .{ .name = "path", .kind = .string, .doc = "resource path, e.g. \"data/animals/fox.ember\" (res:// prefix optional)" },
+        },
+        .returns = &.{
+            .{ .kind = .table, .doc = "the resource fields as a table, or nil" },
+        },
+        .example =
+        \\\local fox = data.get("data/animals/fox.ember")\nprint(fox.stats.speed, fox.diet[1])
+        ,
+    },
+    .{
+        .name = "data.has",
+        .module = "data",
+        .signature = "data.has(path) -> boolean",
+        .summary = "True when a .ember resource exists at path and parses. Missing and broken both read false; data.get distinguishes them only by nil.",
+        .params = &.{
+            .{ .name = "path", .kind = .string, .doc = "resource path, e.g. \"data/missions/first_steps.ember\"" },
+        },
+        .returns = &.{
+            .{ .kind = .boolean, .doc = "whether the resource loads" },
+        },
+        .example =
+        \\\if data.has("data/missions/first_steps.ember") then play_intro() end
         ,
     },
     .{
@@ -5243,6 +5304,191 @@ pub const bindings = [_]Binding{
     // game flow — only the declaring script differs, which is the point of
     // making it a component rather than an AI-specific system.
     .{
+        .name = "tree.create",
+        .module = "tree",
+        .signature = "tree.create() -> number",
+        .summary = "Creates an empty animation tree (Blend1D root, no points) and returns its id. 0 means no registry is wired.",
+        .params = &.{  },
+        .returns = &.{ .{ .kind = .number, .doc = "" } },
+        .example =
+        \\local t = tree.create()
+        ,
+    },
+    .{
+        .name = "tree.blend1d",
+        .module = "tree",
+        .signature = "tree.blend1d(id, param) -> boolean",
+        .summary = "Sets the tree root to Blend1D driven by float parameter param (see tree.set_param).",
+        .params = &.{ .{ .name = "id", .kind = .integer, .doc = "" },
+            .{ .name = "param", .kind = .string, .doc = "" } },
+        .returns = &.{ .{ .kind = .boolean, .doc = "" } },
+        .example =
+        \\tree.blend1d(t, "speed")
+        ,
+    },
+    .{
+        .name = "tree.add_point",
+        .module = "tree",
+        .signature = "tree.add_point(id, value, clip) -> boolean",
+        .summary = "Adds (or replaces) a root Blend1D point: at parameter value the tree is fully on clip. Points stay sorted; between neighbours the two clips crossfade.",
+        .params = &.{ .{ .name = "id", .kind = .integer, .doc = "" },
+            .{ .name = "value", .kind = .number, .doc = "" },
+            .{ .name = "clip", .kind = .integer, .doc = "" } },
+        .returns = &.{ .{ .kind = .boolean, .doc = "" } },
+        .example =
+        \\tree.add_point(t, 0, idle_id)
+        ,
+    },
+    .{
+        .name = "tree.states",
+        .module = "tree",
+        .signature = "tree.states(id) -> boolean",
+        .summary = "Sets the tree root to a state machine (states added with tree.add_state).",
+        .params = &.{ .{ .name = "id", .kind = .integer, .doc = "" } },
+        .returns = &.{ .{ .kind = .boolean, .doc = "" } },
+        .example =
+        \\tree.states(t)
+        ,
+    },
+    .{
+        .name = "tree.add_state",
+        .module = "tree",
+        .signature = "tree.add_state(id, name, clip) -> number",
+        .summary = "Adds a state playing clip and returns its state id (0 on failure). The first state added becomes the initial state.",
+        .params = &.{ .{ .name = "id", .kind = .integer, .doc = "" },
+            .{ .name = "name", .kind = .string, .doc = "" },
+            .{ .name = "clip", .kind = .integer, .doc = "" } },
+        .returns = &.{ .{ .kind = .number, .doc = "" } },
+        .example =
+        \\local run = tree.add_state(t, "run", run_id)
+        ,
+    },
+    .{
+        .name = "tree.set_state_blend",
+        .module = "tree",
+        .signature = "tree.set_state_blend(id, state, param) -> boolean",
+        .summary = "Makes a state drive its own Blend1D (points via tree.add_state_point) instead of its single clip.",
+        .params = &.{ .{ .name = "id", .kind = .integer, .doc = "" },
+            .{ .name = "state", .kind = .integer, .doc = "" },
+            .{ .name = "param", .kind = .string, .doc = "" } },
+        .returns = &.{ .{ .kind = .boolean, .doc = "" } },
+        .example =
+        \\tree.set_state_blend(t, loco, "speed")
+        ,
+    },
+    .{
+        .name = "tree.add_state_point",
+        .module = "tree",
+        .signature = "tree.add_state_point(id, state, value, clip) -> boolean",
+        .summary = "Adds (or replaces) a Blend1D point inside a blend state.",
+        .params = &.{ .{ .name = "id", .kind = .integer, .doc = "" },
+            .{ .name = "state", .kind = .integer, .doc = "" },
+            .{ .name = "value", .kind = .number, .doc = "" },
+            .{ .name = "clip", .kind = .integer, .doc = "" } },
+        .returns = &.{ .{ .kind = .boolean, .doc = "" } },
+        .example =
+        \\tree.add_state_point(t, loco, 2, sprint_id)
+        ,
+    },
+    .{
+        .name = "tree.add_transition",
+        .module = "tree",
+        .signature = "tree.add_transition(id, from, event, to) -> boolean",
+        .summary = "Adds a transition fired by tree.fire(id, event). The event named finished fires automatically when the from-state clip ends (oneshot fallbacks).",
+        .params = &.{ .{ .name = "id", .kind = .integer, .doc = "" },
+            .{ .name = "from", .kind = .integer, .doc = "" },
+            .{ .name = "event", .kind = .string, .doc = "" },
+            .{ .name = "to", .kind = .integer, .doc = "" } },
+        .returns = &.{ .{ .kind = .boolean, .doc = "" } },
+        .example =
+        \\tree.add_transition(t, idle, "move", run)
+        ,
+    },
+    .{
+        .name = "tree.set_initial",
+        .module = "tree",
+        .signature = "tree.set_initial(id, state) -> boolean",
+        .summary = "Chooses the state entered first.",
+        .params = &.{ .{ .name = "id", .kind = .integer, .doc = "" },
+            .{ .name = "state", .kind = .integer, .doc = "" } },
+        .returns = &.{ .{ .kind = .boolean, .doc = "" } },
+        .example =
+        \\tree.set_initial(t, idle)
+        ,
+    },
+    .{
+        .name = "tree.set_param",
+        .module = "tree",
+        .signature = "tree.set_param(id, name, value) -> boolean",
+        .summary = "Writes a tree float parameter (Blend1D position). Safe to call every frame in update: it is one store.",
+        .params = &.{ .{ .name = "id", .kind = .integer, .doc = "" },
+            .{ .name = "name", .kind = .string, .doc = "" },
+            .{ .name = "value", .kind = .number, .doc = "" } },
+        .returns = &.{ .{ .kind = .boolean, .doc = "" } },
+        .example =
+        \\tree.set_param(t, "speed", math.abs(vx))
+        ,
+    },
+    .{
+        .name = "tree.get_param",
+        .module = "tree",
+        .signature = "tree.get_param(id, name) -> number",
+        .summary = "Reads a tree float parameter (0 when never set).",
+        .params = &.{ .{ .name = "id", .kind = .integer, .doc = "" },
+            .{ .name = "name", .kind = .string, .doc = "" } },
+        .returns = &.{ .{ .kind = .number, .doc = "" } },
+        .example =
+        \\local s = tree.get_param(t, "speed")
+        ,
+    },
+    .{
+        .name = "tree.fire",
+        .module = "tree",
+        .signature = "tree.fire(id, event) -> boolean",
+        .summary = "Queues a transition event; it is consumed at the next animation step, so firing from a callback cannot re-enter the tree.",
+        .params = &.{ .{ .name = "id", .kind = .integer, .doc = "" },
+            .{ .name = "event", .kind = .string, .doc = "" } },
+        .returns = &.{ .{ .kind = .boolean, .doc = "" } },
+        .example =
+        \\tree.fire(t, "attack")
+        ,
+    },
+    .{
+        .name = "tree.attach",
+        .module = "tree",
+        .signature = "tree.attach(self, id) -> boolean",
+        .summary = "Binds the tree to this actor (adding AnimationPlayer when absent). The tree then drives the player every fixed step.",
+        .params = &.{ .{ .name = "self", .kind = .actor, .doc = "" },
+            .{ .name = "id", .kind = .integer, .doc = "" } },
+        .returns = &.{ .{ .kind = .boolean, .doc = "" } },
+        .example =
+        \\tree.attach(self, t)
+        ,
+    },
+    .{
+        .name = "tree.current",
+        .module = "tree",
+        .signature = "tree.current(id) -> string",
+        .summary = "The active state name, or an empty string for Blend1D roots.",
+        .params = &.{ .{ .name = "id", .kind = .integer, .doc = "" } },
+        .returns = &.{ .{ .kind = .string, .doc = "" } },
+        .example =
+        \\print(tree.current(t))
+        ,
+    },
+    .{
+        .name = "tree.is_state",
+        .module = "tree",
+        .signature = "tree.is_state(id, name) -> boolean",
+        .summary = "True when the active state has this name.",
+        .params = &.{ .{ .name = "id", .kind = .integer, .doc = "" },
+            .{ .name = "name", .kind = .string, .doc = "" } },
+        .returns = &.{ .{ .kind = .boolean, .doc = "" } },
+        .example =
+        \\if tree.is_state(t, "attack") then end
+        ,
+    },
+    .{
         .name = "sm.add_state",
         .module = "sm",
         .signature = "sm.add_state(name, hooks) -> boolean",
@@ -5772,335 +6018,6 @@ pub const bindings = [_]Binding{
     // ── ui: the game UI (M14). The setter half styles an actor's widget
     // component; the query half reads the runtime's font cache and the frame's
     // resolved hover/press state. ─────────────────────────────────────────────
-    .{
-        .name = "ui.set_anchor",
-        .module = "ui",
-        .signature = "ui.set_anchor(self, anchor)",
-        .summary = "Places the widget at an anchor preset: top_left … bottom_right, stretch_h, stretch_v or full_rect.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "anchor", .kind = .string, .doc = "\"top_left\" | \"top_center\" | \"top_right\" | \"middle_left\" | \"center\" | \"middle_right\" | \"bottom_left\" | \"bottom_center\" | \"bottom_right\" | \"stretch_h\" | \"stretch_v\" | \"full_rect\"" },
-        },
-        .returns = &.{},
-        .example =
-        \\ui.set_anchor(self, "bottom_right")
-        ,
-    },
-    .{
-        .name = "ui.set_offset",
-        .module = "ui",
-        .signature = "ui.set_offset(self, x, y)",
-        .summary = "Displacement from the resolved anchor point, in canvas pixels.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "x", .kind = .number, .doc = "horizontal offset" },
-            .{ .name = "y", .kind = .number, .doc = "vertical offset, positive down" },
-        },
-        .returns = &.{},
-        .example =
-        \\ui.set_offset(self, -16, -16)  -- 16px in from the corner
-        ,
-    },
-    .{
-        .name = "ui.set_size",
-        .module = "ui",
-        .signature = "ui.set_size(self, w, h)",
-        .summary = "Widget size in canvas pixels (ignored by `full_rect` and by the axis a stretch preset fills).",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "w", .kind = .number, .doc = "width in canvas pixels" },
-            .{ .name = "h", .kind = .number, .doc = "height in canvas pixels" },
-        },
-        .returns = &.{},
-        .example =
-        \\ui.set_size(self, 220, 48)
-        ,
-    },
-    .{
-        .name = "ui.set_pivot",
-        .module = "ui",
-        .signature = "ui.set_pivot(self, x, y)",
-        .summary = "Where the anchor point sits on the widget: 0,0 is its top-left, 0.5,0.5 centres it.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "x", .kind = .number, .doc = "0..1 across the width" },
-            .{ .name = "y", .kind = .number, .doc = "0..1 down the height" },
-        },
-        .returns = &.{},
-        .example =
-        \\ui.set_pivot(self, 0.5, 0.5)  -- centre the box on its anchor
-        ,
-    },
-    .{
-        .name = "ui.set_margin",
-        .module = "ui",
-        .signature = "ui.set_margin(self, top, right, bottom, left)",
-        .summary = "The insets the stretch presets use. Ignored by the nine point anchors.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "top", .kind = .number },
-            .{ .name = "right", .kind = .number },
-            .{ .name = "bottom", .kind = .number },
-            .{ .name = "left", .kind = .number },
-        },
-        .returns = &.{},
-        .example =
-        \\ui.set_anchor(self, "full_rect")
-        \\ui.set_margin(self, 8, 8, 8, 8)  -- 8px border around the whole canvas
-        ,
-    },
-    .{
-        .name = "ui.set_order",
-        .module = "ui",
-        .signature = "ui.set_order(self, order)",
-        .summary = "Paint and hit-test tie-break: a higher order draws later and wins a click. Equal orders fall back to spawn order.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "order", .kind = .integer, .doc = "any integer; additive across widgets" },
-        },
-        .returns = &.{},
-        .example =
-        \\ui.set_order(self, 10)  -- a pause menu over the HUD
-        ,
-    },
-    .{
-        .name = "ui.set_visible",
-        .module = "ui",
-        .signature = "ui.set_visible(self, visible)",
-        .summary = "Whether the widget is drawn this frame.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "visible", .kind = .boolean },
-        },
-        .returns = &.{},
-        .example =
-        \\ui.set_visible(self, game.paused)
-        ,
-    },
-    .{
-        .name = "ui.set_interactive",
-        .module = "ui",
-        .signature = "ui.set_interactive(self, interactive)",
-        .summary = "Whether the widget blocks world input and can be hovered/clicked. Labels and bars never capture regardless.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "interactive", .kind = .boolean },
-        },
-        .returns = &.{},
-        .example =
-        \\ui.set_interactive(self, false)  -- a decorative panel, click-through
-        ,
-    },
-    .{
-        .name = "ui.set_text",
-        .module = "ui",
-        .signature = "ui.set_text(self, text)",
-        .summary = "The widget's string: a label's body, a button's caption or a bar's text. Truncated at 128 bytes.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "text", .kind = .string, .doc = "the text to draw (max 128 bytes, silently truncated)" },
-        },
-        .returns = &.{},
-        .example =
-        \\ui.set_text(self, "Score: " .. game.score)
-        ,
-    },
-    .{
-        .name = "ui.set_font",
-        .module = "ui",
-        .signature = "ui.set_font(self, id)",
-        .summary = "Which font the text uses: 0 is the engine default, any other id comes from `ui.font_load`.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "id", .kind = .integer, .doc = "font id from ui.font_load, or 0 for the default" },
-        },
-        .returns = &.{},
-        .example =
-        \\local title = ui.font_load("assets/fonts/Title.ttf", 48)
-        \\ui.set_font(self, title)
-        ,
-    },
-    .{
-        .name = "ui.set_color",
-        .module = "ui",
-        .signature = "ui.set_color(self, r, g, b, a)",
-        .summary = "The widget's primary colour: a label's text, a panel's fill, a button's caption or a bar's fill.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "r", .kind = .number, .doc = "red 0..1" },
-            .{ .name = "g", .kind = .number, .doc = "green 0..1" },
-            .{ .name = "b", .kind = .number, .doc = "blue 0..1" },
-            .{ .name = "a", .kind = .number, .doc = "alpha 0..1" },
-        },
-        .returns = &.{},
-        .example =
-        \\ui.set_color(self, 1, 0.85, 0.2, 1)  -- HUD gold
-        ,
-    },
-    .{
-        .name = "ui.set_colors",
-        .module = "ui",
-        .signature = "ui.set_colors(self, normal, hover, pressed, text)",
-        .summary = "A button's four colours, each a `{ r, g, b, a }` array (alpha optional). A nil table leaves that colour unchanged.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "normal", .kind = .table, .doc = "{ r, g, b, a } when idle" },
-            .{ .name = "hover", .kind = .table, .doc = "{ r, g, b, a } under the pointer" },
-            .{ .name = "pressed", .kind = .table, .doc = "{ r, g, b, a } while held" },
-            .{ .name = "text", .kind = .table, .doc = "{ r, g, b, a } for the caption" },
-        },
-        .returns = &.{},
-        .example =
-        \\ui.set_colors(self,
-        \\  { 0.2, 0.2, 0.25, 1 },
-        \\  { 0.3, 0.3, 0.38, 1 },
-        \\  { 0.1, 0.1, 0.15, 1 },
-        \\  { 1, 1, 1, 1 })
-        ,
-    },
-    .{
-        .name = "ui.set_border",
-        .module = "ui",
-        .signature = "ui.set_border(self, r, g, b, a, width)",
-        .summary = "A panel's outline. Zero width or zero alpha draws none.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "r", .kind = .number, .doc = "red 0..1" },
-            .{ .name = "g", .kind = .number, .doc = "green 0..1" },
-            .{ .name = "b", .kind = .number, .doc = "blue 0..1" },
-            .{ .name = "a", .kind = .number, .doc = "alpha 0..1" },
-            .{ .name = "width", .kind = .number, .doc = "border thickness in pixels" },
-        },
-        .returns = &.{},
-        .example =
-        \\ui.set_border(self, 1, 1, 1, 0.6, 2)
-        ,
-    },
-    .{
-        .name = "ui.set_show_text",
-        .module = "ui",
-        .signature = "ui.set_show_text(self, show)",
-        .summary = "Whether a progress bar draws its text (e.g. \"7 / 10\") over the fill.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "show", .kind = .boolean },
-        },
-        .returns = &.{},
-        .example =
-        \\ui.set_show_text(self, true)
-        ,
-    },
-    .{
-        .name = "ui.set_value",
-        .module = "ui",
-        .signature = "ui.set_value(self, value)",
-        .summary = "A progress bar's fill, clamped to 0..1.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "value", .kind = .number, .doc = "0..1 fraction filled" },
-        },
-        .returns = &.{},
-        .example =
-        \\ui.set_value(self, self.hp / self.max_hp)
-        ,
-    },
-    .{
-        .name = "ui.set_align",
-        .module = "ui",
-        .signature = "ui.set_align(self, align)",
-        .summary = "A label's horizontal alignment inside its rect: \"left\", \"center\" or \"right\".",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "align", .kind = .string, .doc = "\"left\" | \"center\" | \"right\"" },
-        },
-        .returns = &.{},
-        .example =
-        \\ui.set_align(self, "center")
-        ,
-    },
-    .{
-        .name = "ui.set_enabled",
-        .module = "ui",
-        .signature = "ui.set_enabled(self, enabled)",
-        .summary = "A button's enabled flag. A disabled button is inert: no hover, no click, no pointer capture.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "enabled", .kind = .boolean },
-        },
-        .returns = &.{},
-        .example =
-        \\ui.set_enabled(self, game.can_resume)
-        ,
-    },
-    .{
-        .name = "ui.measure",
-        .module = "ui",
-        .signature = "ui.measure(self, text) -> number, number",
-        .summary = "The pixel size `text` would occupy in this widget's font. Nil when no UI system is wired.",
-        .params = &.{
-            .{ .name = "self", .kind = .actor },
-            .{ .name = "text", .kind = .string, .doc = "the string to measure" },
-        },
-        .returns = &.{
-            .{ .kind = .number, .doc = "width in pixels" },
-            .{ .kind = .number, .doc = "height in pixels (the line box)" },
-        },
-        .example =
-        \\local w, h = ui.measure(self, "Game Over")
-        ,
-    },
-    .{
-        .name = "ui.rect",
-        .module = "ui",
-        .signature = "ui.rect(self) -> number, number, number, number",
-        .summary = "The screen-pixel rect the UI system resolved this frame: x, y, width, height.",
-        .params = &.{.{ .name = "self", .kind = .actor }},
-        .returns = &.{
-            .{ .kind = .number, .doc = "x of the top-left corner" },
-            .{ .kind = .number, .doc = "y of the top-left corner" },
-            .{ .kind = .number, .doc = "width in pixels" },
-            .{ .kind = .number, .doc = "height in pixels" },
-        },
-        .example =
-        \\local x, y, w, h = ui.rect(self)
-        ,
-    },
-    .{
-        .name = "ui.hovered",
-        .module = "ui",
-        .signature = "ui.hovered(self) -> boolean",
-        .summary = "True while the pointer is over this widget.",
-        .params = &.{.{ .name = "self", .kind = .actor }},
-        .returns = &.{.{ .kind = .boolean, .doc = "true when the pointer is over the widget" }},
-        .example =
-        \\if ui.hovered(self) then ui.set_color(self, 1, 1, 1, 1) end
-        ,
-    },
-    .{
-        .name = "ui.pressed",
-        .module = "ui",
-        .signature = "ui.pressed(self) -> boolean",
-        .summary = "True while this button is being held down.",
-        .params = &.{.{ .name = "self", .kind = .actor }},
-        .returns = &.{.{ .kind = .boolean, .doc = "true while held" }},
-        .example =
-        \\if ui.pressed(self) then log.info("charging") end
-        ,
-    },
-    .{
-        .name = "ui.font_load",
-        .module = "ui",
-        .signature = "ui.font_load(path, px) -> integer",
-        .summary = "Loads (or returns a cached) TTF at `px` pixels and returns its id for `ui.set_font`. 0 when unreadable.",
-        .params = &.{
-            .{ .name = "path", .kind = .string, .doc = "TTF path, relative to the project root" },
-            .{ .name = "px", .kind = .number, .doc = "pixel height to rasterize at" },
-        },
-        .returns = &.{.{ .kind = .integer, .doc = "font id for ui.set_font; 0 when the file could not be read" }},
-        .example =
-        \\self.title_font = ui.font_load("assets/fonts/Title.ttf", 48)
-        ,
-    },
     .{
         .name = "ui.rml_load",
         .module = "ui",

@@ -1,0 +1,10 @@
+; Ember Resource 1
+uid = "asset_00000000000000fa"
+type = "Data"
+version = 1
+name = "Red Fox"
+species = "Vulpes vulpes"
+stats = { speed = 6.5, hunger_rate = 0.4, sense_smell = 0.9, weight_kg = 6.2 }
+diet = ["berries", "voles", "rabbits"]
+temperament = "shy"
+home = { biome = "pine_forest", burrow_depth_m = 1.2 }

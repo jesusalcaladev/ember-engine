@@ -10,6 +10,7 @@
 //! - `hierarchy`: flat (no recursion) parent-chain resolution.
 //! - `zson`: bit-exact text format + prefab overrides.
 //! - `signals`: typed events, stable order by spawn, drained once per frame.
+//! - `observers`: lifecycle callbacks (add/remove/set/despawn) over the world.
 //! - `timer`: the fixed-step Timer system (M4.5).
 //! - `camera`: the fixed-step Camera2D system (M4.5).
 //! - `actor`: the facade the runtime and Lua bindings talk to.
@@ -32,11 +33,11 @@ pub const collision_layers = @import("collision_layers.zig");
 pub const timer = @import("timer.zig");
 pub const camera = @import("camera.zig");
 pub const animation = @import("animation.zig");
+pub const animation_tree = @import("animation_tree.zig");
 pub const actor = @import("actor.zig");
 /// M15: the tile store — the chunks of every tile layer in the world.
 pub const tilemap = @import("tilemap.zig");
-/// M14: the game-UI system (canvas, layout, hit-testing, button signals).
-pub const ui_system = @import("ui_system.zig");
+pub const observers = @import("observers.zig");
 
 // Short names for what the runtime and the actor code import constantly.
 pub const World = world.World;
@@ -60,7 +61,6 @@ test {
     _ = @import("timer.zig");
     _ = @import("camera.zig");
     _ = @import("animation.zig");
-    _ = @import("ui_system.zig");
     // M15: the tile store's own file and the pure-data tile component file
     // both carry tests. The component file is normally reached through the
     // `components` facade, but naming it here keeps the collection point of

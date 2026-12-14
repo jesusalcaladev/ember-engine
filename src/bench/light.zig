@@ -134,15 +134,9 @@ fn measure(lights: u16, shadowed: u8, occluders_n: u16) !void {
                 }),
                 2 => _ = try world.spawn(.{
                     xf,
-                    // The legacy single-component shape: still registered with a
-                    // stable dense id, so scenes committed before the four kinds
-                    // existed carry it.
-                    components.Light2D{
-                        .kind = if (i % 2 == 0) .point else .spot,
+                    components.PointLight2D{
                         .radius = 192,
-                        .cone_angle = 1.2,
-                        .penumbra = 0.25,
-                        .cast_shadows = casts,
+                        .base = .{ .cast_shadows = casts },
                     },
                 }),
                 else => _ = try world.spawn(.{
@@ -203,7 +197,6 @@ fn measure(lights: u16, shadowed: u8, occluders_n: u16) !void {
             inline for (.{
                 components.PointLight2D,
                 components.SpotLight2D,
-                components.Light2D,
             }) |C| {
                 var it = world.query(.{C, components.Transform});
                 var e = it.next();

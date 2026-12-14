@@ -699,6 +699,16 @@ function sprite.get_size(self) end
 ---@return number alpha
 function sprite.get_tint(self) end
 
+---Strength of the automatic normal derived from this sprite's alpha. 0 is flat (no relief), 1 is full strength, up to 2 exaggerates. There is no normal map to author: the relief comes from the sprite's own alpha gradient (a `<path>.normal.png` beside the image wins where authored).
+---@param self Actor
+---@param v number strength, clamped to 0..2
+function sprite.set_normal_strength(self, v) end
+
+---This sprite's automatic-normal strength (the Inspector's Auto Normal checkbox reads as strength > 0).
+---@param self Actor
+---@return number strength, 0..2
+function sprite.get_normal_strength(self) end
+
 ---Loads an image, packs it into the shared atlas, and sets the sprite's texture slot and UV. If an image named `<path>.normal` exists beside it (hero.png -> hero.normal.png) it is packed as the atlas page's normal map, giving every sprite drawn from that page relief and, with lighting.specular on, a highlight. The path is relative to the project root. It is a LOAD-TIME call: it reads a file and packs pixels, so it does not belong in a frame loop.
 ---@param self Actor
 ---@param path string the image path, relative to the project root
@@ -1038,6 +1048,45 @@ function material.get_params(self) end
 ---@param self Actor
 ---@return number shader index
 function material.get_shader(self) end
+
+---Binds a .ember Material resource slot to this actor. 0 is the stock sprite look; an unknown slot falls back to stock rather than failing to render.
+---@param self Actor
+---@param slot integer material slot from the shader registry (0 = stock)
+function material.set_material(self, slot) end
+
+---The .ember material slot bound to this actor, 0 (stock) when it carries no material component.
+---@param self Actor
+---@return number material slot
+function material.get_material(self) end
+
+---Writes one named param on this actor's .ember material instance, clamped to the shader schema range. False when the actor has no material slot or the param is unknown.
+---@param self Actor
+---@param name string param name from the shader schema
+---@param value number scalar value
+---@return boolean whether the param was written
+function material.set_param(self, name, value) end
+
+---The vec4 form of material.set_param, for colour and vector params.
+---@param self Actor
+---@param name string param name from the shader schema
+---@param x number component 0
+---@param y number component 1
+---@param z number component 2
+---@param w number component 3
+---@return boolean whether the param was written
+function material.set_param4(self, name, x, y, z, w) end
+
+
+-- ── data ──
+---Loads a .ember Data resource (animal stats, missions, item tables) as a nested Lua table, cached after first load. Nil when the file is missing or invalid. The result also carries uid, type and version fields. Call at setup, not per frame.
+---@param path string resource path, e.g. "data/animals/fox.ember" (res:// prefix optional)
+---@return table the resource fields as a table, or nil
+function data.get(path) end
+
+---True when a .ember resource exists at path and parses. Missing and broken both read false; data.get distinguishes them only by nil.
+---@param path string resource path, e.g. "data/missions/first_steps.ember"
+---@return boolean whether the resource loads
+function data.has(path) end
 
 
 -- ── occluder ──
@@ -2141,6 +2190,102 @@ function noise.fbm_tuned(x, y, octaves, basis, lacunarity, gain, seed) end
 ---@param v number noise sample
 ---@return number value in [0, 1]
 function noise.range01(v) end
+
+
+-- ── tree ──
+---Creates an empty animation tree (Blend1D root, no points) and returns its id. 0 means no registry is wired.
+---@return number 
+function tree.create() end
+
+---Sets the tree root to Blend1D driven by float parameter param (see tree.set_param).
+---@param id integer
+---@param param string
+---@return boolean 
+function tree.blend1d(id, param) end
+
+---Adds (or replaces) a root Blend1D point: at parameter value the tree is fully on clip. Points stay sorted; between neighbours the two clips crossfade.
+---@param id integer
+---@param value number
+---@param clip integer
+---@return boolean 
+function tree.add_point(id, value, clip) end
+
+---Sets the tree root to a state machine (states added with tree.add_state).
+---@param id integer
+---@return boolean 
+function tree.states(id) end
+
+---Adds a state playing clip and returns its state id (0 on failure). The first state added becomes the initial state.
+---@param id integer
+---@param name string
+---@param clip integer
+---@return number 
+function tree.add_state(id, name, clip) end
+
+---Makes a state drive its own Blend1D (points via tree.add_state_point) instead of its single clip.
+---@param id integer
+---@param state integer
+---@param param string
+---@return boolean 
+function tree.set_state_blend(id, state, param) end
+
+---Adds (or replaces) a Blend1D point inside a blend state.
+---@param id integer
+---@param state integer
+---@param value number
+---@param clip integer
+---@return boolean 
+function tree.add_state_point(id, state, value, clip) end
+
+---Adds a transition fired by tree.fire(id, event). The event named finished fires automatically when the from-state clip ends (oneshot fallbacks).
+---@param id integer
+---@param from integer
+---@param event string
+---@param to integer
+---@return boolean 
+function tree.add_transition(id, from, event, to) end
+
+---Chooses the state entered first.
+---@param id integer
+---@param state integer
+---@return boolean 
+function tree.set_initial(id, state) end
+
+---Writes a tree float parameter (Blend1D position). Safe to call every frame in update: it is one store.
+---@param id integer
+---@param name string
+---@param value number
+---@return boolean 
+function tree.set_param(id, name, value) end
+
+---Reads a tree float parameter (0 when never set).
+---@param id integer
+---@param name string
+---@return number 
+function tree.get_param(id, name) end
+
+---Queues a transition event; it is consumed at the next animation step, so firing from a callback cannot re-enter the tree.
+---@param id integer
+---@param event string
+---@return boolean 
+function tree.fire(id, event) end
+
+---Binds the tree to this actor (adding AnimationPlayer when absent). The tree then drives the player every fixed step.
+---@param self Actor
+---@param id integer
+---@return boolean 
+function tree.attach(self, id) end
+
+---The active state name, or an empty string for Blend1D roots.
+---@param id integer
+---@return string 
+function tree.current(id) end
+
+---True when the active state has this name.
+---@param id integer
+---@param name string
+---@return boolean 
+function tree.is_state(id, name) end
 
 
 -- ── world ──

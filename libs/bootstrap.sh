@@ -227,6 +227,19 @@ if [ ! -f "$LIBS/rmlui/install/lib/librmlui_lua.a" ]; then
 fi
 echo "rmlui: $(ls "$LIBS/rmlui/install/lib" 2>/dev/null | tr '\n' ' ')"
 
+# SwiftShader (software Vulkan) is not in Dawn's fetch script list: pull the
+# DEPS-pinned commit shallowly when missing, so DAWN_ENABLE_SWIFTSHADER has
+# sources to build and laptops without a GPU still get a Dawn adapter.
+SWIFT_REV="1e80438d2b93ef36a7c05f8d2b81233bac0e3d16"  # DEPS: third_party/swiftshader
+if [ ! -f "$LIBS/dawn/third_party/swiftshader/CMakeLists.txt" ]; then
+  echo "==> Fetching SwiftShader sources ($SWIFT_REV)"
+  rm -rf "$LIBS/dawn/third_party/swiftshader"
+  git init -q "$LIBS/dawn/third_party/swiftshader"
+  git -C "$LIBS/dawn/third_party/swiftshader" fetch --depth 1 \
+    https://swiftshader.googlesource.com/SwiftShader "$SWIFT_REV"
+  git -C "$LIBS/dawn/third_party/swiftshader" checkout -q FETCH_HEAD
+fi
+
 echo "==> Configuring Dawn (dependency fetch included)"
 cmake -S "$LIBS/dawn" -B "$LIBS/dawn/build" -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
@@ -238,6 +251,7 @@ cmake -S "$LIBS/dawn" -B "$LIBS/dawn/build" -G Ninja \
   -DDAWN_ENABLE_DESKTOP_GL=OFF \
   -DDAWN_ENABLE_OPENGLES=OFF \
   -DDAWN_ENABLE_VULKAN=ON \
+  -DDAWN_ENABLE_SWIFTSHADER=ON \
   -DDAWN_ENABLE_NULL=ON \
   -DDAWN_USE_X11=ON \
   -DCMAKE_INSTALL_PREFIX="$LIBS/dawn/install"

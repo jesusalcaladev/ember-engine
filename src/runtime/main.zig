@@ -9,6 +9,7 @@
 //! Usage:
 //!   ember [--frames N] [--headless] [--vsync on|off] [--smaa on|off]
 //!         [--max-fps N] [--sprites N] [--warmup N] [--sort none|layer|ftb|btf]
+//!         [--report-json PATH]   (machine report for the ember-profile CI gate)
 
 const std = @import("std");
 const engine = @import("engine");
@@ -272,187 +273,25 @@ const max_script_watchers = 8;
 /// and the reload sink must hand images to one atlas, not two.
 const atlas_side: u32 = 2048;
 
-/// M14: the default UI font, loaded at boot when present. It is the vendored
-/// test typeface (`libs/fonts.commit` pins it); a project that wants its own
-/// default calls `ui.font_load` and `ui.set_font`. A missing file is NOT an
-/// error — a UI with no glyphs is still a UI, and the log says so.
-const default_font_path = "libs/fonts/Inter-Regular.ttf";
-/// Pixel height the default font rasterizes at. 20 reads comfortably at 720p
-/// and matches every UI test in the render suite.
-const default_font_px: f32 = 20;
-
-/// M14: the runtime's owner for the game UI — the font cache and the frame's
-/// resolved `ui_system.State`.
-///
-/// One owner serves both vtables that need UI state: `ui_draw.FontSource`
-/// (which font a widget's id resolves to) and `script.context.UiHooks`
-/// (`measure`/`font_load` and the hover/press queries). They must see the SAME
-/// cache and the SAME frame, so they point at one `UiRuntime`. It is
-/// module-scope so its hook functions can name its type; the runtime builds
-/// exactly one instance.
-const UiRuntime = struct {
-    allocator: std.mem.Allocator,
-    /// Kept so a font loaded later can attach its own glyph atlas. By value
-    /// because `Renderer` is a vtable-plus-pointer handle, like `Context.renderer`.
-    renderer: render.Renderer,
-    entries: [max_fonts]?Entry = @as([max_fonts]?Entry, @splat(null)),
-    /// Number of id slots in use. Id 0 is RESERVED for the default font even
-    /// when it failed to load, so `ui.font_load` ids never collide with "the
-    /// default".
-    count: usize = 0,
-    /// The frame's resolved widgets, hover and press state. Written by
-    /// `ui_system.update`, read by `ui_draw` and the query hooks.
-    state: ecs.ui_system.State = .{},
-
-    /// 16 faces/sizes is more than a HUD needs and keeps the table tiny.
-    const max_fonts = 16;
-    /// Longest path remembered for `ui.font_load` de-duplication.
-    const max_path = 192;
-    /// Each font's glyph page. 1024² RGBA8 is 4 MB; the sprite atlas is 2048².
-    const font_atlas_side = 1024;
-
-    const Entry = struct {
-        handle: *render.font.Font,
-        pixel_height: f32,
-        path_len: u16 = 0,
-        path: [max_path]u8 = @as([max_path]u8, @splat(0)),
-
-        fn sameRequest(self: *const Entry, path: []const u8, px: f32) bool {
-            if (self.pixel_height != px) return false;
-            const n = @min(path.len, max_path);
-            if (self.path_len != n) return false;
-            return std.mem.eql(u8, self.path[0..n], path[0..n]);
-        }
-    };
-
-    fn init(allocator: std.mem.Allocator, renderer: render.Renderer) UiRuntime {
-        return .{ .allocator = allocator, .renderer = renderer };
-    }
-
-    fn deinit(self: *UiRuntime) void {
-        for (self.entries[0..self.count]) |e| {
-            const entry = e orelse continue;
-            entry.handle.deinit();
-            self.allocator.destroy(entry.handle);
-        }
-        self.count = 0;
-    }
-
-    /// The `Font` for a widget's `font` id, or null. Ids are their index in
-    /// `entries`, so 0 is the default font when it loaded and null when it did
-    /// not (drawing then falls back to nothing rather than to garbage).
-    fn fontFor(self: *UiRuntime, id: u32) ?*render.font.Font {
-        if (id >= self.count) return null;
-        const entry = self.entries[id] orelse return null;
-        return entry.handle;
-    }
-
-    /// Builds a `Font` from `bytes`, attaches its glyph atlas, and stores it.
-    /// Returns the new id (its index) or null when the table is full or the
-    /// bytes are not a font.
-    fn add(self: *UiRuntime, path: []const u8, bytes: []const u8, px: f32) ?u32 {
-        if (self.count >= max_fonts) return null;
-        const handle = self.allocator.create(render.font.Font) catch return null;
-        handle.* = render.font.Font.init(self.allocator, bytes, px) catch {
-            self.allocator.destroy(handle);
-            return null;
-        };
-        // A headless backend has no atlas; `attachAtlas` declines and the font
-        // keeps its CPU metrics, so `measure` still works and drawing does not.
-        handle.attachAtlas(self.renderer, font_atlas_side) catch {};
-
-        const idx = self.count;
-        var entry = Entry{ .handle = handle, .pixel_height = px };
-        const n = @min(path.len, max_path);
-        @memcpy(entry.path[0..n], path[0..n]);
-        entry.path_len = @intCast(n);
-        self.entries[idx] = entry;
-        self.count += 1;
-        return @intCast(idx);
-    }
-
-    /// Reads a `.ttf` and adds it, or returns an existing id for the same
-    /// (path, pixel_height). Reads a file, so this is a load-time call, not a
-    /// per-frame one.
-    fn fontLoad(self: *UiRuntime, path: []const u8, px: f32) ?u32 {
-        if (px <= 0 or path.len == 0) return null;
-        for (self.entries[0..self.count], 0..) |e, i| {
-            const entry = e orelse continue;
-            if (entry.sameRequest(path, px)) return @intCast(i);
-        }
-        const bytes = readFileAlloc(self.allocator, path) catch return null;
-        defer self.allocator.free(bytes);
-        return self.add(path, bytes, px);
-    }
-
-    /// The engine default: `path` at `px`, if it exists. Id 0 either way, so a
-    /// widget's default `font = 0` stays meaningful and `ui.font_load` hands out
-    /// ids from 1.
-    fn loadDefault(self: *UiRuntime, path: []const u8, px: f32) void {
-        const bytes = readFileAlloc(self.allocator, path) catch |err| {
-            log.info("no default UI font ({s} at '{s}'); ui.font_load can still add one", .{ @errorName(err), path });
-            self.count = @max(self.count, 1);
-            return;
-        };
-        defer self.allocator.free(bytes);
-        if (self.add(path, bytes, px) == null) {
-            log.warn("default UI font '{s}' could not be built", .{path});
-            self.count = @max(self.count, 1);
-        }
-    }
-
-    // ── The `UiHooks` function pointers (see `script.context.UiHooks`) ────────
-
-    fn hookMeasure(ctx: ?*anyopaque, font_id: u32, text: []const u8, out: *[2]f32) bool {
-        const self: *UiRuntime = @ptrCast(@alignCast(ctx.?));
-        const font = self.fontFor(font_id) orelse return false;
-        out[0] = font.measure(text);
-        out[1] = font.lineHeight();
-        return true;
-    }
-
-    fn hookFontLoad(ctx: ?*anyopaque, path: []const u8, px: f32) u32 {
-        const self: *UiRuntime = @ptrCast(@alignCast(ctx.?));
-        return self.fontLoad(path, px) orelse 0;
-    }
-
-    fn hookHovered(ctx: ?*anyopaque, entity_bits: u64) bool {
-        const self: *UiRuntime = @ptrCast(@alignCast(ctx.?));
-        const hot = self.state.hot orelse return false;
-        return hot.bits() == entity_bits;
-    }
-
-    fn hookPressed(ctx: ?*anyopaque, entity_bits: u64) bool {
-        const self: *UiRuntime = @ptrCast(@alignCast(ctx.?));
-        const active = self.state.active orelse return false;
-        return active.bits() == entity_bits;
-    }
-
-    /// The `ui_draw.FontSource` that resolves a widget's font id against this
-    /// cache.
-    fn fontSource(self: *UiRuntime) render.ui_draw.FontSource {
-        return .{
-            .ctx = self,
-            .get = struct {
-                fn get(ctx: ?*anyopaque, id: u32) ?*render.font.Font {
-                    const runtime: *UiRuntime = @ptrCast(@alignCast(ctx.?));
-                    return runtime.fontFor(id);
-                }
-            }.get,
-        };
-    }
-};
-
 /// Reads a whole file, with the 8 MiB limit the font tests use: a `.ttf` bigger
 /// than that is not a font anyone wants rasterized at runtime.
 fn readFileAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
     return readAssetAlloc(allocator, path, 8 << 20);
 }
 
+/// Materials loader reader: the pak-aware asset path, failures as null.
+fn readMaterialFile(_: ?*anyopaque, allocator: std.mem.Allocator, path: []const u8) ?[]u8 {
+    return readAssetAlloc(allocator, path, 8 << 20) catch null;
+}
+
 const Args = struct {
     frames: u64 = 0, // 0 = infinite
     /// Debug: write one rendered frame as a PPM. Used by UI smoke tests.
     capture: []const u8 = "",
+    /// Write the machine-readable perf report (report.json) at exit; the
+    /// ember-profile CI gate reads it. Empty = no file. Without this flag
+    /// the profiler counters are only printed, never serialized.
+    report_json: []const u8 = "",
     /// Debug: synthesize one press/release on the HUD button at frame 2.
     ui_click: bool = false,
     /// Debug: arm a source-line breakpoint in the sample HUD and print the hit.
@@ -501,6 +340,8 @@ fn parseArgs(init: std.process.Init.Minimal) Args {
             args.ui_click = true;
         } else if (std.mem.eql(u8, arg, "--capture")) {
             if (it.next()) |v| args.capture = v;
+        } else if (std.mem.eql(u8, arg, "--report-json")) {
+            if (it.next()) |v| args.report_json = v;
         } else if (std.mem.eql(u8, arg, "--frames")) {
             if (it.next()) |n| args.frames = std.fmt.parseInt(u64, n, 10) catch 0;
         } else if (std.mem.eql(u8, arg, "--headless")) {
@@ -538,6 +379,26 @@ fn parseArgs(init: std.process.Init.Minimal) Args {
         }
     }
     return args;
+}
+
+/// Process RSS from /proc/self/status (Linux; 0 elsewhere or on failure).
+/// The runtime runs no sampler thread, so the §5 RSS budget row would
+/// otherwise read a permanent 0 in the JSON report.
+fn readRssBytes() u64 {
+    var buf: [4096]u8 = undefined;
+    const n = core.json.readWholeFile("/proc/self/status", &buf) orelse return 0;
+    const text = buf[0..n];
+    const idx = std.mem.indexOf(u8, text, "VmRSS:") orelse return 0;
+    var rest = text[idx + "VmRSS:".len ..];
+    while (rest.len > 0 and (rest[0] == ' ' or rest[0] == '\t')) rest = rest[1..];
+    var kb: u64 = 0;
+    var seen = false;
+    for (rest) |c| {
+        if (c < '0' or c > '9') break;
+        seen = true;
+        kb = kb * 10 + @as(u64, c - '0');
+    }
+    return if (seen) kb * 1024 else 0;
 }
 
 fn parseSort(v: []const u8) batcher_mod.SortMode {
@@ -1673,7 +1534,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (!args.headless) {
         try platform.init();
         errdefer platform.deinit();
-        window = try platform.Window.create(.{});
+        window = try platform.Window.create(.{ .gl_context = true });
         has_window = true;
         platform.setUserPointer(window.handle, &window);
     }
@@ -1749,6 +1610,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const script_alloc = std.heap.c_allocator;
     try behaviors.initWithHook(script_alloc, &world, &input_state, null, rmluiVmHook);
     defer behaviors.deinit();
+    // Gameplay data (F8): .ember Data resources for `data.get`, filesystem
+    // loader in dev (a .pak-backed loader swaps in through the same fn).
+    var data_registry = script.data.Registry.init(boot_alloc, script.data.fsLoad, null);
+    defer data_registry.deinit();
+    script.data.install(&data_registry);
+    defer script.data.install(null);
     // RmlLua was attached to this VM before sandboxing; shutdown runs before
     // `behaviors.deinit()` closes the shared lua_State.
     defer ember_rmlui_shutdown();
@@ -1808,22 +1675,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var game_time = core.loop.GameTime.init(fixed_dt);
     behaviors.ctx.time = &game_time;
 
-    // ── M14: the game UI. The runtime owns one `UiRuntime` — the font cache and
-    // the frame's resolved widget/hover/press state — and publishes it to Lua
-    // through `Context.ui`. The default font is loaded here (outside the frame
-    // guard: `ui.font_load` is a load-time call by contract), so text works with
-    // no project setup at all.
-    var ui_runtime = UiRuntime.init(boot_alloc, renderer);
-    defer ui_runtime.deinit();
-    ui_runtime.loadDefault(default_font_path, default_font_px);
-    var ui_hooks = script.context.UiHooks{
-        .ctx = &ui_runtime,
-        .measure = UiRuntime.hookMeasure,
-        .font_load = UiRuntime.hookFontLoad,
-        .hovered = UiRuntime.hookHovered,
-        .pressed = UiRuntime.hookPressed,
-    };
-    behaviors.ctx.ui = &ui_hooks;
 
     // A script that drives the actor's transform: this is the M3 acceptance
     // path (Lua -> binding -> ECS), attached to the first sprite so the grid
@@ -1899,6 +1750,19 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     // ── M2: render2d system (ECS → GPU instances)
     var r2d = render2d.Renderer2D.init(boot_alloc);
+    // F2: user materials from `materials/` — pipelines registered before the
+    // first frame; the emitter pays the material lookup only when at least
+    // one registered.
+    var material_registry = render.shader_registry.Registry.init(boot_alloc);
+    defer material_registry.deinit();
+    var material_instances: [64]render.shader_registry.MaterialInstance = @splat(.{});
+    var material_schemas: [64]?*render.shader_registry.Schema = @splat(null);
+    const materials_registered = render.materials.loadMaterialsDir(boot_alloc, &renderer, &material_registry, &material_instances, &material_schemas, "materials", readMaterialFile, null);
+    var material_host = render.materials.Host{ .instances = &material_instances, .schemas = &material_schemas, .renderer = &renderer };
+    if (materials_registered > 0) {
+        r2d.materials_enabled = true;
+        script.material_hooks.hooks = .{ .set_param = render.materials.setParamHook, .ctx = &material_host };
+    }
 
     // ── M7: lighting. Owns the mask, the shadow channels and the GI pyramid.
     //
@@ -2229,6 +2093,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // script context a pointer to it — without this line the binding silently
     // returned nothing for every actor.
     behaviors.ctx.animations = &anim_system;
+    // F9: animation trees drive players (tree.* bindings + evaluation).
+    var anim_trees = ecs.animation_tree.Registry.init(boot_alloc);
+    defer anim_trees.deinit();
+    anim_system.trees = &anim_trees;
+    behaviors.ctx.anim_trees = &anim_trees;
 
     // ── M13: clips are ASSETS ───────────────────────────────────────────────
     // Two halves of the same promise, both wired at boot:
@@ -2500,12 +2369,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
         log.warn("could not reserve the 'scene_faded' signal: {s}", .{@errorName(err)});
     };
 
-    // M14: the UI button signal, interned for the same reason: the button fires
-    // it from inside the frame, where `emit` must never allocate.
-    world.signals.preintern(ecs.ui_system.pressed_signal) catch |err| {
-        log.warn("could not reserve the '{s}' signal: {s}", .{ ecs.ui_system.pressed_signal, @errorName(err) });
-    };
-
     const AudioSignals = struct {
         world: *ecs.World,
         behaviors: *script.Behaviors,
@@ -2580,25 +2443,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var camera_view: ?ecs.camera.View = null;
     // Optional 3D-ready driver. Allocated at boot, stepped inside the frame,
     // and deallocated with the runtime — no frame-loop allocation.
-
-    // ── M14: the UI button → Lua signal sink.
-    // A completed click reaches Lua as `on_signal("ui_pressed", { id, entity })`
-    // through this erased callback, for the same reason the timer bridge exists:
-    // the ECS must not import the script layer. The typed bus still carries the
-    // event for Zig listeners (inside `ui_system`), so both see one press.
-    const ui_press_sink = ecs.ui_system.PressSink{
-        .ctx = &behaviors,
-        .fire = struct {
-            fn fire(ctx: ?*anyopaque, id: u32, entity: u64) void {
-                const b: *script.Behaviors = @ptrCast(@alignCast(ctx.?));
-                const fields = [_]script.Behaviors.PayloadField{
-                    .{ .name = "id", .value = .{ .integer = @intCast(id) } },
-                    .{ .name = "entity", .value = .{ .integer = @bitCast(entity) } },
-                };
-                b.dispatchSignalPayload(ecs.ui_system.pressed_signal, &fields);
-            }
-        }.fire,
-    };
 
     while (true) {
         // ── Frame limiter (Godot-style). Runs BEFORE the frame so the pacing
@@ -2781,6 +2625,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         var z = prof.zone("frame_total");
         tracker.beginFrame(); // from here on: no allocations outside the arena
         frame_arena.beginFrame();
+        world.lockAllocs(); // ECS growth/query-cache rebuilds defer to unlockAllocs
 
         // Input
         var z_input = prof.zone("input");
@@ -3063,28 +2908,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
         // The framebuffer the canvas maps onto is the OFFSCREEN TARGET
         // (`view_w`/`view_h`), not the window: the UI lives inside the game's
         // own render, and the editor composites that later (plan §9.6).
-        const ui_pointer: ecs.ui_system.PointerState = if (has_window) .{
-            .x = window.input.mouse.x,
-            .y = window.input.mouse.y,
-            .down = window.input.mouse.down(0),
-            .pressed = window.input.mouse.justPressed(0),
-            .inside = window.input.mouse.inside,
-        } else .{ .inside = false };
-        ecs.ui_system.update(
-            &ui_runtime.state,
-            &world,
-            .{ .x = @floatFromInt(view_w), .y = @floatFromInt(view_h) },
-            ui_pointer,
-            ui_press_sink,
-        );
         // Publish the capture flag BEFORE the next `behaviors.update` so a
         // world script asking `input.pointer_over_ui()` this frame sees the
-        // widget the pointer was over in the frame just laid out.
-        input_state.setPointerOverUi(rml_pointer_over or ui_runtime.state.pointer_over_ui);
-        _ = render.ui_draw.emit(&r2d, &world, &ui_runtime.state, .{
-            .view = camera_view,
-            .fonts = UiRuntime.fontSource(&ui_runtime),
-        });
+        // RmlUI pointer state just laid out.
+        input_state.setPointerOverUi(rml_pointer_over);
         z_batch.end();
 
         // ── M9: advance the scene transition, then fold it into the
@@ -3191,6 +3018,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
         frame_arena.endFrame();
         tracker.endFrame(); // end of the forbidden zone
+        world.unlockAllocs(); // deferred query-cache work lands here, outside the guard
         // Feed the §3.1 tally into the budget counters before the
         // report reads them (release builds count instead of panicking).
         prof.noteFrameAllocs(tracker.frame_allocs, tracker.frame_alloc_bytes);
@@ -3310,6 +3138,31 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
     }
     prof.report("== PERF (frames) ==");
+    // Exit-only layer accounting (spec §5): the Lua heap by design lives
+    // outside the tracker, and RSS is the backstop for the C/C++ heaps.
+    prof.counters.lua_heap_live_bytes = @intCast(behaviors.vm.heapLiveBytes());
+    prof.counters.lua_heap_peak_bytes = @intCast(behaviors.vm.heapPeakBytes());
+    prof.counters.rss_bytes = readRssBytes();
+    if (args.report_json.len > 0) {
+        var path_buf: [512]u8 = undefined;
+        if (args.report_json.len >= path_buf.len) {
+            log.err("report: --report-json path too long ({d} bytes)", .{args.report_json.len});
+            std.process.exit(1);
+        }
+        @memcpy(path_buf[0..args.report_json.len], args.report_json);
+        path_buf[args.report_json.len] = 0;
+        var w = core.json.Writer.create(path_buf[0 .. args.report_json.len : 0]) catch {
+            log.err("report: cannot create {s}", .{args.report_json});
+            std.process.exit(1);
+        };
+        defer w.deinit();
+        core.report.writeJson(&w, &prof, &prof.counters, .{
+            .warmup_frames = args.warmup,
+            .backend = if (args.headless) "null" else "dawn",
+            .vsync = args.vsync,
+        });
+        log.info("report: wrote {s}", .{args.report_json});
+    }
     core.log.info("mem: frame arena high-water: {d} bytes", .{frame_arena.high_water});
     core.log.info("allocs boot: {d} frees: {d} peak: {d} bytes", .{
         tracker.count_allocs, tracker.count_frees, tracker.peak_live_bytes,

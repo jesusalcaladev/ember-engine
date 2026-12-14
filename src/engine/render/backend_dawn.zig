@@ -83,6 +83,61 @@ fn adapterCallback(
     }
 }
 
+/// Synchronous adapter request (WaitAny pattern, boot is single-threaded).
+/// `force_fallback` asks Dawn for its software adapter (SwiftShader when
+/// built via DAWN_ENABLE_SWIFTSHADER) — the no-GPU path Godot pobres across.
+fn requestAdapterSync(instance: wgpu.WGPUInstance, surface: wgpu.WGPUSurface, force_fallback: bool) ?wgpu.WGPUAdapter {
+    var ctx = AdapterCtx{};
+    const future = wgpu.wgpuInstanceRequestAdapter(instance, &.{
+        .compatibleSurface = surface,
+        .forceFallbackAdapter = if (force_fallback) @as(wgpu.Bool, 1) else @as(wgpu.Bool, 0),
+    }, .{
+        .mode = wgpu.CallbackMode_WaitAnyOnly,
+        .callback = adapterCallback,
+        .userdata1 = &ctx,
+    });
+    var wait = [_]wgpu.FutureWaitInfo{.{ .future = future }};
+    const status = wgpu.wgpuInstanceWaitAny(instance, 1, &wait, 5 * std.time.ns_per_s);
+    if (status != wgpu.WaitStatus_Success) return null;
+    return ctx.adapter;
+}
+
+/// Points Vulkan at the bundled SwiftShader ICD when one is present next to
+/// the build tree, unless the user already chose an ICD. Must run before
+/// the first instance/adapter enumeration (loader reads the env once).
+extern fn setenv(name: [*:0]const u8, value: [*:0]const u8) c_int;
+
+fn envVarZ(key: [*:0]const u8) ?[]const u8 {
+    const raw = std.c.getenv(key) orelse return null;
+    return std.mem.span(raw);
+}
+
+fn discoverSwiftShaderIcd() void {
+    if (envVarZ("VK_ICD_FILENAMES") != null) return;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const candidates = [_][]const u8{
+        "libs/dawn/install/share/vulkan/icd.d/vk_swiftshader_icd.json",
+        "libs/dawn/build/vk_swiftshader_icd.json",
+        // Where the in-tree SwiftShader build actually lands its ICD.
+        "libs/dawn/build/Linux/vk_swiftshader_icd.json",
+    };
+    for (candidates) |cand| {
+        const f = std.Io.Dir.cwd().openFile(io, cand, .{}) catch continue;
+        f.close(io);
+        var key_buf: [256:0]u8 = @splat(0);
+        if (cand.len >= key_buf.len) {
+            log.warn("swiftshader ICD path too long: {s}", .{cand});
+            return;
+        }
+        @memcpy(key_buf[0..cand.len], cand);
+        key_buf[cand.len] = 0;
+        const rc = setenv("VK_ICD_FILENAMES", &key_buf);
+        if (rc != 0) log.warn("could not set VK_ICD_FILENAMES for swiftshader discovery", .{});
+        log.info("swiftshader ICD found at {s} (software rendering available)", .{cand});
+        return;
+    }
+}
+
 /// Context for the requestDevice callback (boot, single-threaded).
 const DeviceCtx = struct {
     device: ?wgpu.WGPUDevice = null,
@@ -434,6 +489,27 @@ pub const Backend = struct {
     /// atlas turns N alternating runs into at most 256 draws without a
     /// comparison sort or a per-frame allocation.
     sort_scratch: []render.SpriteInstance = &.{},
+    // ── F2: user materials (ember_shader_abi_v1) ────────────────────────────
+    /// Group-1 layout (params uniform + tex1 + sampler) and the two-group
+    /// pipeline layout user pipelines are built against. Stock pipelines
+    /// keep the one-group `sprite_layout` — the layouts differ, which is
+    /// what lets one pass mix stock and user draws.
+    material_bgl: wgpu.WGPUBindGroupLayout,
+    material_layout: wgpu.WGPUPipelineLayout,
+    /// Per-slot pipelines (index 0 unused = stock). Created at register
+    /// time (load), never inside a frame (spec §3.6).
+    material_pipelines: [64]?wgpu.WGPURenderPipeline = @splat(null),
+    material_uniforms: [64]?wgpu.WGPUBuffer = @splat(null),
+    material_bind_groups: [64]?wgpu.WGPUBindGroup = @splat(null),
+    material_textures: [64]?wgpu.WGPUTexture = @splat(null),
+    material_views: [64]?wgpu.WGPUTextureView = @splat(null),
+    /// Surface format the pipelines target, kept for register-time creation.
+    surface_format: c_uint,
+    /// The sprite vertex layout, kept so user pipelines share it exactly.
+    sprite_attrs: [9]wgpu.VertexAttribute,
+    sort_scratch2: []render.SpriteInstance = &.{},
+    sort_mats: []u8 = &.{},
+    sort_mats2: []u8 = &.{},
     // ── 3D-ready mesh pipeline (WGSL) ─────────────────────────────────────
 
     sampler: wgpu.WGPUSampler,
@@ -589,6 +665,9 @@ pub const Backend = struct {
         .setClearColor = setClearColor,
         .endScene = endScene,
         .drawSprites = drawSprites,
+        .registerMaterial = registerMaterial,
+        .setMaterialParams = setMaterialParams,
+        .setMaterialTexture = setMaterialTexture,
         .gpuParticlesSimulate = gpuParticlesSimulate,
         .gpuParticlesDraw = gpuParticlesDraw,
         .drawLights = drawLights,
@@ -711,6 +790,7 @@ pub const Backend = struct {
         options: Options,
     ) !*Backend {
         initProcTable();
+        discoverSwiftShaderIcd();
 
         // TimedWaitAny enables wgpuInstanceWaitAny(timeoutNS > 0), which the
         // synchronous boot below relies on.
@@ -745,21 +825,36 @@ pub const Backend = struct {
         }
         const surface = wgpu.wgpuInstanceCreateSurface(instance, &surf_desc) orelse return error.SurfaceCreationFailed;
 
-        // Adapter: async request + WaitAny (boot is single-threaded).
-        var adapter_ctx = AdapterCtx{};
-        const adapter_future = wgpu.wgpuInstanceRequestAdapter(instance, &.{
-            .compatibleSurface = surface,
-        }, .{
-            .mode = wgpu.CallbackMode_WaitAnyOnly,
-            .callback = adapterCallback,
-            .userdata1 = &adapter_ctx,
-        });
-        var adapter_wait = [_]wgpu.FutureWaitInfo{.{ .future = adapter_future }};
-        const adapter_status = wgpu.wgpuInstanceWaitAny(instance, 1, &adapter_wait, 5 * std.time.ns_per_s);
-        if (adapter_status != wgpu.WaitStatus_Success or adapter_ctx.adapter == null) {
+        // Adapter chain (F9 no-GPU support): EMBER_GPU=software forces the
+        // fallback adapter (SwiftShader); otherwise hardware first, and a
+        // null answer retries with the fallback instead of dying — the
+        // adapter a weak laptop reports is often integrated-only, and
+        // SwiftShader is the floor Godot-class engines render on.
+        const force_software = blk: {
+            const v = envVarZ("EMBER_GPU") orelse break :blk false;
+            break :blk std.mem.eql(u8, v, "software");
+        };
+        var adapter_opt = requestAdapterSync(instance, surface, force_software);
+        if (adapter_opt == null and !force_software) {
+            log.warn("no hardware GPU adapter; retrying with the software (SwiftShader) fallback", .{});
+            adapter_opt = requestAdapterSync(instance, surface, true);
+        }
+        if (adapter_opt == null) {
             return error.AdapterRequestFailed;
         }
-        const adapter = adapter_ctx.adapter.?;
+        {
+            var info = wgpu.AdapterInfo{};
+            wgpu.wgpuAdapterGetInfo(adapter_opt.?, &info);
+            const name_len = std.mem.indexOfScalar(u8, &info.name, 0) orelse info.name.len;
+            log.info("gpu adapter: {s} (vendor 0x{x:0>4} device 0x{x:0>4} type {d} backend {d})", .{
+                info.name[0..name_len],
+                info.vendorID,
+                info.deviceID,
+                info.adapterType,
+                info.backendType,
+            });
+        }
+        const adapter = adapter_opt.?;
 
         // Device: same async request + WaitAny pattern. The TimestampQuery
         // feature is requested only if the adapter has it (§4: mandatory in
@@ -970,6 +1065,12 @@ pub const Backend = struct {
         resources_created += 1;
         const sort_scratch = allocator.alloc(render.SpriteInstance, options.max_sprites) catch
             return error.OutOfMemory;
+        const sort_scratch2 = allocator.alloc(render.SpriteInstance, options.max_sprites) catch
+            return error.OutOfMemory;
+        const sort_mats = allocator.alloc(u8, options.max_sprites) catch
+            return error.OutOfMemory;
+        const sort_mats2 = allocator.alloc(u8, options.max_sprites) catch
+            return error.OutOfMemory;
 
         // Filtering sampler (atlas textures are RGBA8, filterable).
         const sampler = wgpu.wgpuDeviceCreateSampler(device, &.{
@@ -1022,6 +1123,53 @@ pub const Backend = struct {
             .{ .binding = 3, .textureView = white_normal_view },
         }, "sprite.white");
         resources_created += 1;
+
+        // ── F2: user-material group (binding 0 of the pipeline layout) ─────
+        // Created at boot for every slot: 63 uniform buffers + bind groups
+        // (white tex1 until a material binds its own). Nothing here may be
+        // created inside a frame (spec §3.6); register-time work swaps the
+        // pipeline and the tex1 bind group only.
+        const material_bgl = try createBindGroupLayout(device, &[_]wgpu.BindGroupLayoutEntry{
+            .{
+                .binding = 0,
+                .visibility = wgpu.ShaderStage_Fragment,
+                .buffer_type = wgpu.BufferBindingType_Uniform,
+                .buffer_minBindingSize = 64,
+            },
+            .{
+                .binding = 1,
+                .visibility = wgpu.ShaderStage_Fragment,
+                .buffer_type = 0,
+                .texture_sampleType = wgpu.TextureSampleType_Float,
+                .texture_viewDimension = wgpu.TextureViewDimension_2D,
+            },
+            .{
+                .binding = 2,
+                .visibility = wgpu.ShaderStage_Fragment,
+                .buffer_type = 0,
+                .sampler_type = wgpu.SamplerBindingType_Filtering,
+            },
+        }, "material.bgl");
+        resources_created += 1;
+        const material_layout = try createPipelineLayout(device, &.{ sprite_bgl, material_bgl }, "material.layout");
+        resources_created += 1;
+        var material_uniforms_arr: [64]?wgpu.WGPUBuffer = @splat(null);
+        var material_bind_groups_arr: [64]?wgpu.WGPUBindGroup = @splat(null);
+        for (1..64) |slot| {
+            const ubuf = wgpu.wgpuDeviceCreateBuffer(device, &.{
+                .label = wgpu.StringView.from("material.uniform"),
+                .usage = wgpu.BufferUsage_Uniform | wgpu.BufferUsage_CopyDst,
+                .size = 64,
+            }) orelse return error.BufferCreationFailed;
+            const bg = try createBindGroup(device, material_bgl, &[_]wgpu.BindGroupEntry{
+                .{ .binding = 0, .buffer = ubuf, .offset = 0, .size = 64 },
+                .{ .binding = 1, .textureView = white_view },
+                .{ .binding = 2, .sampler = @ptrCast(sampler) },
+            }, "material.bg");
+            material_uniforms_arr[slot] = ubuf;
+            material_bind_groups_arr[slot] = bg;
+            resources_created += 2;
+        }
 
         // ── M14R: RmlUI UI pass resources (boot-time only) ─────────────────
         const ui_shader = try createShader(device, ui_wgsl, "ui.wgsl");
@@ -2019,6 +2167,15 @@ pub const Backend = struct {
             .sprite_instance_buf = sprite_instance_buf,
             .sprite_instance_capacity = options.max_sprites,
             .sort_scratch = sort_scratch,
+            .material_bgl = material_bgl,
+            .material_layout = material_layout,
+            .material_uniforms = material_uniforms_arr,
+            .material_bind_groups = material_bind_groups_arr,
+            .surface_format = format,
+            .sprite_attrs = sprite_instance_attrs,
+            .sort_scratch2 = sort_scratch2,
+            .sort_mats = sort_mats,
+            .sort_mats2 = sort_mats2,
             .sampler = sampler,
             .white_tex = white_tex,
             .white_view = white_view,
@@ -3992,12 +4149,13 @@ fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopa
     /// camera uniform and draw 36 generated cube corners per instance. The
     /// layer/normal attachments are LOAD (the sprites already wrote them);
     /// a mesh writes the wildcard layer for the pixels it covers.
-    fn drawSprites(ptr: *anyopaque, instances: []const render.SpriteInstance, count: usize) void {
+    fn drawSprites(ptr: *anyopaque, instances: []const render.SpriteInstance, count: usize, materials: []const u8) void {
         const self: *Backend = @ptrCast(@alignCast(ptr));
         if (count == 0 or !self.scene_active) return;
         const o = self.scene_target orelse return;
 
         self.sprites_drawn += count;
+        const use_mats = materials.len >= count and count > 0;
 
         // Upload the instance slice once per frame (32 B per sprite: 50k
         // sprites = 1.6 MB, inside the spec §4 ceiling of 2 MB).
@@ -4028,10 +4186,32 @@ fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopa
                 c.* = offset;
                 offset += v;
             }
-            for (instances[group_start..group_end]) |inst| {
+            for (instances[group_start..group_end], group_start..) |inst, src_i| {
                 const at = slot_counts[inst.slot];
                 slot_counts[inst.slot] += 1;
                 self.sort_scratch[at] = inst;
+                if (use_mats) self.sort_mats[at] = materials[src_i];
+            }
+            if (use_mats) {
+                // Stable material counting sort inside the layer group, so
+                // painter order survives and material runs become draws.
+                var mat_counts: [64]u32 = @splat(0);
+                for (self.sort_mats[group_start..group_end]) |m| mat_counts[@min(m, 63)] += 1;
+                var moff: u32 = @intCast(group_start);
+                for (&mat_counts) |*c| {
+                    const v = c.*;
+                    c.* = moff;
+                    moff += v;
+                }
+                for (group_start..group_end) |src_i| {
+                    const m = @min(self.sort_mats[src_i], 63);
+                    const at = mat_counts[m];
+                    mat_counts[m] += 1;
+                    self.sort_scratch2[at] = self.sort_scratch[src_i];
+                    self.sort_mats2[at] = self.sort_mats[src_i];
+                }
+                @memcpy(self.sort_scratch[group_start..group_end], self.sort_scratch2[group_start..group_end]);
+                @memcpy(self.sort_mats[group_start..group_end], self.sort_mats2[group_start..group_end]);
             }
             group_start = group_end;
         }
@@ -4091,19 +4271,23 @@ fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopa
         // so this is a single linear scan).
         var i: u32 = 0;
         var current: ?u8 = null;
+        var current_mat: u8 = 0;
         var run_start: u32 = 0;
         while (i < count) : (i += 1) {
             const slot = ordered[i].slot;
+            const mat: u8 = if (use_mats) self.sort_mats[i] else 0;
             if (current == null) {
                 current = slot;
+                current_mat = mat;
                 run_start = i;
-            } else if (slot != current.?) {
-                self.emitInstancedDraw(pass, run_start, i - run_start, current.?);
+            } else if (slot != current.? or mat != current_mat) {
+                self.emitInstancedDraw(pass, run_start, i - run_start, current.?, current_mat);
                 run_start = i;
                 current = slot;
+                current_mat = mat;
             }
         }
-        if (current) |slot| self.emitInstancedDraw(pass, run_start, @as(u32, @intCast(count)) - run_start, slot);
+        if (current) |slot| self.emitInstancedDraw(pass, run_start, @as(u32, @intCast(count)) - run_start, slot, current_mat);
 
         wgpu.wgpuRenderPassEncoderEnd(pass);
         const cmd = wgpu.wgpuCommandEncoderFinish(encoder, null) orelse return;
@@ -4203,15 +4387,25 @@ fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopa
     }
 
     /// One instanced draw: 4 corners (triangle strip) x `n` instances.
-    fn emitInstancedDraw(self: *Backend, pass: wgpu.WGPURenderPassEncoder, first: u32, n: u32, slot: u8) void {
+    fn emitInstancedDraw(self: *Backend, pass: wgpu.WGPURenderPassEncoder, first: u32, n: u32, slot: u8, material: u8) void {
         if (n == 0) return;
         const atlas = if (slot < self.atlases.items.len) self.atlases.items[slot] else null;
         const bind_group = if (atlas) |a| a.bind_group else self.white_bind_group;
 
-        wgpu.wgpuRenderPassEncoderSetPipeline(pass, self.sprite_pipeline_textured);
+        // A registered user material swaps pipeline + group 1; anything
+        // unregistered (or slot 0) draws stock — the fallback is per-run,
+        // never a failed frame.
+        const user_pipeline = if (material >= 1 and material <= 63) self.material_pipelines[material] else null;
+        wgpu.wgpuRenderPassEncoderSetPipeline(pass, user_pipeline orelse self.sprite_pipeline_textured);
         self.stats_data.pipeline_changes += 1;
         wgpu.wgpuRenderPassEncoderSetBindGroup(pass, 0, bind_group, 0, null);
         self.stats_data.bind_group_changes += 1;
+        if (user_pipeline != null) {
+            if (self.material_bind_groups[material]) |mbg| {
+                wgpu.wgpuRenderPassEncoderSetBindGroup(pass, 1, mbg, 0, null);
+                self.stats_data.bind_group_changes += 1;
+            }
+        }
         wgpu.wgpuRenderPassEncoderSetVertexBuffer(
             pass,
             0,
@@ -4226,6 +4420,119 @@ fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopa
     }
 
     // ── M2: texture creation ───────────────────────────────────────────────
+
+    fn writeMaterialParams(self: *Backend, slot: usize, params: []const f32) void {
+        const buf = self.material_uniforms[slot] orelse return;
+        var block: [16]f32 = @splat(0);
+        for (params[0..@min(params.len, 16)], 0..) |v, i| block[i] = v;
+        wgpu.wgpuQueueWriteBuffer(self.queue, buf, 0, @ptrCast(&block), 64);
+    }
+
+    /// F2: builds the user pipeline for `slot` from assembled WGSL. The
+    /// targets and vertex layout are the stock sprite ones (the ABI
+    /// prelude guarantees the same three-attachment contract); only the
+    /// layout gains group 1. Load-time only — a pipeline created inside a
+    /// frame would break spec §3.6, and callers register at startup.
+    fn registerMaterial(ptr: *anyopaque, slot_u32: u32, assembled_wgsl: []const u8, params: []const f32) bool {
+        const self: *Backend = @ptrCast(@alignCast(ptr));
+        if (slot_u32 == 0 or slot_u32 > 63) return false;
+        const slot: usize = @intCast(slot_u32);
+        const module = createShader(self.device, assembled_wgsl, "user.material") catch return false;
+        var blend = wgpu.BlendState{
+            .color = .{ .operation = wgpu.BlendOperation_Add, .srcFactor = wgpu.BlendFactor_SrcAlpha, .dstFactor = wgpu.BlendFactor_OneMinusSrcAlpha },
+            .alpha = .{ .operation = wgpu.BlendOperation_Add, .srcFactor = wgpu.BlendFactor_One, .dstFactor = wgpu.BlendFactor_OneMinusSrcAlpha },
+        };
+        const targets = [_]wgpu.ColorTargetState{
+            .{ .format = self.surface_format, .blend = @ptrCast(&blend) },
+            .{ .format = wgpu.TextureFormat_R8Unorm },
+            .{ .format = wgpu.TextureFormat_RGBA8Unorm },
+        };
+        const fragment = wgpu.FragmentState{
+            .module = module,
+            .entryPoint = wgpu.StringView.from("fs_main"),
+            .targetCount = 3,
+            .targets = &targets,
+        };
+        const vlayout = wgpu.VertexBufferLayout{
+            .stepMode = wgpu.VertexStepMode_Instance,
+            .arrayStride = SpriteInstanceBytes,
+            .attributeCount = 9,
+            .attributes = &self.sprite_attrs,
+        };
+        const pipeline = wgpu.wgpuDeviceCreateRenderPipeline(self.device, &.{
+            .label = wgpu.StringView.from("user.material.pipeline"),
+            .layout = self.material_layout,
+            .primitive_topology = wgpu.PrimitiveTopology_TriangleStrip,
+            .vertex_module = module,
+            .vertex_entryPoint = wgpu.StringView.from("vs_main"),
+            .vertex_bufferCount = 1,
+            .vertex_buffers = @ptrCast(&vlayout),
+            .fragment = &fragment,
+        }) orelse {
+            wgpu.wgpuShaderModuleRelease(module);
+            return false;
+        };
+        if (self.material_pipelines[slot]) |old| wgpu.wgpuRenderPipelineRelease(old);
+        self.material_pipelines[slot] = pipeline;
+        self.writeMaterialParams(slot, params);
+        return true;
+    }
+
+    fn setMaterialParams(ptr: *anyopaque, slot_u32: u32, params: []const f32) void {
+        const self: *Backend = @ptrCast(@alignCast(ptr));
+        if (slot_u32 == 0 or slot_u32 > 63) return;
+        self.writeMaterialParams(@intCast(slot_u32), params);
+    }
+
+    /// F2: replaces a slot's tex1 (bind group rebuilt; the old custom
+    /// texture/view/group are released after swap-in).
+    fn setMaterialTexture(ptr: *anyopaque, slot_u32: u32, width: u32, height: u32, pixels: []const u8) bool {
+        const self: *Backend = @ptrCast(@alignCast(ptr));
+        if (slot_u32 == 0 or slot_u32 > 63) return false;
+        const slot: usize = @intCast(slot_u32);
+        const ubuf = self.material_uniforms[slot] orelse return false;
+        const w = @max(1, width);
+        const h = @max(1, height);
+        const texture = wgpu.wgpuDeviceCreateTexture(self.device, &.{
+            .label = wgpu.StringView.from("material.tex1"),
+            .usage = wgpu.TextureUsage_TextureBinding | wgpu.TextureUsage_CopyDst,
+            .dimension = wgpu.TextureDimension_2D,
+            .size = .{ .width = w, .height = h },
+            .format = wgpu.TextureFormat_RGBA8Unorm,
+        }) orelse return false;
+        const view = wgpu.wgpuTextureCreateView(texture, null) orelse {
+            wgpu.wgpuTextureRelease(texture);
+            return false;
+        };
+        {
+            const dst = wgpu.TexelCopyTextureInfo{ .texture = texture };
+            const layout = wgpu.TexelCopyBufferLayout{
+                .bytesPerRow = w * 4,
+                .rowsPerImage = h,
+            };
+            const size = wgpu.Extent3D{ .width = w, .height = h };
+            const data_len = @min(pixels.len, @as(usize, w) * @as(usize, h) * 4);
+            wgpu.wgpuQueueWriteTexture(self.queue, &dst, pixels.ptr, data_len, &layout, &size);
+        }
+        const bg = createBindGroup(self.device, self.material_bgl, &[_]wgpu.BindGroupEntry{
+            .{ .binding = 0, .buffer = ubuf, .offset = 0, .size = 64 },
+            .{ .binding = 1, .textureView = view },
+            .{ .binding = 2, .sampler = @ptrCast(self.sampler) },
+        }, "material.bg") catch {
+            wgpu.wgpuTextureViewRelease(view);
+            wgpu.wgpuTextureRelease(texture);
+            return false;
+        };
+        if (self.material_textures[slot] != null) {
+            if (self.material_bind_groups[slot]) |old| wgpu.wgpuBindGroupRelease(old);
+            if (self.material_views[slot]) |old| wgpu.wgpuTextureViewRelease(old);
+            if (self.material_textures[slot]) |old| wgpu.wgpuTextureRelease(old);
+        }
+        self.material_textures[slot] = texture;
+        self.material_views[slot] = view;
+        self.material_bind_groups[slot] = bg;
+        return true;
+    }
 
     fn createTexture(ptr: *anyopaque, width: u32, height: u32, pixels: []const u8) ?*anyopaque {
         const self: *Backend = @ptrCast(@alignCast(ptr));
@@ -4569,6 +4876,9 @@ fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopa
             }
         }
         self.allocator.free(self.sort_scratch);
+        self.allocator.free(self.sort_scratch2);
+        self.allocator.free(self.sort_mats);
+        self.allocator.free(self.sort_mats2);
         self.atlases.deinit(self.atlas_allocator);
         // The packers own their page pixels, and the managers own the paths
         // they interned: both are released with the backend, not with the
@@ -4599,6 +4909,14 @@ fn captureMapCallback(_: c_uint, _: wgpu.StringView, _: ?*anyopaque, _: ?*anyopa
         wgpu.wgpuPipelineLayoutRelease(self.sprite_layout);
         wgpu.wgpuBindGroupLayoutRelease(self.sprite_bgl);
         wgpu.wgpuShaderModuleRelease(self.sprite_shader);
+        // F2 user materials: pipelines, per-slot uniforms/groups/textures.
+        for (&self.material_pipelines) |*p| if (p.*) |pipe| wgpu.wgpuRenderPipelineRelease(pipe);
+        for (&self.material_bind_groups) |*b| if (b.*) |bg| wgpu.wgpuBindGroupRelease(bg);
+        for (&self.material_views) |*v| if (v.*) |view| wgpu.wgpuTextureViewRelease(view);
+        for (&self.material_textures) |*t| if (t.*) |tex| wgpu.wgpuTextureRelease(tex);
+        for (&self.material_uniforms) |*b| if (b.*) |buf| wgpu.wgpuBufferRelease(buf);
+        wgpu.wgpuPipelineLayoutRelease(self.material_layout);
+        wgpu.wgpuBindGroupLayoutRelease(self.material_bgl);
         wgpu.wgpuBufferRelease(self.sprite_uniform_buf);
         wgpu.wgpuBufferRelease(self.sprite_instance_buf);
         // 3D-ready mesh pipeline

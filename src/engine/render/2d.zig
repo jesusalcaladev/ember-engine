@@ -115,6 +115,13 @@ pub const Renderer2D = struct {
     /// Layer of each instance, CPU-side only. It exists for ONE reason: to know
     /// whether the scene came out of the query already in draw order.
     layers: []u16 = &.{},
+    /// Per-instance user-material slot (F2), parallel to `instances`. Only
+    /// filled when `materials_enabled` — with no registered material in the
+    /// program the walk pays nothing and submit passes an empty slice, so
+    /// stock scenes keep the exact pre-F2 cost.
+    materials: []u8 = &.{},
+    mat_scratch: []u8 = &.{},
+    materials_enabled: bool = false,
     /// Counting-sort cursors over the layer space (never grown in-frame).
     layer_counts: []u32 = &.{},
     /// Permutation scratch: indices, then a copy of the instances.
@@ -147,12 +154,16 @@ pub const Renderer2D = struct {
         if (self.instances.len > 0) self.allocator.free(self.instances);
         if (self.scratch.len > 0) self.allocator.free(self.scratch);
         if (self.layers.len > 0) self.allocator.free(self.layers);
+        if (self.materials.len > 0) self.allocator.free(self.materials);
+        if (self.mat_scratch.len > 0) self.allocator.free(self.mat_scratch);
         if (self.order.len > 0) self.allocator.free(self.order);
         if (self.runs.len > 0) self.allocator.free(self.runs);
         if (self.layer_counts.len > 0) self.allocator.free(self.layer_counts);
         self.instances = &.{};
         self.scratch = &.{};
         self.layers = &.{};
+        self.materials = &.{};
+        self.mat_scratch = &.{};
         self.order = &.{};
         self.runs = &.{};
         self.layer_counts = &.{};
@@ -165,6 +176,8 @@ pub const Renderer2D = struct {
         // Only used when the scene is NOT already layer-ordered.
         self.scratch = try self.allocator.alloc(render.SpriteInstance, n);
         self.layers = try self.allocator.alloc(u16, n);
+        self.materials = try self.allocator.alloc(u8, n);
+        self.mat_scratch = try self.allocator.alloc(u8, n);
         self.order = try self.allocator.alloc(u32, n);
         // One run per (atlas, blend) change; a scene with one atlas has ONE.
         // 256 covers every realistic atlas count and costs 2 KB.
@@ -290,6 +303,10 @@ pub const Renderer2D = struct {
                     t.scale = wt.scale;
                 }
                 self.instances[self.count] = instanceFor(t, sprite);
+                self.materials[self.count] = if (self.materials_enabled) blk: {
+                    const sm = world.get(batch.entitySlice()[i], components.ShaderMaterial);
+                    break :blk if (sm) |m| @intCast(@min(m.material, 63)) else 0;
+                } else 0;
                 // The shape rides in the instance's former padding byte; see
                 // SpriteInstance for why it is not a field of its own.
                 self.instances[self.count].shape = @intFromEnum(sprite.shape);
@@ -339,9 +356,11 @@ pub const Renderer2D = struct {
         for (self.layers[0..n], 0..) |l, i| {
             const idx = l - min_layer;
             self.scratch[counts[idx]] = self.instances[i];
+            self.mat_scratch[counts[idx]] = self.materials[i];
             counts[idx] += 1;
         }
         @memcpy(self.instances[0..n], self.scratch[0..n]);
+        @memcpy(self.materials[0..n], self.mat_scratch[0..n]);
         // Keep the parallel layer array in step with the reordered instances.
         // It was left stale here, so a second sort in the same frame would
         // have counted the OLD order and silently undone the first one.
@@ -402,6 +421,7 @@ pub const Renderer2D = struct {
         }
         self.instances[self.count] = inst;
         self.layers[self.count] = inst.layer;
+        self.materials[self.count] = 0;
         self.count += 1;
         // Same monotonic tracking the sprite walk does, with the same meaning:
         // a particle on a lower layer than the last one means the frame is no
@@ -415,7 +435,7 @@ pub const Renderer2D = struct {
     /// uploaded ONCE (spec §4: 32 B per sprite, 1.6 MB at 50k).
     pub fn submit(self: *Renderer2D, r: render.Renderer) void {
         if (self.count == 0) return;
-        r.drawSprites(self.instances[0..self.count], self.count);
+        r.drawSprites(self.instances[0..self.count], self.count, if (self.materials_enabled) self.materials[0..self.count] else &.{});
         self.stats.draw_calls = @intCast(r.stats().draw_calls);
     }
 
@@ -593,6 +613,41 @@ test "collect writes one instance per visible sprite" {
     // size 32x16 -> half extents 16x8.
     try testing.expectApproxEqAbs(@as(f32, 16), first.half[0], 0.001);
     try testing.expectApproxEqAbs(@as(f32, 8), first.half[1], 0.001);
+}
+
+test "material slots ride the parallel array only when enabled (F2)" {
+    var world = try testWorld(testing.allocator);
+    defer world.deinit();
+    var r2d = Renderer2D.init(testing.allocator);
+    defer r2d.deinit();
+    try r2d.reserve(16);
+    r2d.lock();
+
+    _ = try world.spawn(.{
+        Transform{ .position = .{ .x = 10, .y = 20 } },
+        Sprite{ .size = .{ .x = 32, .y = 16 } },
+    });
+    _ = try world.spawn(.{
+        Transform{ .position = .{ .x = -5, .y = 0 } },
+        Sprite{ .size = .{ .x = 8, .y = 8 } },
+        components.ShaderMaterial{ .material = 3 },
+    });
+
+    // Disabled (the stock fast path): the array stays zero and submit
+    // would pass an empty slice — no lookup paid at all.
+    r2d.beginFrame();
+    r2d.collect(&world, 0.0);
+    try testing.expectEqual(@as(usize, 2), r2d.count);
+    for (r2d.materials[0..r2d.count]) |m| try testing.expectEqual(@as(u8, 0), m);
+
+    r2d.materials_enabled = true;
+    r2d.beginFrame();
+    r2d.collect(&world, 0.0);
+    var found: usize = 0;
+    for (r2d.materials[0..r2d.count]) |m| {
+        if (m == 3) found += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), found);
 }
 
 test "interpolation uses alpha (spec §3.3: the render shows BETWEEN ticks)" {

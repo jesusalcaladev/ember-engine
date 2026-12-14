@@ -163,3 +163,15 @@ v.setTarget(300, 100, 1600, 900);   // the view's top-left, and the target's siz
 `viewProjection()` then projects the world into the TARGET with the view's
 rectangle in the right place, so the region shows exactly the camera's view
 and the rest of the target (which the docks cover) shows the scene around it.
+
+## Shape handles
+
+When the selection carries a `Collider2D`, its outline is drawn with four
+edge handles (N/E/S/W). Dragging an edge resizes the collider with the
+opposite edge anchored — the `physics.reshape` gesture — and circles
+resize by radius. A manual `LightOccluder2D` draws a square handle per
+polygon vertex; dragging one moves the authored local point. Both go
+through `queueSet` (one undo act per drag, coalesced) and Escape restores
+the grab-time size/polygon, exactly like a transform drag. The geometry
+lives in `Box`/`Overlay` (`src/tools/editor/viewport_data.zig`) so the hit
+test and the drawn handles cannot drift apart.

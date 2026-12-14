@@ -1,6 +1,7 @@
 const std = @import("std");
 const world_mod = @import("world.zig");
 const components = @import("components.zig");
+const animation_tree = @import("animation_tree.zig");
 const timer = @import("timer.zig");
 
 const World = world_mod.World;
@@ -111,6 +112,9 @@ pub const System = struct {
     /// Where `call_lua` method events go (the M13 method track). Null = the
     /// events are dropped, which is the right answer for a headless tool.
     method_hook: ?MethodHook = null,
+    /// AnimationTree registry (F9). Null = trees do not evaluate (players
+    /// behave exactly as before). Set once by the runtime after both exist.
+    trees: ?*animation_tree.Registry = null,
 
     pub fn init(allocator: std.mem.Allocator) System {
         return .{
@@ -229,6 +233,13 @@ pub const System = struct {
         while (slot < world.slotCount()) : (slot += 1) {
             const e = world.entityAtSlot(slot) orelse continue;
             const p = world.get(e, components.AnimationPlayer) orelse continue;
+            // Trees drive the player BEFORE its own update, so a blend
+            // weight set this step is the weight the mixer reads.
+            if (self.trees) |trees| {
+                if (world.get(e, components.AnimationTree)) |tree_comp| {
+                    if (tree_comp.tree_id != 0) animation_tree.evaluate(trees, tree_comp.tree_id, p);
+                }
+            }
             if (p.clip_id == 0) { p.state = 0; continue; }
             const clip = self.clips.getPtr(p.clip_id) orelse continue;
 
@@ -297,7 +308,12 @@ pub const System = struct {
             // component the entity lacks is a no-op, like a missing property.
             const t_opt = world.get(e, components.Transform);
             const sp_opt = world.get(e, components.Sprite);
-            const light_opt = world.get(e, components.Light2D);
+            const light_opt: ?*f32 = blk: {
+                if (world.get(e, components.PointLight2D)) |l| break :blk &l.base.energy;
+                if (world.get(e, components.SpotLight2D)) |l| break :blk &l.base.energy;
+                if (world.get(e, components.DirectionalLight2D)) |l| break :blk &l.base.energy;
+                break :blk null;
+            };
             const cam_opt = world.get(e, components.Camera2D);
 
             // value tracks
@@ -708,7 +724,7 @@ fn applyValue(
     target: TrackTarget,
     t: ?*components.Transform,
     sp: ?*components.Sprite,
-    light: ?*components.Light2D,
+    light: ?*f32,
     cam: ?*components.Camera2D,
     value: f32,
 ) void {
@@ -738,7 +754,7 @@ fn applyValue(
             }
         },
         .light_energy => {
-            if (light) |l| l.energy = value;
+            if (light) |l| l.* = value;
         },
         .camera_zoom => {
             if (cam) |c| c.zoom = value;
@@ -752,7 +768,7 @@ fn readValue(
     target: TrackTarget,
     t: ?*components.Transform,
     sp: ?*components.Sprite,
-    light: ?*components.Light2D,
+    light: ?*f32,
     cam: ?*components.Camera2D,
 ) ?f32 {
     return switch (target) {
@@ -762,7 +778,7 @@ fn readValue(
         .sprite_uv_x => if (sp) |s| s.uv[0] else null,
         .sprite_uv_y => if (sp) |s| s.uv[1] else null,
         .sprite_tint => if (sp) |s| s.tint[0] else null,
-        .light_energy => if (light) |l| l.energy else null,
+        .light_energy => if (light) |l| l.* else null,
         .camera_zoom => if (cam) |c| c.zoom else null,
     };
 }
@@ -1121,14 +1137,14 @@ test "value tracks reach sprite, light and camera components" {
         components.AnimationPlayer{ .clip_id = 10, .speed = 1.0 },
         components.Transform{},
         components.Sprite{},
-        components.Light2D{},
+        components.PointLight2D{},
         components.Camera2D{},
     });
     var rec = Recorder{};
     sys.update(&world, 0.5, rec.bridge());
 
     try testing.expectApproxEqAbs(@as(f32, 1.0), world.get(e, components.Sprite).?.tint[0], 1e-5);
-    try testing.expectApproxEqAbs(@as(f32, 2.0), world.get(e, components.Light2D).?.energy, 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 2.0), world.get(e, components.PointLight2D).?.base.energy, 1e-5);
     try testing.expectApproxEqAbs(@as(f32, 2.0), world.get(e, components.Camera2D).?.zoom, 1e-5);
     try testing.expectApproxEqAbs(@as(f32, 0.25), world.get(e, components.Sprite).?.uv[0], 1e-5);
 }

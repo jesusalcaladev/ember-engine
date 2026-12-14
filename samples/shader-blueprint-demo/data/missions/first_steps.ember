@@ -1,0 +1,13 @@
+; Ember Resource 1
+uid = "asset_00000000000000fb"
+type = "Data"
+version = 1
+deps = ["res://data/animals/fox.ember"]
+title = "First Steps"
+giver = "fox"
+reward_xp = 150
+steps = [
+  { kind = "talk", who = "fox", line = "Follow me." },
+  { kind = "gather", item = "berries", count = 3 },
+  { kind = "return", who = "fox" },
+]

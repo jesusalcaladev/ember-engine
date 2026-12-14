@@ -447,7 +447,7 @@ pub const TileMapRenderer = struct {
     pub fn submit(self: *TileMapRenderer, r: render.Renderer) void {
         const n = self.global_instance_count;
         if (n == 0) return;
-        r.drawSprites(self.global_instances[0..n], n);
+        r.drawSprites(self.global_instances[0..n], n, &.{});
         self.stats.draw_calls = @intCast(r.stats().draw_calls);
     }
 

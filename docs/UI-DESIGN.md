@@ -191,7 +191,14 @@ y del gizmo, y los de sintaxis del editor de código. Van en su bloque.
   sustituye la siguiente coincidencia (Enter dentro del campo de reemplazo
   aplica la siguiente, como en un editor), nunca toca el archivo en frío.
 - Enter en el campo de línea salta; Ctrl+S guarda, Ctrl+F busca y Ctrl+G lleva
-  el foco a «ir a línea». Ninguno de estos atajos pisa el tecleo del textarea.
+  el foco a «ir a línea». Ninguno de estos atajos pisa el tecleo.
+  La edición es buffer-backed (F5): el texto vive en `code_pane_data.Buffer`
+  (caret/selección propios), la vista resaltada se reconstruye desde el
+  buffer y el caret/selección son overlays posicionados como el gizmo; el
+  `<textarea>` queda oculto como espejo para el camino de guardado/probes.
+  Refinos VSCode: multi-caret por Ctrl+click (edición en lockstep en el modelo),
+  bracket matching con highlight del par, y minimapa con barras por línea
+  y rectángulo de viewport (click para saltar).
 - Clic sobre una fila la convierte en línea actual (gutter, outline y pie
   siguen) sin mover la ventana: el scroll solo lo mueven la rueda, Go To y el
   outline.

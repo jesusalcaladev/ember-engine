@@ -1,0 +1,14 @@
+zson 1
+
+entity 1 {
+  Name "camera"
+  Transform {position: {x: 640, y: 360}, rotation: 0, scale: {x: 1, y: 1}}
+  Camera2D {_offset: {x: 640, y: 360}}
+}
+
+entity 2 {
+  Name "hero"
+  Transform {position: {x: 640, y: 360}, rotation: 0, scale: {x: 1, y: 1}}
+  Sprite {atlas: 0, layer: 0, size: {x: 200, y: 200}, tint: [0.2, 0.6, 1, 1], blend: alpha, visible: true}
+  ShaderMaterial {material: 1}
+}

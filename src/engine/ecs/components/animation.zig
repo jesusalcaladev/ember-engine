@@ -21,3 +21,11 @@ pub const AnimationPlayer = struct {
     queued_2: u32 = 0,
     queued_3: u32 = 0,
 };
+
+/// `AnimationTree` — handle to an animation tree in the ecs registry
+/// (Blend1D / state-machine selection driving the sibling AnimationPlayer).
+/// Plain data like every component: the tree definition (points, states,
+/// params) lives in `ecs/animation_tree.zig`, this carries only the id.
+pub const AnimationTree = struct {
+    tree_id: u32 = 0,
+};

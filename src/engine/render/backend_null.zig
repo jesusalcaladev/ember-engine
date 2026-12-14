@@ -72,6 +72,9 @@ pub const Backend = struct {
         .setClearColor = setClearColor,
         .endScene = endScene,
         .drawSprites = drawSprites,
+        .registerMaterial = registerMaterial,
+        .setMaterialParams = setMaterialParams,
+        .setMaterialTexture = setMaterialTexture,
         .gpuParticlesSimulate = gpuParticlesSimulate,
         .gpuParticlesDraw = gpuParticlesDraw,
         .drawLights = drawLights,
@@ -286,7 +289,8 @@ fn drawOverlay(ptr: *anyopaque, ctx: ?*anyopaque, draw: render.OverlayFn) void {
 }
 
 
-fn drawSprites(ptr: *anyopaque, instances: []const render.SpriteInstance, count: usize) void {
+fn drawSprites(ptr: *anyopaque, instances: []const render.SpriteInstance, count: usize, materials: []const u8) void {
+        _ = materials;
         _ = instances;
         const self: *Backend = @ptrCast(@alignCast(ptr));
         self.sprites_drawn += count;
@@ -296,6 +300,31 @@ fn drawSprites(ptr: *anyopaque, instances: []const render.SpriteInstance, count:
         self.stats_data.render_passes += 1;
         self.stats_data.vertex_count += @as(u64, count) * 4;
         self.stats_data.upload_bytes += @as(u64, count) * @sizeOf(render.SpriteInstance);
+    }
+
+    /// F2 on the null backend: no GPU, so no material ever binds. The
+    /// honest answer is false (stock fallback), never a fake success.
+    fn registerMaterial(ptr: *anyopaque, slot: u32, assembled_glsl: []const u8, params: []const f32) bool {
+        _ = ptr;
+        _ = slot;
+        _ = assembled_glsl;
+        _ = params;
+        return false;
+    }
+
+    fn setMaterialParams(ptr: *anyopaque, slot: u32, params: []const f32) void {
+        _ = ptr;
+        _ = slot;
+        _ = params;
+    }
+
+    fn setMaterialTexture(ptr: *anyopaque, slot: u32, width: u32, height: u32, pixels: []const u8) bool {
+        _ = ptr;
+        _ = slot;
+        _ = width;
+        _ = height;
+        _ = pixels;
+        return false;
     }
 
     /// The null backend has no GPU, so the simulation is a no-op and the draw
@@ -452,7 +481,7 @@ test "null backend M2: offscreen target and sprite batch" {
         .{ .pos = .{ 0, 0 }, .half = .{ 10, 10 }, .uv = .{ 0, 0, 65535, 65535 }, .color = .{ 255, 255, 255, 255 }, .slot = 0 },
         .{ .pos = .{ 20, 0 }, .half = .{ 10, 10 }, .uv = .{ 0, 0, 65535, 65535 }, .color = .{ 255, 255, 255, 255 }, .slot = 0 },
     };
-    r.drawSprites(&sprites, sprites.len);
+    r.drawSprites(&sprites, sprites.len, &.{});
 
     try std.testing.expectEqual(@as(u64, 1), r.stats().draw_calls);
     // 4 vertices per instance (triangle strip corners).

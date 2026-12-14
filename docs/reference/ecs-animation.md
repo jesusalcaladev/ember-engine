@@ -186,3 +186,35 @@ name is ignored so a typo cannot break a frame.
     method events fired    560 over 240 frames
     allocations in frame    0
   ```
+
+## Animation trees
+
+**Source:** `src/engine/ecs/animation_tree.zig`, component `AnimationTree` (id 29)
+
+An `AnimationTree` on an actor drives its `AnimationPlayer` every fixed step.
+Two root modes compose Godot-style:
+
+- **Blend1D** — a float parameter (`tree.set_param`) crossfades between the
+  two surrounding `(value, clip)` points exactly by segment position.
+- **State machine** — states are clips (or per-state Blend1Ds), transitions
+  fire by event (`tree.fire`) or automatically on the event named
+  `finished` when a clip ends — the oneshot pattern: attack state → finished → run.
+
+```lua
+local t = tree.create()
+tree.states(t)
+local idle = tree.add_state(t, "idle", idle_id)
+local run  = tree.add_state(t, "run",  run_id)
+tree.add_transition(t, idle, "move", run)
+tree.set_initial(t, idle)
+tree.attach(self, t)
+-- in update:
+tree.set_param(t, "speed", math.abs(vx))
+tree.fire(t, "move")
+```
+
+The tree writes only player playback fields; the player update does the
+mixing (value tracks, sprite UVs, method events, queues, root motion).
+Per-state blends: `tree.set_state_blend(id, state, param)` plus
+`tree.add_state_point(id, state, value, clip)`. Events are consumed at the
+next animation step, so firing from a callback cannot re-enter the tree.

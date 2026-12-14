@@ -6,18 +6,15 @@
 //! reported failure, and "this script works in the editor" meant nothing. This
 //! file builds the SAME surface from the objects `main.zig` already owns.
 //!
-//! The vtables (`LightingHooks`, `SceneHooks`, `TintHooks`, `ParticleHooks`,
-//! `UiHooks`) live in `script.context` because the script module cannot import
+//! The vtables (`LightingHooks`, `SceneHooks`, `TintHooks`, `ParticleHooks`)
+//! live in `script.context` because the script module cannot import
 //! `render`. They are stored HERE, by value, so their `ctx` pointers name these
 //! editor objects and not a runtime's. A module-level hook would be shared by
 //! the editor and every test VM — exactly what the vtable shape forbids.
 //!
-//! What the editor deliberately does not publish as *live state*:
-//!
-//! - `ui.hovered`/`ui.pressed`: the editor has ImGui widgets, not the runtime's
-//!   game-UI canvas with ECS widget entities. Answering `false` is the safe
-//!   answer the context documents for "no UI wired", so that is what the hooks
-//!   return. `ui.measure`/`ui.font_load` DO work: they use a real font cache.
+//! UI is deliberately NOT published here: `ui.*` belongs to the single RmlUI
+//! control surface (`script/rmlui_hooks.zig`) shared by the editor and the
+//! exported game, not to per-binary hook tables.
 //! - `audio`: created from `project.config.audio` with the runtime's own create
 //!   options (see `createAudio`); a machine with no device leaves it null and
 //!   the `audio.*` bindings report failure instead of the editor dying.
@@ -38,8 +35,6 @@ const ecs = engine.ecs;
 const max_fonts = 16;
 const max_path = 192;
 const font_atlas_side = 1024;
-const default_font_path = "libs/fonts/Inter-Regular.ttf";
-const default_font_px = 18;
 
 /// Owns every hook table the editor publishes. `publish` is the one place that
 /// writes `behaviors.ctx.*` besides `Behaviors.init` (which owns the engine
@@ -51,18 +46,16 @@ pub const Contexts = struct {
     scene_hooks: engine.script.context.SceneHooks = undefined,
     tint_hooks: engine.script.context.TintHooks = undefined,
     particle_hooks: engine.script.context.ParticleHooks = undefined,
-    ui_hooks: engine.script.context.UiHooks = undefined,
     /// M14 tint state, owned by the editor beside its fader exactly as the
     /// runtime owns it beside its own. A script sets it; the editor does not
     /// apply it to the viewport today (ImGui owns that surface), but the value
     /// and the bindings are real.
     tint_state: tint_mod.Tint = .{},
-    ui_fonts: FontCache,
 
-    pub fn init(allocator: std.mem.Allocator, renderer: engine.render.Renderer) Contexts {
+    pub fn init(_allocator: std.mem.Allocator, _renderer: engine.render.Renderer) Contexts {
+        _ = _renderer; // UI is RmlUI's (rmlui_hooks), not a per-binary hook table.
         var self = Contexts{
-            .allocator = allocator,
-            .ui_fonts = FontCache.init(allocator, renderer),
+            .allocator = _allocator,
         };
         self.lighting_hooks = .{
             .ctx = undefined, // set by `publish`, once the driver exists
@@ -94,20 +87,10 @@ pub const Contexts = struct {
             .burst = particleBurst,
             .stats = particleStats,
         };
-        self.ui_hooks = .{
-            .ctx = undefined,
-            .measure = uiMeasure,
-            .font_load = uiFontLoad,
-            .hovered = uiNoHover,
-            .pressed = uiNoPress,
-        };
-        self.ui_fonts.loadDefault(default_font_path, default_font_px);
         return self;
     }
 
-    pub fn deinit(self: *Contexts) void {
-        self.ui_fonts.deinit();
-    }
+    pub fn deinit(_: *Contexts) void {}
 
     /// Every system the editor owns, handed over at once. Keeping this list in
     /// one function is the point: a future context field cannot be forgotten at
@@ -122,6 +105,7 @@ pub const Contexts = struct {
         fader: *fader_mod.Fader,
         particles: *particles_mod.System,
         animations: *ecs.animation.System,
+        anim_trees: *ecs.animation_tree.Registry,
         saves: *engine.script.save.Manager,
         tilemap: *ecs.tilemap.Store,
         nav: *engine.script.nav.Grid,
@@ -133,7 +117,6 @@ pub const Contexts = struct {
         self.scene_hooks.ctx = s.fader;
         self.particle_hooks.ctx = s.particles;
         self.tint_hooks.ctx = &self.tint_state;
-        self.ui_hooks.ctx = &self.ui_fonts;
 
         ctx.renderer = s.renderer;
         ctx.physics = s.physics;
@@ -145,11 +128,11 @@ pub const Contexts = struct {
         ctx.tint = &self.tint_hooks;
         ctx.particles = &self.particle_hooks;
         ctx.animations = s.animations;
+        ctx.anim_trees = s.anim_trees;
         ctx.saves = s.saves;
         ctx.tilemap = s.tilemap;
         ctx.nav = s.nav;
         ctx.audio = s.audio;
-        ctx.ui = &self.ui_hooks;
     }
 };
 
@@ -270,113 +253,6 @@ fn particleStats(ctx: ?*anyopaque, out: *[16]f64) u32 {
     const n = @min(v.len, out.len);
     @memcpy(out[0..n], v[0..n]);
     return @intCast(n);
-}
-
-// ── M14: the game UI font surface ────────────────────────────────────────────
-
-/// Only the FONT half of the runtime's `UiRuntime`: the editor's widgets are
-/// ImGui, but a behavior can still measure text and load a face. The hover and
-/// press hooks answer false because there is no game-UI canvas to hit-test.
-const FontCache = struct {
-    allocator: std.mem.Allocator,
-    renderer: engine.render.Renderer,
-    entries: [max_fonts]?Entry = @as([max_fonts]?Entry, @splat(null)),
-    count: usize = 0,
-
-    const Entry = struct {
-        handle: *engine.render.font.Font,
-        pixel_height: f32,
-        path_len: u16 = 0,
-        path: [max_path]u8 = @as([max_path]u8, @splat(0)),
-
-        fn sameRequest(self: *const Entry, path: []const u8, px: f32) bool {
-            if (self.pixel_height != px) return false;
-            const n = @min(path.len, max_path);
-            if (self.path_len != n) return false;
-            return std.mem.eql(u8, self.path[0..n], path[0..n]);
-        }
-    };
-
-    fn init(allocator: std.mem.Allocator, renderer: engine.render.Renderer) FontCache {
-        return .{ .allocator = allocator, .renderer = renderer };
-    }
-
-    fn deinit(self: *FontCache) void {
-        for (self.entries[0..self.count]) |e| {
-            const entry = e orelse continue;
-            entry.handle.deinit();
-            self.allocator.destroy(entry.handle);
-        }
-        self.count = 0;
-    }
-
-    fn fontFor(self: *FontCache, id: u32) ?*engine.render.font.Font {
-        if (id >= self.count) return null;
-        const entry = self.entries[id] orelse return null;
-        return entry.handle;
-    }
-
-    fn add(self: *FontCache, path: []const u8, bytes: []const u8, px: f32) ?u32 {
-        if (self.count >= max_fonts) return null;
-        const handle = self.allocator.create(engine.render.font.Font) catch return null;
-        handle.* = engine.render.font.Font.init(self.allocator, bytes, px) catch {
-            self.allocator.destroy(handle);
-            return null;
-        };
-        handle.attachAtlas(self.renderer, font_atlas_side) catch {};
-        const idx = self.count;
-        var entry = Entry{ .handle = handle, .pixel_height = px };
-        const n = @min(path.len, max_path);
-        @memcpy(entry.path[0..n], path[0..n]);
-        entry.path_len = @intCast(n);
-        self.entries[idx] = entry;
-        self.count += 1;
-        return @intCast(idx);
-    }
-
-    fn load(self: *FontCache, path: []const u8, px: f32) ?u32 {
-        if (px <= 0 or path.len == 0) return null;
-        for (self.entries[0..self.count], 0..) |e, i| {
-            const entry = e orelse continue;
-            if (entry.sameRequest(path, px)) return @intCast(i);
-        }
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, self.allocator, .limited(8 << 20)) catch return null;
-        defer self.allocator.free(bytes);
-        return self.add(path, bytes, px);
-    }
-
-    fn loadDefault(self: *FontCache, path: []const u8, px: f32) void {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, self.allocator, .limited(8 << 20)) catch |err| {
-            log.info("no default UI font ({s} at '{s}'); ui.font_load can still add one", .{ @errorName(err), path });
-            self.count = @max(self.count, 1);
-            return;
-        };
-        defer self.allocator.free(bytes);
-        if (self.add(path, bytes, px) == null) {
-            log.warn("default UI font '{s}' could not be built", .{path});
-            self.count = @max(self.count, 1);
-        }
-    }
-};
-
-fn uiMeasure(ctx: ?*anyopaque, font_id: u32, text: []const u8, out: *[2]f32) bool {
-    const cache: *FontCache = @ptrCast(@alignCast(ctx.?));
-    const font = cache.fontFor(font_id) orelse return false;
-    out[0] = font.measure(text);
-    out[1] = font.lineHeight();
-    return true;
-}
-fn uiFontLoad(ctx: ?*anyopaque, path: []const u8, px: f32) u32 {
-    const cache: *FontCache = @ptrCast(@alignCast(ctx.?));
-    return cache.load(path, px) orelse 0;
-}
-fn uiNoHover(_: ?*anyopaque, _: u64) bool {
-    return false;
-}
-fn uiNoPress(_: ?*anyopaque, _: u64) bool {
-    return false;
 }
 
 // ── M8: audio ─────────────────────────────────────────────────────────────────

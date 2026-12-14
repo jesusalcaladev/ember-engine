@@ -1264,6 +1264,14 @@ render_mod.addImport("assets", assets_mod);
     // standalone step let the full suite go green while 85 lighting tests
     // compiled and never executed — the bug recorded in render/test_root.zig.
     test_step.dependOn(&b.addRunArtifact(render_only_tests).step);
+    // Fast inner loop (F9 build speed): every CPU suite that compiles in
+    // seconds warm — assets, project, script, render/light — without the
+    // API-acceptance executables, which relink the full engine + Dawn.
+    const check_step = b.step("check", "Fast loop: assets+project+script+light suites (no API exes)");
+    check_step.dependOn(assets_step);
+    check_step.dependOn(project_step);
+    check_step.dependOn(script_step);
+    check_step.dependOn(light_only_step);
 
     // M14R: the legacy ImGui widget framework, gallery and its test suite were
     // deleted. The editor is now backed by RmlUI (EditorContext) only.
