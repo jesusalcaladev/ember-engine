@@ -188,8 +188,12 @@ const Report = struct {
                 continue;
             };
             const name_start = obj_start + name_at + name_key.len;
-            const name_end = std.mem.indexOfScalar(u8, region[name_start..abs], '"') orelse abs;
-            const name = region[name_start..name_end];
+            // indexOfScalar returns an offset RELATIVE to name_start; the
+            // slice bound must be absolute. Using the relative value here
+            // panicked (start > end) on the first long verdict name —
+            // i.e. the gate crashed exactly when a verdict had failed.
+            const rel_end = std.mem.indexOfScalar(u8, region[name_start..abs], '"') orelse (abs - name_start);
+            const name = region[name_start..name_start + rel_end];
             if (count > 0 and written + 2 < buf.len) {
                 @memcpy(buf[written..][0..2], ", ");
                 written += 2;
@@ -354,4 +358,22 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (failures > 0 or !verdicts_ok) {
         std.process.exit(@intFromEnum(ExitCode.gate_failed));
     }
+}
+
+test "failedVerdicts extracts long names without panicking" {
+    // Regression: the name end was a relative offset used as an absolute
+    // index, so the first failed verdict with a long name panicked —
+    // the gate crashed precisely when it had something to report.
+    const text =
+        \\{"schema":1,"verdicts":[{"name":"draw calls","value":3,"limit":32,"unit":"count","status":"pass"},{"name":"RSS (demo profile)","value":144,"limit":128,"unit":"MiB","status":"fail"}]}
+    ;
+    const rep = Report{ .text = text };
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("RSS (demo profile)", rep.failedVerdicts(&buf));
+}
+
+test "failedVerdicts reports none when everything passes" {
+    const rep = Report{ .text = "{\"verdicts\":[{\"name\":\"draw calls\",\"status\":\"pass\"}]}" };
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("none", rep.failedVerdicts(&buf));
 }

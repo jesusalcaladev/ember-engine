@@ -919,6 +919,11 @@ render_mod.addImport("assets", assets_mod);
     const ecs_tests = b.addTest(.{ .root_module = ecs_mod });
     test_step.dependOn(&b.addRunArtifact(ecs_tests).step);
 
+    // ember-profile (the CI gate): its report parser must never crash on
+    // the failure path it exists to print. Headless and quick.
+    const profile_tests = b.addTest(.{ .root_module = profile_mod });
+    test_step.dependOn(&b.addRunArtifact(profile_tests).step);
+
     // M-project: `project.config`. Pure Zig (core only), milliseconds, no
     // window — so it gets its OWN step as well as a seat in `test`: the
     // parser/schema loop is where most of the editing happens, and waiting on

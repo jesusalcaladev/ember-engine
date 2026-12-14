@@ -148,6 +148,10 @@ pub fn print(prof: *const Profiler, ctr: *const Counters, sampler: ?*const Sampl
         ctr.arena_high_water_bytes,
         ctr.arena_used_bytes,
     });
+    log.info("  lua heap: live {d} bytes, peak {d} bytes", .{
+        ctr.lua_heap_live_bytes,
+        ctr.lua_heap_peak_bytes,
+    });
     if (sampler) |s| {
         if (s.latest().rss_bytes > 0) {
             log.info("  proc: rss {d:.1} MiB (peak {d:.1} MiB), {d} threads, cpu total {d:.1}%, main {d:.1}%", .{
@@ -324,6 +328,12 @@ pub fn writeJson(w: *json.Writer, prof: *const Profiler, ctr: *const Counters, o
     w.field("rss_bytes");
     w.num(ctr.rss_bytes);
     w.raw(",");
+    w.field("lua_heap_live_bytes");
+    w.num(ctr.lua_heap_live_bytes);
+    w.raw(",");
+    w.field("lua_heap_peak_bytes");
+    w.num(ctr.lua_heap_peak_bytes);
+    w.raw(",");
 
     // audio (M8). Every value is a measurement, not an estimate: the mixer
     // counts its own overruns and the device reports the period it negotiated,
@@ -394,6 +404,8 @@ test "report json is well formed and contains the gate fields" {
     prof.pushWorkFrame(1_000_000);
     ctr.draw_calls = 1;
     ctr.rss_bytes = 40 * 1024 * 1024;
+    ctr.lua_heap_live_bytes = 1234;
+    ctr.lua_heap_peak_bytes = 5678;
 
     var w = json.Writer{};
     writeJson(&w, &prof, &ctr, .{});
@@ -406,4 +418,6 @@ test "report json is well formed and contains the gate fields" {
     try std.testing.expect(std.mem.indexOf(u8, text, "\"pass\":") != null);
     // endFrame must count the frame: the gate compares `frames` across runs.
     try std.testing.expect(std.mem.indexOf(u8, text, "\"frames\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"lua_heap_live_bytes\":1234") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\"lua_heap_peak_bytes\":5678") != null);
 }

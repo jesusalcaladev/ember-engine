@@ -128,6 +128,12 @@ pub const Counters = struct {
     allocs_in_frame: u64 = 0,
     alloc_bytes_in_frame: u64 = 0,
     rss_bytes: u64 = 0,
+    /// Lua heap live/peak bytes at exit (from `Vm.heapLiveBytes()` /
+    /// `heapPeakBytes()`), the per-layer accounting spec §3.1/§5 require
+    /// for the one heap that allocates by design inside gameplay. Set
+    /// once at exit by the runtime, not per frame (hence not reset).
+    lua_heap_live_bytes: u64 = 0,
+    lua_heap_peak_bytes: u64 = 0,
 
     // --- audio (M8; filled by the runtime from `Audio.stats()`) ---
     /// Peak simultaneous voices over the run. The M8 criterion is "64
