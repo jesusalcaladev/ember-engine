@@ -45,6 +45,7 @@ New to Ember? Follow this path. Each step builds on the previous one.
 - [Asset pipeline](reference/asset-pipeline.md) — Import, `.pak`, VFS, hot reload
 - [Benchmarks](internals/benchmarks.md) — What is measured and what it costs
 - [Build system](internals/build-system.md) — Modules, steps, tests
+- [Entity streaming](internals/streaming.md) — Cells, residency, budgets, dormancy, `stream.*`
 
 ### Level 3 — I want the full API reference
 

@@ -881,6 +881,32 @@ test "a persistent entity goes dormant off-camera and its script tick is budgete
     try testing.expect(world.get(e, components.Sprite).?.visible);
 }
 
+test "a dormant body is not moved by the dormant tick: the solver owns its transform" {
+    var world = testWorld();
+    defer world.deinit();
+    var m = try Manager.init(testing.allocator, .{
+        .cell_size = 100,
+        .load_radius = 1000,
+        .unload_radius = 2000,
+        .dormant_radius = 100,
+        .dormant_hz = 10,
+    });
+    defer m.deinit();
+
+    const e = try world.spawn(.{
+        components.Transform{ .position = .{ .x = 1000, .y = 0 } },
+        components.Velocity{ .linear = .{ .x = 10, .y = 0 } },
+        components.Sprite{},
+        components.RigidBody2D{},
+    });
+    try m.register(&world, e, .{ .class = .persistent });
+    m.update(&world, .{ .x = 0, .y = 0 }, 0.016, .{});
+    var i: usize = 0;
+    while (i < 20) : (i += 1) m.update(&world, .{ .x = 0, .y = 0 }, 1.0 / 60.0, .{});
+    // The transform is the solver's to write; the dormant tick must not.
+    try testing.expectEqual(@as(f32, 1000), world.get(e, components.Transform).?.position.x);
+}
+
 test "no camera means no streaming and no dormancy" {
     var world = testWorld();
     defer world.deinit();
