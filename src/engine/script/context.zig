@@ -97,6 +97,39 @@ pub const TintHooks = struct {
     amount: *const fn (ctx: ?*anyopaque) f32,
 };
 
+/// The `stream.*` bindings, as a vtable over the runtime's streaming manager.
+///
+/// Same shape as `LightingHooks` and for the same reason: the `script` module
+/// is its own build module and cannot import the engine's streaming module, so
+/// what a manager IS crosses the boundary as behaviour. `ctx` points at the
+/// runtime's `streaming.Manager`.
+pub const StreamStatsView = struct {
+    resident: u32 = 0,
+    dormant: u32 = 0,
+    streamed_out: u32 = 0,
+    cells: u32 = 0,
+    loads: u32 = 0,
+    unloads: u32 = 0,
+    dormant_ticks: u32 = 0,
+};
+
+pub const StreamHooks = struct {
+    ctx: ?*anyopaque,
+    /// Master switch for streaming and dormancy.
+    set_enabled: *const fn (ctx: ?*anyopaque, enabled: bool) void,
+    /// 0 off, 1 cells, 2 whole_map. False when the mode is not one of those.
+    set_mode: *const fn (ctx: ?*anyopaque, mode: u8) bool,
+    /// False when `unload` is not greater than `load` (no hysteresis band).
+    set_radius: *const fn (ctx: ?*anyopaque, load: f32, unload: f32) bool,
+    /// Pins/unpins an actor by `Entity.bits()`.
+    pin: *const fn (ctx: ?*anyopaque, entity_bits: u64, pinned: bool) void,
+    /// Whether the actor is tracked and currently resident or dormant.
+    /// False for streamed-out and untracked actors.
+    is_resident: *const fn (ctx: ?*anyopaque, entity_bits: u64) bool,
+    /// Writes the frame counters.
+    stats: *const fn (ctx: ?*anyopaque, out: *StreamStatsView) void,
+};
+
 /// The M9 `particles.*` bindings that need the pool rather than a component.
 ///
 /// Configuring an emitter is a plain component write and goes through
@@ -332,6 +365,10 @@ pub const Context = struct {
     /// Null for the same reason; the CONFIGURE half of the API is component
     /// writes and works without it.
     particles: ?*const ParticleHooks = null,
+    /// Entity streaming and dormancy, for the `stream.*` bindings. Null in a
+    /// harness with no manager: the bindings then report zeros and refuse
+    /// changes rather than reaching through a null pointer.
+    stream: ?*const StreamHooks = null,
     /// M13: animation system, for clip length queries. Null means `anim.length`
     /// returns nil; component writes still work.
     animations: ?*ecs.animation.System = null,

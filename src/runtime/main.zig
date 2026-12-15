@@ -1139,6 +1139,69 @@ fn streamingConfigFrom(cfg: *const project.config.Config) streaming.Config {
     };
 }
 
+/// The `stream.*` Lua surface over this run's manager.
+///
+/// It exists because the script module cannot import the engine's streaming
+/// module: the manager and the world cross as opaque pointers and the behavior
+/// behind them is the vtable `script.context.StreamHooks`.
+const StreamCtx = struct {
+    mgr: *streaming.Manager,
+    world: *ecs.World,
+};
+
+fn streamSetEnabled(ctx_ptr: ?*anyopaque, enabled: bool) void {
+    const s: *StreamCtx = @ptrCast(@alignCast(ctx_ptr.?));
+    s.mgr.config.enabled = enabled;
+    if (enabled) s.mgr.invalidateView();
+}
+
+fn streamSetMode(ctx_ptr: ?*anyopaque, mode: u8) bool {
+    const s: *StreamCtx = @ptrCast(@alignCast(ctx_ptr.?));
+    const m: streaming.Mode = switch (mode) {
+        0 => .off,
+        1 => .cells,
+        2 => .whole_map,
+        else => return false,
+    };
+    s.mgr.config.mode = m;
+    s.mgr.invalidateView();
+    return true;
+}
+
+fn streamSetRadius(ctx_ptr: ?*anyopaque, load: f32, unload: f32) bool {
+    const s: *StreamCtx = @ptrCast(@alignCast(ctx_ptr.?));
+    if (!(load > 0) or !(unload > load)) return false;
+    s.mgr.config.load_radius = load;
+    s.mgr.config.unload_radius = unload;
+    s.mgr.invalidateView();
+    return true;
+}
+
+fn streamPin(ctx_ptr: ?*anyopaque, entity_bits: u64, pinned: bool) void {
+    const s: *StreamCtx = @ptrCast(@alignCast(ctx_ptr.?));
+    s.mgr.setPinned(s.world, ecs.Entity.fromBits(entity_bits), pinned);
+}
+
+fn streamIsResident(ctx_ptr: ?*anyopaque, entity_bits: u64) bool {
+    const s: *StreamCtx = @ptrCast(@alignCast(ctx_ptr.?));
+    const r = s.mgr.residencyOf(ecs.Entity.fromBits(entity_bits)) orelse return false;
+    return r != .streamed_out;
+}
+
+fn streamStats(ctx_ptr: ?*anyopaque, out: *script.context.StreamStatsView) void {
+    const s: *StreamCtx = @ptrCast(@alignCast(ctx_ptr.?));
+    const st = s.mgr.statsView();
+    out.* = .{
+        .resident = st.resident,
+        .dormant = st.dormant,
+        .streamed_out = st.streamed_out,
+        .cells = st.cells,
+        .loads = st.loads,
+        .unloads = st.unloads,
+        .dormant_ticks = st.dormant_ticks,
+    };
+}
+
 fn loadScene(
     behaviors: *script.Behaviors,
     world: *ecs.World,
@@ -1951,6 +2014,19 @@ pub fn main(init: std.process.Init) !void {
         return err;
     };
     defer stream_mgr.deinit();
+    // The Lua `stream.*` surface. Built here so the editor and a test with no
+    // manager get the safe defaults instead of a null dereference.
+    var stream_ctx = StreamCtx{ .mgr = &stream_mgr, .world = &world };
+    const stream_hooks = script.context.StreamHooks{
+        .ctx = &stream_ctx,
+        .set_enabled = streamSetEnabled,
+        .set_mode = streamSetMode,
+        .set_radius = streamSetRadius,
+        .pin = streamPin,
+        .is_resident = streamIsResident,
+        .stats = streamStats,
+    };
+    behaviors.ctx.stream = &stream_hooks;
 
     // ── M8: the mixer ────────────────────────────────────────────────────
     // Built AFTER the section is applied, because the section decides the

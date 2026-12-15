@@ -2823,6 +2823,112 @@ const render_regs = [_]luaL_Reg{
     .{ .name = null, .func = null },
 };
 
+// ── Streaming ────────────────────────────────────────────────────────────────
+//
+// The manager is a runtime object and this module cannot import it, so every
+// call goes through `Context.stream` (a vtable). A harness with no manager
+// answers zeros and refuses changes: a script written against `stream.*` must
+// not have to branch on whether the host wires streaming.
+
+/// `stream.set_enabled(enabled)`
+fn lua_stream_set_enabled(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const hooks = ctx.stream orelse return 0;
+    hooks.set_enabled(hooks.ctx, lua.toBool(L, 1));
+    return 0;
+}
+
+/// `stream.set_mode(mode) -> boolean`, mode "off" | "cells" | "whole_map".
+fn lua_stream_set_mode(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const hooks = ctx.stream orelse {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    };
+    const name = lua.toSlice(L, 1) orelse "";
+    const mode: u8 = if (std.mem.eql(u8, name, "off"))
+        0
+    else if (std.mem.eql(u8, name, "cells"))
+        1
+    else if (std.mem.eql(u8, name, "whole_map"))
+        2
+    else {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    };
+    lua.lua_pushboolean(L, if (hooks.set_mode(hooks.ctx, mode)) 1 else 0);
+    return 1;
+}
+
+/// `stream.set_radius(load, unload) -> boolean`. False when the band is empty.
+fn lua_stream_set_radius(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const hooks = ctx.stream orelse {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    };
+    const load = @abs(lua.toF32(L, 1));
+    const unload = @abs(lua.toF32(L, 2));
+    lua.lua_pushboolean(L, if (hooks.set_radius(hooks.ctx, load, unload)) 1 else 0);
+    return 1;
+}
+
+/// `stream.pin(self, pinned)`.
+fn lua_stream_pin(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const hooks = ctx.stream orelse return 0;
+    const e = entityOf(L, 1) orelse return 0;
+    hooks.pin(hooks.ctx, e.bits(), lua.toBool(L, 2));
+    return 0;
+}
+
+/// `stream.is_resident(self) -> boolean`.
+fn lua_stream_is_resident(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    const hooks = ctx.stream orelse {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    };
+    const e = entityOf(L, 1) orelse {
+        lua.lua_pushboolean(L, 0);
+        return 1;
+    };
+    lua.lua_pushboolean(L, if (hooks.is_resident(hooks.ctx, e.bits())) 1 else 0);
+    return 1;
+}
+
+/// `stream.stats() -> table`.
+fn lua_stream_stats(L: ?*lua_State) callconv(.c) c_int {
+    const ctx = ctxOf(L);
+    var s = context_mod.StreamStatsView{};
+    if (ctx.stream) |hooks| hooks.stats(hooks.ctx, &s);
+    lua.lua_createtable(L, 0, 7);
+    const pairs = [_]struct { [*:0]const u8, u32 }{
+        .{ "resident", s.resident },
+        .{ "dormant", s.dormant },
+        .{ "streamed_out", s.streamed_out },
+        .{ "cells", s.cells },
+        .{ "loads", s.loads },
+        .{ "unloads", s.unloads },
+        .{ "dormant_ticks", s.dormant_ticks },
+    };
+    for (pairs) |p| {
+        lua.lua_pushinteger(L, @intCast(p[1]));
+        lua.lua_setfield(L, -2, p[0]);
+    }
+    return 1;
+}
+
+const stream_regs = [_]luaL_Reg{
+    .{ .name = "set_enabled", .func = lua_stream_set_enabled },
+    .{ .name = "set_mode", .func = lua_stream_set_mode },
+    .{ .name = "set_radius", .func = lua_stream_set_radius },
+    .{ .name = "pin", .func = lua_stream_pin },
+    .{ .name = "is_resident", .func = lua_stream_is_resident },
+    .{ .name = "stats", .func = lua_stream_stats },
+    .{ .name = null, .func = null },
+};
+
 // ── The component inspector ───────────────────────────────────────────────────
 //
 // Godot's model, and it is the right one: an actor is a bag of COMPONENTS, and
@@ -7359,6 +7465,12 @@ pub const registered_names = [_][]const u8{
     "render.stats",
     "render.set_resident",
     "render.all_resident",
+    "stream.set_enabled",
+    "stream.set_mode",
+    "stream.set_radius",
+    "stream.pin",
+    "stream.is_resident",
+    "stream.stats",
     "environment.set_ambient",
     "environment.set_clear",
     "environment.set_bloom",
@@ -7650,6 +7762,7 @@ pub fn registerAll(L: ?*lua_State, ctx: *Context) void {
     if (build_options.steering) installModule(L, ctx, "world", &world_regs);
     installModule(L, ctx, "physics", &physics_regs);
     installModule(L, ctx, "render", &render_regs);
+    installModule(L, ctx, "stream", &stream_regs);
     installModule(L, ctx, "sprite", &sprite_regs);
     installModule(L, ctx, "material", &material_regs);
     installModule(L, ctx, "data", &data_regs);
@@ -7829,6 +7942,7 @@ test "every binding in a module table is in the registry" {
             "has_component", "remove_component",
         } },
         .{ .module = "render", .names = &.{ "set_view", "stats", "set_resident", "all_resident" } },
+        .{ .module = "stream", .names = &.{ "set_enabled", "set_mode", "set_radius", "pin", "is_resident", "stats" } },
         .{ .module = "lighting", .names = &.{ "quality", "set_quality", "stats" } },
         .{ .module = "light", .names = &.{
             "new", "kind_of", "describe", "set_color", "set_energy", "set_blend",

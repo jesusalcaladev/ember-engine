@@ -306,6 +306,13 @@ pub const Manager = struct {
         return self.entries.items.len;
     }
 
+    /// Forces the next `update` to re-decide the held cells. Used when the
+    /// config changed under a still camera (a Lua radius change): without it
+    /// the new radii would not take effect until the camera crossed a cell.
+    pub fn invalidateView(self: *Manager) void {
+        self.camera_seen = false;
+    }
+
     // ── The frame -----------------------------------------------------------
 
     /// One frame. `camera` is the view centre in world units, or null when the

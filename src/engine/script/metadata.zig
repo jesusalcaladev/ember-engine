@@ -1070,6 +1070,93 @@ pub const bindings = [_]Binding{
         ,
     },
     .{
+        .name = "stream.set_enabled",
+        .module = "stream",
+        .signature = "stream.set_enabled(enabled)",
+        .summary = "Turns entity streaming and off-camera dormancy on or off.",
+        .params = &.{
+            .{ .name = "enabled", .kind = .boolean, .doc = "false leaves every entity exactly where it is" },
+        },
+        .returns = &.{},
+        .example =
+        \\stream.set_enabled(false)  -- keep the whole world resident
+        ,
+    },
+    .{
+        .name = "stream.set_mode",
+        .module = "stream",
+        .signature = "stream.set_mode(mode) -> boolean",
+        .summary = "How residency follows the camera: 'off', 'cells' or 'whole_map'.",
+        .params = &.{
+            .{ .name = "mode", .kind = .string, .doc = "'off', 'cells' or 'whole_map'" },
+        },
+        .returns = &.{
+            .{ .kind = .boolean, .doc = "false when the mode is not one of the three" },
+        },
+        .example =
+        \\stream.set_mode("cells")
+        ,
+    },
+    .{
+        .name = "stream.set_radius",
+        .module = "stream",
+        .signature = "stream.set_radius(load, unload) -> boolean",
+        .summary = "Load and unload radii in world units. Unload must exceed load: the band is the hysteresis.",
+        .params = &.{
+            .{ .name = "load", .kind = .number, .doc = "cells within this distance are loaded" },
+            .{ .name = "unload", .kind = .number, .doc = "cells beyond this are released" },
+        },
+        .returns = &.{
+            .{ .kind = .boolean, .doc = "false when unload <= load" },
+        },
+        .example =
+        \\stream.set_radius(1536, 2048)
+        ,
+    },
+    .{
+        .name = "stream.pin",
+        .module = "stream",
+        .signature = "stream.pin(self, pinned)",
+        .summary = "Pins an actor: it is never streamed out and never goes dormant.",
+        .params = &.{
+            .{ .name = "self", .kind = .actor, .doc = "" },
+            .{ .name = "pinned", .kind = .boolean, .doc = "true to pin, false to release" },
+        },
+        .returns = &.{},
+        .example =
+        \\stream.pin(self, true)  -- this one is the player
+        ,
+    },
+    .{
+        .name = "stream.is_resident",
+        .module = "stream",
+        .signature = "stream.is_resident(self) -> boolean",
+        .summary = "Whether the actor is tracked and currently resident or dormant (false when streamed out).",
+        .params = &.{
+            .{ .name = "self", .kind = .actor, .doc = "" },
+        },
+        .returns = &.{
+            .{ .kind = .boolean, .doc = "true while the entity exists in the world" },
+        },
+        .example =
+        \\if not stream.is_resident(self) then return end
+        ,
+    },
+    .{
+        .name = "stream.stats",
+        .module = "stream",
+        .signature = "stream.stats() -> table",
+        .summary = "Residency counters: what is loaded, what is dormant and what was streamed out.",
+        .params = &.{},
+        .returns = &.{
+            .{ .kind = .table, .doc = "with resident, dormant, streamed_out, cells, loads, unloads, dormant_ticks" },
+        },
+        .example =
+        \\local s = stream.stats()
+        \\print(s.resident, s.dormant, s.streamed_out)
+        ,
+    },
+    .{
         .name = "sprite.rect",
         .module = "sprite",
         .signature = "sprite.rect(self, w, h, r, g, b, a)",
