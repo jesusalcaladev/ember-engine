@@ -978,7 +978,7 @@ fn loadWeave(ui: *ui_driver.UiDriver, allocator: std.mem.Allocator) void {
         return;
     };
     defer res.deinit(allocator);
-    if (!std.mem.eql(u8, res.type_name, "Blueprint")) {
+    if (!std.mem.eql(u8, res.type_name, "Blueprint") and !std.mem.eql(u8, res.type_name, "Weave")) {
         copySentinelMain(status, "not a Blueprint resource");
         return;
     }
@@ -2874,6 +2874,18 @@ pub fn main(init: std.process.Init) !void {
             };
             behaviors.setBehaviorId(@intCast(i + 1), id);
         }
+        // Blueprints append after the Lua list with the same numbering the
+        // runtime uses (config count + filename order), so Play-in-editor
+        // and the exported game resolve `Script {script: N}` identically.
+        {
+            const root = asset_scan.projectRoot();
+            var dir_buf: [512]u8 = undefined;
+            const bp_dir: []const u8 = if (root.len > 0)
+                (std.fmt.bufPrint(&dir_buf, "{s}/blueprints", .{root}) catch "blueprints")
+            else
+                "blueprints";
+            _ = script.weave.loadBlueprintBehaviors(&behaviors, boot_alloc, bp_dir, @intCast(c.scripts.behavior.len + 1));
+        }
         if (behaviors.behaviorCount() != 0) {
             log.info("behaviors: {d} script(s) declared", .{behaviors.behaviorCount()});
         }
@@ -3438,6 +3450,29 @@ pub fn main(init: std.process.Init) !void {
             });
         }
 
+        // The full-control probe fires DOM clicks whose handlers allocate
+        // (queued acts, path buffers): it runs HERE, before the guard arms,
+        // against the previous frame's synced DOM. Inside the frame it
+        // panicked on the tracker like any other boot-allocator use.
+        if (args.ui_probe_all and editor_view != null and frame_count == 2) {
+            const before = editor.layout.left;
+            ui.probeAll();
+            log.info("ui probe ALL: {d} controls fired; workspace={s} dock={s} filter={s} floating={} selected={} panels={}{}{}{} left {d:.0}->{d:.0}", .{
+                ui_driver.action_count - 2,
+                @tagName(editor.workspace),
+                @tagName(ui.dock),
+                std.mem.sliceTo(&ui.current_folder, 0),
+                ui.floating_hierarchy,
+                editor.selection != null,
+                @intFromBool(editor.panels.hierarchy),
+                @intFromBool(editor.panels.inspector),
+                @intFromBool(editor.panels.assets),
+                @intFromBool(editor.panels.console),
+                before,
+                editor.layout.left,
+            });
+        }
+
         // ── The allocation-guarded frame ───────────────────────────────────
         tracker.beginFrame(); // from here on: no allocations outside the arena
         world.lockAllocs(); // ECS growth/query-cache rebuilds defer to unlockAllocs
@@ -3690,24 +3725,6 @@ pub fn main(init: std.process.Init) !void {
         }
         if (editor_view != null) {
             ui.sync(geom, view_w, view_h);
-            if (args.ui_probe_all and frame_count == 2) {
-                const before = editor.layout.left;
-                ui.probeAll();
-                log.info("ui probe ALL: {d} controls fired; workspace={s} dock={s} filter={s} floating={} selected={} panels={}{}{}{} left {d:.0}->{d:.0}", .{
-                    ui_driver.action_count - 2,
-                    @tagName(editor.workspace),
-                    @tagName(ui.dock),
-                    std.mem.sliceTo(&ui.current_folder, 0),
-                    ui.floating_hierarchy,
-                    editor.selection != null,
-                    @intFromBool(editor.panels.hierarchy),
-                    @intFromBool(editor.panels.inspector),
-                    @intFromBool(editor.panels.assets),
-                    @intFromBool(editor.panels.console),
-                    before,
-                    editor.layout.left,
-                });
-            }
             if (args.ui_drag and frame_count == 2) uiDragProbe(&editor, &ui, geom);
             if (args.demo_click_audit and frame_count == 3) ui.clickAudit();
             if (args.demo_platform_pointer and has_window and frame_count == 4) {

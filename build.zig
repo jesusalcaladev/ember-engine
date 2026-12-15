@@ -422,31 +422,12 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
     engine_mod.addImport("audio", audio_mod);
     engine_mod.addImport("assets", assets_mod);
 
-    // The render module declares extern Dawn procs, so anything that links the
-    // engine whole (the runtime, the render tests) needs the libraries. They are
-    // declared once here instead of per-artifact.
-    engine_mod.addLibraryPath(b.path("libs/dawn/build/src/dawn"));
-    engine_mod.addLibraryPath(b.path("libs/dawn/build/src/dawn/native"));
-    engine_mod.linkSystemLibrary("dawn_proc", .{});
-    engine_mod.linkSystemLibrary("dawn_native", .{});
-    engine_mod.addRPath(b.path("libs/dawn/build/src/dawn"));
-    engine_mod.addRPath(b.path("libs/dawn/build/src/dawn/native"));
     engine_mod.linkSystemLibrary("X11", .{});
     // Sokol implementation TU (see src/engine/render/sokol_impl.c). Declared
     // on engine_mod — the one module every windowed binary already imports —
     // so the C file compiles once per binary, like the Dawn libraries did.
     addSokolImpl(b, engine_mod);
 
-    // Dawn (WebGPU C API): shared libs from the bootstrap build tree.
-    // Linked directly and exposed via runpath so the binary finds them at
-    // runtime without LD_LIBRARY_PATH. Dawn's own build rpath resolves its
-    // transitive deps (abseil, tint, ...).
-    runtime_mod.addLibraryPath(b.path("libs/dawn/build/src/dawn"));
-    runtime_mod.addLibraryPath(b.path("libs/dawn/build/src/dawn/native"));
-    runtime_mod.linkSystemLibrary("dawn_proc", .{});
-    runtime_mod.linkSystemLibrary("dawn_native", .{});
-    runtime_mod.addRPath(b.path("libs/dawn/build/src/dawn"));
-    runtime_mod.addRPath(b.path("libs/dawn/build/src/dawn/native"));
 
     // GLFW 3.4 built statically (X11 backend only in M0).
     const glfw_files = [_][]const u8{
@@ -693,12 +674,6 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
     // the tier's built-in `shadow_resolution` and kept reporting 2048 after the
     // default moved to 1024 — a benchmark of a configuration nobody ships.
     light_bench_mod.addImport("project", project_mod);
-    // The engine module declares the Dawn externs, so anything linking it needs
-    // the libraries — declared once on `engine_mod`, which this shares.
-    light_bench_mod.addLibraryPath(b.path("libs/dawn/build/src/dawn"));
-    light_bench_mod.addLibraryPath(b.path("libs/dawn/build/src/dawn/native"));
-    light_bench_mod.linkSystemLibrary("dawn_proc", .{});
-    light_bench_mod.linkSystemLibrary("dawn_native", .{});
     // The light bench links the render module without the engine boundary,
     // so it needs the Sokol TU on its own root (see addSokolImpl).
     addSokolImpl(b, light_bench_mod);
@@ -865,50 +840,58 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
     export_step.dependOn(&config_install.step);
 
     // ── Tests ───────────────────────────────────────────────────────────────
-    // ── WGSL validation: every shader, every build ─────────────────────────────
+    // ── GLSL validation: every shader program, every build ───────────────────
     //
-    // Dawn ships tint (C++) and this repo vendors it, so there is no reason to
-    // write shaders against a spec and hope. A WGSL file that does not compile
-    // is a runtime validation failure -- a blank screen with nothing in the log
-    // to explain it -- so `zig build test` runs tint over every shader below,
-    // and a new file has to be added to this list to be built at all. That is
-    // the guard: an unlisted shader is not silently unchecked, it is absent.
-    //
-    // tint and not a Rust tool: the engine is heading for console exports, and a
-    // C/C++ validator is one less foreign dependency to port. It has already
-    // caught bugs in this repo's own shaders -- a `vec2f(vec3u)` that is not a
-    // conversion, an `and` that is not `&&`, a fragment stage reading a bare
-    // `shape` instead of `in.shape` -- all of which would have been blank
-    // screens with nothing in the log.
-    const shaders_step = b.step("shaders", "Validate every WGSL shader with Dawn's tint");
+    // A shader that does not compile is a runtime validation failure -- a
+    // blank screen with nothing in the log to explain it -- so `zig build
+    // test` runs glslangValidator over every program below (linking the
+    // vertex+fragment pair, not just compiling stages), and a new shader has
+    // to be added to this list to be built at all. That is the guard: an
+    // unlisted shader is not silently unchecked, it is absent. (This step
+    // replaces the Dawn tint pass that validated the old WGSL set.)
+    const shaders_step = b.step("shaders", "Validate every GLSL shader program with glslangValidator");
+    const shader_dir = "src/engine/render/shaders/";
     inline for (.{
-        "src/engine/render/shaders/quad.wgsl",
-        "src/engine/render/shaders/sprite.wgsl",
-        "src/engine/render/shaders/smaa.wgsl",
-        "src/engine/render/shaders/light.wgsl",
-        "src/engine/render/shaders/post.wgsl",
-        "src/engine/render/shaders/lit.wgsl",
-        // M9: the GPU particle shaders. They are in the list because a WGSL
-        // file that does not compile is a blank screen with nothing in the log
-        // to explain it, and the GPU path is the one the null backend cannot
-        // check for us.
-        "src/engine/render/shaders/particle_sim.wgsl",
-        "src/engine/render/shaders/particle_draw.wgsl",
-        // M14R: RmlUI UI pass; tint catches blank-screen typos like the others.
-        "src/engine/render/shaders/ui.wgsl",
-    }) |rel| {
-        // Zig 0.17 removed `LazyPath.getPath`. The shader files are repo-local
-        // and the command runs with the build root as its cwd, so a path is a
-        // path: one less abstraction between a WGSL typo and the error.
-        const run = b.addSystemCommand(&.{"libs/dawn/build/tint"});
-        run.addFileArg(b.path(rel));
+        .{ "quad.vert", "quad.frag" },
+        .{ "sprite.vert", "sprite_textured.frag" },
+        .{ "sprite.vert", "sprite_solid.frag" },
+        .{ "light.vert", "light.frag" },
+        .{ "fullscreen.vert", "post_bright.frag" },
+        .{ "fullscreen.vert", "post_blur_h.frag" },
+        .{ "fullscreen.vert", "post_blur_v.frag" },
+        .{ "fullscreen.vert", "post_composite.frag" },
+        .{ "fullscreen.vert", "post_copy.frag" },
+        .{ "fullscreen.vert", "smaa_edge.frag" },
+        .{ "fullscreen.vert", "smaa_weights.frag" },
+        .{ "fullscreen.vert", "smaa_blend.frag" },
+        .{ "fullscreen.vert", "smaa_copy.frag" },
+        .{ "fullscreen.vert", "lit_blur_h.frag" },
+        .{ "fullscreen.vert", "lit_blur_v.frag" },
+        .{ "fullscreen.vert", "lit_resolve.frag" },
+        .{ "particle_draw.vert", "particle_draw.frag" },
+        .{ "ui.vert", "ui.frag" },
+    }) |pair| {
+        const run = b.addSystemCommand(&.{"glslangValidator"});
+        run.addFileArg(b.path(shader_dir ++ pair[0]));
+        run.addFileArg(b.path(shader_dir ++ pair[1]));
         run.expectExitCode(0);
         shaders_step.dependOn(&run.step);
     }
-
+    // The compute simulation ships two entry points from one source
+    // (selected by a define the backend prepends); validate both shapes.
+    {
+        const sim_run = b.addSystemCommand(&.{ "glslangValidator", "-l" });
+        sim_run.addFileArg(b.path(shader_dir ++ "particle_sim.comp"));
+        sim_run.expectExitCode(0);
+        shaders_step.dependOn(&sim_run.step);
+        const spawn_run = b.addSystemCommand(&.{ "glslangValidator", "-l", "-DPARTICLE_SPAWN_MAIN" });
+        spawn_run.addFileArg(b.path(shader_dir ++ "particle_sim.comp"));
+        spawn_run.expectExitCode(0);
+        shaders_step.dependOn(&spawn_run.step);
+    }
 
     const test_step = b.step("test", "Run the engine core and ECS tests");
-    // Every shader is validated before the tests run: a WGSL file that does not
+    // Every shader is validated before the tests run: a GLSL file that does not
     // compile is a runtime validation failure, which is a blank screen with
     // nothing in the log to explain it, so this is not optional.
     test_step.dependOn(shaders_step);
@@ -1119,13 +1102,6 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
     editor_ui_mod.addImport("assets", assets_mod);
     editor_ui_mod.addImport("session", session_mod);
     editor_ui_mod.addImport("project", project_mod);
-    // Dawn libraries
-    editor_ui_mod.addLibraryPath(b.path("libs/dawn/build/src/dawn"));
-    editor_ui_mod.addLibraryPath(b.path("libs/dawn/build/src/dawn/native"));
-    editor_ui_mod.linkSystemLibrary("dawn_proc", .{});
-    editor_ui_mod.linkSystemLibrary("dawn_native", .{});
-    editor_ui_mod.addRPath(b.path("libs/dawn/build/src/dawn"));
-    editor_ui_mod.addRPath(b.path("libs/dawn/build/src/dawn/native"));
     // LuaJIT
     editor_ui_mod.addIncludePath(.{ .cwd_relative = "/usr/include/luajit-2.1" });
     editor_ui_mod.linkSystemLibrary("luajit-5.1", .{});
@@ -1274,7 +1250,7 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
     // atlas upload. This is a deliberate widening of the isolation the comment
     // below describes, and it is worth naming the trade: the render suite now
     // stops compiling if `assets` stops compiling. `assets` is a plain module
-    // with no host coupling, which is the line this draws; `backend_dawn` is
+    // with no host coupling, which is the line this draws; the graphics backends are
     // excluded because it pulls in GLFW, X11 and inotify, and those are edited
     // far more often than the renderer is.
     render_test_mod.addImport("assets", assets_mod);

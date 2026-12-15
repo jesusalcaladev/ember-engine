@@ -2,8 +2,8 @@
 uid = "asset_00000000000000ab"
 type = "Material"
 version = 1
-deps = ["res://shaders/dissolve.wgsl", "res://shaders/dissolve.ember"]
-shader = "res://shaders/dissolve.wgsl"
+deps = ["res://shaders/dissolve.glsl", "res://shaders/dissolve.ember"]
+shader = "res://shaders/dissolve.glsl"
 blend = "alpha"
 priority = 0
 params = { threshold = 0.35, edge_color = (1.0, 0.55, 0.1, 1.0) }

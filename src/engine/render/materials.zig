@@ -122,7 +122,7 @@ pub fn loadMaterialsDir(
         var schema_res_storage: assets.resource.Resource = empty_res;
         var schema_owned: ?assets.resource.Resource = null;
         defer if (schema_owned) |*sr| sr.deinit(allocator);
-        if (std.mem.endsWith(u8, clean_shader, ".wgsl")) {
+        if (std.mem.endsWith(u8, clean_shader, ".glsl") or std.mem.endsWith(u8, clean_shader, ".wgsl")) {
             var sbuf: [256]u8 = undefined;
             const spath = std.fmt.bufPrint(&sbuf, "{s}.ember", .{clean_shader[0 .. clean_shader.len - 5]}) catch clean_shader;
             if (read_fn(read_ctx, allocator, spath)) |sbytes| {

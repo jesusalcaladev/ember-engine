@@ -125,9 +125,9 @@ pub const MaskRect = struct {
 /// field being reordered or a `bool` sneaking in as a byte is a wire-format bug
 /// that a shader reading the wrong offset would turn into garbage geometry.
 pub const LightInstance = extern struct {
-    // The field ORDER is not free. `backend_dawn.zig` declares vertex
-    // attributes at 0/8/16/24/32/40/56/64/68 and `light.wgsl`'s `LightIn`
-    // reads the same offsets, so this layout is a three-way contract: change one
+    // The field ORDER is not free. The graphics backend declares vertex
+    // attributes at 0/8/16/24/32/40/56/64/68 and `light.vert`'s inputs
+    // read the same offsets, so this layout is a three-way contract: change one
     // and the other two must change with it, or the GPU reads a light whose half
     // extents are actually its colour.
     //

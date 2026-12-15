@@ -1,7 +1,8 @@
 # ROADMAP — `ember` 2D Engine
 
-Stack: **Zig** + **Dawn (WebGPU)** + **Box2D v3** + **LuaJIT** + **miniaudio** + **Dear ImGui + ImGuizmo**.
+Stack: **Zig** + **Sokol (OpenGL)** + **Box2D v3** + **LuaJIT** + **miniaudio** + **RmlUI** (single UI surface, editor and game).
 Object model: **Actor+ECS hybrid** — Actor + Components + Signals on top, data-oriented ECS hidden underneath.
+Window/input stays on **GLFW** (not `sokol_app`): sokol_app's callback loop would force restructuring both monolithic main loops, and it has no gamepad — GLFW covers input completely today. Graphics are Sokol's; the window layer is a separable, later decision.
 Gameplay: **Lua-first** (LuaJIT on desktop; Lua 5.4 as the Web backend, see Risks).
 Quality rules: **spec.md is law** — no milestone closes by breaking a budget.
 
@@ -22,19 +23,19 @@ Quality rules: **spec.md is law** — no milestone closes by breaking a budget.
   - Game systems are re-entrant and pausable from the editor.
   - Scene-state snapshot on entering Play and exact restore on Stop.
 - **The editor never bills its cost to the game**: separate allocators; the editor overlay has its own budget (spec §2) and disappears entirely in exports.
-- **v1 targets: Windows, Linux and Web — only those three.** Consoles and macOS stay post-1.0 (see §Post-1.0); the render and platform abstractions keep them possible without promising anything.
+- **v1 targets: Linux (shipped) and Windows — only those.** Web and consoles are post-1.0 (the WebGPU backend was dropped with Dawn); the render and platform abstractions keep them possible without promising anything.
 
 ---
 
 ## Phases
 
 ### M0 — Foundations
-**Goal**: compile, open a window, paint with Dawn, correct loop.
+**Goal**: compile, open a window, paint with the graphics backend, correct loop.
 
-- `build.zig` + pinned dependency fetch: Dawn, Box2D v3, LuaJIT, miniaudio, cimgui/ImGuizmo.
+- `build.zig` + pinned dependency fetch: Sokol, Box2D v3, LuaJIT, miniaudio, RmlUI.
 - Platform layer: window + raw input events + time.
 - Game loop: fixed 60 Hz timestep with accumulator + decoupled rendering.
-- Dawn: device/swapchain, clear, an animated quad.
+- Renderer: device/swapchain, clear, an animated quad.
 - Frame arena (per-frame arena, O(1) reset), logging, basic profiler with CPU zones.
 
 **Acceptance criteria**: animated quad at 60 FPS; frame times p50/p99 logged on exit; zero-allocation assert in the frame loop passes.
@@ -67,7 +68,7 @@ Quality rules: **spec.md is law** — no milestone closes by breaking a budget.
 
 **Batching: why the default does not sort.** A per-frame comparison sort of 50k sprites costs ~200 ms of pure cache misses (measured: insertion sort first, heap sort after), against ~30 µs for a counting sort by layer and ~0 for the fast path. So: the emitter writes instances directly when the scene is already layer-monotonic (the normal case — painter's order IS layer order); `by_layer` uses the O(n) counting sort; `front_to_back` / `back_to_front` are opt-in per scene and are documented as costing O(n log n).
 
-**Status: closed.** `zig build bench` measures the ECS criteria; `zig build test` covers the batcher, the atlas packer and the Dawn binding layouts (89 tests); the runtime prints the M2 acceptance numbers on exit:
+**Status: closed.** `zig build bench` measures the ECS criteria; `zig build test` covers the batcher, the atlas packer and the binding layouts (89 tests); the runtime prints the M2 acceptance numbers on exit:
 
 | Criterion (spec §2/§4) | Budget | Measured (this machine, 1280x720) |
 |---|---|---|
@@ -553,11 +554,11 @@ Docs: [asset-pipeline](docs/reference/asset-pipeline.md).
 - **Automatic occluder SDFs**: importing a sprite generates the distance field (alpha threshold) with zero dev action; manual overrides (`occluder = "none"` | custom polygon) for maximum optimization.
 - `Light2D`: point, **spot** (cone + penumbra), directional; additive light pass.
 - Shadows: 1D shadow maps / SDF depending on the light type.
-- **Radiance Cascades (2D GI)** in Dawn compute, **amortized** across frames.
+- **Radiance Cascades (2D GI)** in GPU compute, **amortized** across frames.
 
 **Criteria**: demo with 20 lights + GI active within budget (GPU ≤ 6 ms on iGPU); auto/manual SDF toggle works; GI cost ≤ 1.5 ms GPU/frame amortized.
 
-**Status: planned, not implemented.** The cascade compute pass was removed (see the note in `src/engine/render/backend_dawn.zig`); the shipped GI today is the interim fake bounce (`Lighting.addBounceLights`) over the 1D shadow path. The criteria above are the reintroduction gate: a real cascade pass (Dawn compute, half-resolution, amortized — the GPU particle compute path is the precedent) lands only when measured within budget on the reference iGPU, and no doc may present it as present tense until then.
+**Status: planned, not implemented.** The cascade compute pass was removed (see the note in `src/engine/render/backend_sokol.zig`); the shipped GI today is the interim fake bounce (`Lighting.addBounceLights`) over the 1D shadow path. The criteria above are the reintroduction gate: a real cascade pass (GPU compute, half-resolution, amortized — the GPU particle compute path is the precedent) lands only when measured within budget on the reference iGPU, and no doc may present it as present tense until then.
 
 ### M8 — Audio
 - miniaudio on its own thread (RT-safe); `SoundEmitter2D` with panning and 2D attenuation.
@@ -619,12 +620,12 @@ Docs: [audio-system](docs/reference/audio-system.md),
 
 **Criteria**: particle scene within budget; zero allocations per frame.
 
-### M10 — Export: Windows, Linux, Web
-**Goal**: the same game runs on all three targets.
+### M10 — Export: Windows, Linux (Web post-1.0)
+**Goal**: the same game runs on the desktop targets.
 
-- **Windows x86_64**: single `.exe` binary + `.pak`, fully static, D3D12 backend (Dawn).
-- **Linux x86_64**: single binary, Vulkan backend, Wayland + X11 fallback.
-- **Web**: WASM + **WebGPU** via Dawn/emscripten; Zig core compiled to a wasm object and linked with emcc; **Lua 5.4** scripting backend (see Risks).
+- **Windows x86_64**: single `.exe` binary + `.pak`, fully static, D3D11 backend (Sokol).
+- **Linux x86_64**: single binary, OpenGL backend (Sokol), X11 (Wayland via GLFW follows).
+- **Web**: post-1.0. The WebGPU backend was dropped with Dawn; a web target needs a new decision (see Risks).
 - Standalone player runtime: data-driven initial scene, no editor, no external dependencies.
 
 **Criteria**: the full demo runs on the 3 targets within budget (Web: load < 10 s, RAM ≤ 200 MB, 60 FPS on reference Chrome).
@@ -636,8 +637,8 @@ the VFS to pak-only, and reads the scene, `project.config`, scripts, fonts and
 decoded audio through it. Verified outside the project tree with the bundle:
 `assets: mounted game.pak (pak-only)` and `scene 'samples/scene.zson': 28
 entities`, while a scene that exists on disk but not in the pak reports
-`FileNotFound`. Still open: a single static binary (Dawn is linked shared; the
-static build is in progress), streaming audio, and the Windows/Web targets.
+`FileNotFound`. Still open: streaming audio and the Windows target. (The Sokol binary links only
+system GL/X11, so "no external dependencies" now means no vendored shared libs.)
 
 ### M11 — Optimization + performance CI
 - Bench suite: 3 canonical scenes (static sprites; lights + GI; physics + behaviors) running in CI on the 3 targets.
@@ -873,14 +874,14 @@ Detected while auditing the roadmap against what a general engine needs. Not yet
 ---
 
 ## Post-1.0 (explicitly out of focus now)
-- macOS, mobile and **consoles** (Switch/PS/Xbox): Dawn/WebGPU + the platform layer keep them viable, but nothing is promised or designed for them until v1.0 closes.
+- macOS, mobile and **consoles** (Switch/PS/Xbox): Sokol's Metal/D3D11 backends + the platform layer keep them viable, but nothing is promised or designed for them until v1.0 closes.
 - LSP server + VS Code extension with real go-to-definition (v1 ships LuaLS stubs only).
 
 ## Risks and mitigations
 
 | Risk | Mitigation |
 |---|---|
-| Dawn's API changes | Pinned commits + our own wrapper (`render/`); never use Dawn directly outside of it |
+| Sokol's API changes | Pinned commit (`libs/sokol.commit`) + our own wrapper (`render/`); never use Sokol directly outside of it |
 | **LuaJIT does not support WASM** | The `script/` layer abstracts the VM: LuaJIT backend (native) and Lua 5.4 (Web), same public API |
 | Radiance Cascades is heavy on iGPU | Half-resolution cascades + amortized update; shadows-only fallback |
 | Play-in-editor complexity | Bit-exact snapshot is an M1 requirement, not deferred; M5 only consumes that infra |

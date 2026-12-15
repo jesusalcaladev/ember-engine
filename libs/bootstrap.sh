@@ -4,13 +4,12 @@
 # Usage:  bash libs/bootstrap.sh
 #
 # - cmake/ninja: local binaries in .tools/ (never touches the system)
-# - jinja2: local venv in .tools/venv (required by Dawn's build)
 # - GLFW: shallow clone of release 3.4
-# - Dawn: shallow clone of the commit pinned in libs/dawn.commit + shared
-#         Release build + install into libs/dawn/install
+# - Sokol: shallow clone of the commit pinned in libs/sokol.commit
+#   (single headers, no build step — the graphics backend)
 #
 # Idempotent: re-running does not re-download what is already present.
-# libs/dawn.commit is the single source of truth for the Dawn version.
+# libs/sokol.commit is the single source of truth for the Sokol version.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -19,7 +18,7 @@ LIBS="$ROOT/libs"
 mkdir -p "$TOOLS" "$LIBS"
 
 echo "==> Local tools in $TOOLS"
-export PATH="$TOOLS/cmake/bin:$TOOLS:$TOOLS/venv/bin:$PATH"
+export PATH="$TOOLS/cmake/bin:$TOOLS:$PATH"
 
 # --- cmake (official binary) ------------------------------------------------
 if [ ! -x "$TOOLS/cmake/bin/cmake" ]; then
@@ -44,13 +43,6 @@ if [ ! -x "$TOOLS/ninja" ]; then
   rm -f "$TOOLS/ninja.zip"
 fi
 
-# --- venv with jinja2 (Dawn's generator needs it) ---------------------------
-if [ ! -x "$TOOLS/venv/bin/python" ]; then
-  echo "==> Creating venv with jinja2"
-  python3 -m venv "$TOOLS/venv"
-  "$TOOLS/venv/bin/pip" -q install jinja2
-fi
-
 # --- GLFW 3.4 ----------------------------------------------------------------
 if [ ! -d "$LIBS/glfw/.git" ]; then
   echo "==> Cloning GLFW 3.4"
@@ -58,23 +50,8 @@ if [ ! -d "$LIBS/glfw/.git" ]; then
 fi
 echo "glfw commit: $(git -C "$LIBS/glfw" rev-parse HEAD)"
 
-# --- Dawn (pinned commit) ----------------------------------------------------
-PIN="$(tr -d '[:space:]' < "$LIBS/dawn.commit")"
-if [ ! -d "$LIBS/dawn/.git" ]; then
-  echo "==> Cloning Dawn @ $PIN"
-  git init -q "$LIBS/dawn"
-  git -C "$LIBS/dawn" remote add origin https://github.com/google/dawn
-  git -C "$LIBS/dawn" fetch -q --depth 1 origin "$PIN"
-  git -C "$LIBS/dawn" checkout -q --detach FETCH_HEAD
-elif [ "$(git -C "$LIBS/dawn" rev-parse HEAD)" != "$PIN" ]; then
-  echo "==> Checking out the pinned Dawn commit $PIN"
-  git -C "$LIBS/dawn" fetch -q --depth 1 origin "$PIN"
-  git -C "$LIBS/dawn" checkout -q --detach FETCH_HEAD
-fi
-echo "dawn commit: $(git -C "$LIBS/dawn" rev-parse HEAD)"
-
 # --- Box2D v3 (M4 physics) ---------------------------------------------------
-# Pinned by TAG in libs/box2d.commit, unlike Dawn (pinned by commit): Box2D
+# Pinned by TAG in libs/box2d.commit, unlike Sokol (pinned by commit): Box2D
 # publishes tags, and a release tag is a far more stable thing to pin than a
 # SHA on a moving branch.
 B2PIN="$(tr -d '[:space:]' < "$LIBS/box2d.commit")"
@@ -166,7 +143,7 @@ fi
 echo "box2d installed: $(ls "$LIBS/box2d/install/lib" 2>/dev/null | tr '\n' ' ')"
 
 # --- RmlUI + FreeType (M14R+: the single UI toolkit) -----------------------
-# Pinned by commit in libs/rmlui.commit + libs/freetype.commit, like Dawn.
+# Pinned by commit in libs/rmlui.commit + libs/freetype.commit, like Sokol.
 # RmlUI MUST be built with Zig's C++ compiler and LuaJIT's headers first on the
 # include path: -isystem puts /usr/include/lua.h (5.5) ahead of LuaJIT and the
 # bindings then reference Lua 5.2+ symbols LuaJIT does not have.
@@ -228,40 +205,5 @@ if [ ! -f "$LIBS/rmlui/install/lib/librmlui_lua.a" ]; then
   cmake --build "$LIBS/rmlui/build" --target install
 fi
 echo "rmlui: $(ls "$LIBS/rmlui/install/lib" 2>/dev/null | tr '\n' ' ')"
-
-# SwiftShader (software Vulkan) is not in Dawn's fetch script list: pull the
-# DEPS-pinned commit shallowly when missing, so DAWN_ENABLE_SWIFTSHADER has
-# sources to build and laptops without a GPU still get a Dawn adapter.
-SWIFT_REV="1e80438d2b93ef36a7c05f8d2b81233bac0e3d16"  # DEPS: third_party/swiftshader
-if [ ! -f "$LIBS/dawn/third_party/swiftshader/CMakeLists.txt" ]; then
-  echo "==> Fetching SwiftShader sources ($SWIFT_REV)"
-  rm -rf "$LIBS/dawn/third_party/swiftshader"
-  git init -q "$LIBS/dawn/third_party/swiftshader"
-  git -C "$LIBS/dawn/third_party/swiftshader" fetch --depth 1 \
-    https://swiftshader.googlesource.com/SwiftShader "$SWIFT_REV"
-  git -C "$LIBS/dawn/third_party/swiftshader" checkout -q FETCH_HEAD
-fi
-
-echo "==> Configuring Dawn (dependency fetch included)"
-cmake -S "$LIBS/dawn" -B "$LIBS/dawn/build" -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DBUILD_SHARED_LIBS=ON \
-  -DDAWN_BUILD_MONOLITHIC_LIBRARY=OFF \
-  -DDAWN_FETCH_DEPENDENCIES=ON \
-  -DDAWN_BUILD_EXAMPLES=OFF \
-  -DDAWN_BUILD_TESTS=OFF \
-  -DDAWN_ENABLE_DESKTOP_GL=OFF \
-  -DDAWN_ENABLE_OPENGLES=OFF \
-  -DDAWN_ENABLE_VULKAN=ON \
-  -DDAWN_ENABLE_SWIFTSHADER=ON \
-  -DDAWN_ENABLE_NULL=ON \
-  -DDAWN_USE_X11=ON \
-  -DCMAKE_INSTALL_PREFIX="$LIBS/dawn/install"
-
-echo "==> Building Dawn (this takes several minutes)"
-cmake --build "$LIBS/dawn/build" -j"$(nproc)"
-
-echo "==> Installing Dawn into $LIBS/dawn/install"
-cmake --install "$LIBS/dawn/build"
 
 echo "==> Bootstrap complete"

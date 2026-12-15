@@ -33,7 +33,7 @@
 //! references is a file whose tests are compiled but never run, which is how the
 //! null backend's light-pass test disappeared the first time round.
 //!
-//! `backend_dawn` is deliberately NOT referenced. It imports the platform layer
+//! The graphics backend is deliberately NOT referenced. It imports the platform layer
 //! — inotify, GLFW, X11 — which is edited far more often than the renderer, and
 //! a subsystem's tests should not stop running because an unrelated file does not
 //! compile. The Dawn path is covered by `zig build` and by the acceptance runner.

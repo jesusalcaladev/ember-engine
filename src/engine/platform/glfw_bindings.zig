@@ -290,6 +290,5 @@ pub extern fn glfwSetClipboardString(window: *GLFWwindow, text: [*:0]const u8) v
 pub extern fn glfwGetClipboardString(window: *GLFWwindow) ?[*:0]const u8;
 pub extern fn glfwGetPlatform() c_int;
 
-// Native access (for creating the WebGPU surface; X11 only in M0)
-pub extern fn glfwGetX11Display() ?*anyopaque;
-pub extern fn glfwGetX11Window(window: *GLFWwindow) u32;
+// (Native X11 accessors were removed with the Dawn surface; the Sokol
+// backend draws into the GLFW GL context instead.)

@@ -515,7 +515,7 @@ pub const Backend = struct {
 
         var desc = std.mem.zeroes(sg.sg_desc);
         desc.environment.defaults.color_format = FMT_RGBA8;
-        desc.environment.defaults.depth_format = FMT_DEPTH_STENCIL;
+        desc.environment.defaults.depth_format = FMT_NONE; // no pass in this engine uses a depth attachment; one rule for every pipeline
         desc.environment.defaults.sample_count = 1;
         desc.logger.func = sokolLog;
         sg.sg_setup(&desc);
@@ -601,7 +601,6 @@ pub const Backend = struct {
                 },
                 .stride = 24,
                 .per_instance = false,
-                .depth_format = FMT_DEPTH_STENCIL,
                 .index_type = sg.SG_INDEXTYPE_UINT16,
             });
         }
@@ -632,8 +631,8 @@ pub const Backend = struct {
         // SMAA / post / lit fullscreen pipelines.
         self.smaa_pipeline_edge = makeFullscreen(smaa_edge_fs, &.{ .{ .name = "src_tex" }, .{ .name = "weights_tex" } });
         self.smaa_pipeline_weights = makeFullscreen(smaa_weights_fs, &.{.{ .name = "src_tex" }});
-        self.smaa_pipeline_blend = makeFullscreenDepth(smaa_blend_fs, &.{ .{ .name = "src_tex" }, .{ .name = "weights_tex" } }, FMT_DEPTH_STENCIL);
-        self.smaa_pipeline_copy = makeFullscreenDepth(smaa_copy_fs, &.{.{ .name = "src_tex" }}, FMT_DEPTH_STENCIL);
+        self.smaa_pipeline_blend = makeFullscreenDepth(smaa_blend_fs, &.{ .{ .name = "src_tex" }, .{ .name = "weights_tex" } }, FMT_NONE);
+        self.smaa_pipeline_copy = makeFullscreenDepth(smaa_copy_fs, &.{.{ .name = "src_tex" }}, FMT_NONE);
 
         self.post_pipeline_bright = makePost(post_bright_fs, false);
         self.post_pipeline_blur_h = makePost(post_blur_h_fs, false);
@@ -664,7 +663,6 @@ pub const Backend = struct {
                 },
                 .stride = @sizeOf(render.UiVertex),
                 .per_instance = false,
-                .depth_format = FMT_DEPTH_STENCIL,
             });
         };
 

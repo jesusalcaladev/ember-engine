@@ -714,3 +714,75 @@ test "unreachable node is an error, not silently dropped" {
     try testing.expectError(error.InvalidBlueprint, compile(testing.allocator, &res, &diag));
     try testing.expectEqual(@as(u32, 2), diag.node_id);
 }
+
+// ── Runtime registration (F4 completion) ────────────────────────────────────
+//
+// A compiled blueprint IS a behavior: the generated Lua goes through the
+// exact `Behaviors.load` path a hand-written script takes (same VM, same
+// hot-reload-by-recache, same `self` state). Registration appends after the
+// config-declared Lua behaviors: the caller passes the first free component
+// id (`scripts.behavior.len + 1`), files are taken in filename order, and a
+// file that fails to parse/compile keeps its slot EMPTY (ids stay stable —
+// a broken blueprint must not renumber the ones after it, the same rule the
+// config list follows when a script file is missing).
+
+const behavior_mod = @import("behavior.zig");
+const log = @import("core").log.scoped("weave");
+
+/// Scans `dir_path` for `*.ember` Blueprint resources, compiles each, and
+/// registers it as a behavior under the virtual name
+/// `blueprints/<stem>.lua`. Returns how many registered. Missing directory
+/// is not an error (a project without blueprints is normal).
+pub fn loadBlueprintBehaviors(behaviors: *behavior_mod.Behaviors, allocator: std.mem.Allocator, dir_path: []const u8, first_component_id: u32) u32 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return 0;
+    defer dir.close(io);
+
+    var names: std.ArrayList([]u8) = .empty;
+    defer {
+        for (names.items) |n| allocator.free(n);
+        names.deinit(allocator);
+    }
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, ".ember")) continue;
+        const owned = allocator.dupe(u8, entry.name) catch continue;
+        names.append(allocator, owned) catch {
+            allocator.free(owned);
+            continue;
+        };
+    }
+    std.mem.sort([]u8, names.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+
+    var registered: u32 = 0;
+    for (names.items, 0..) |name, idx| {
+        const component_id = first_component_id + @as(u32, @intCast(idx));
+        var path_buf: [1024]u8 = undefined;
+        const full = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir_path, name }) catch continue;
+        const bytes = std.Io.Dir.cwd().readFileAlloc(io, full, allocator, .limited(4 << 20)) catch continue;
+        defer allocator.free(bytes);
+        var diag: resource.Diag = .{};
+        var res = resource.parse(allocator, bytes, &diag) catch continue;
+        defer res.deinit(allocator);
+        if (!std.mem.eql(u8, res.type_name, "Blueprint") and !std.mem.eql(u8, res.type_name, "Weave")) continue;
+        var cdiag: Diag = .{};
+        const generated = compile(allocator, &res, &cdiag) catch {
+            log.warn("blueprint '{s}' does not compile (node {d}: {s}); component id {d} left empty", .{ name, cdiag.node_id, cdiag.message(), component_id });
+            continue;
+        };
+        defer allocator.free(generated);
+        const stem = name[0 .. name.len - ".ember".len];
+        var vname_buf: [512]u8 = undefined;
+        const vname = std.fmt.bufPrint(&vname_buf, "blueprints/{s}.lua", .{stem}) catch continue;
+        const id = behaviors.load(vname, generated) catch continue;
+        behaviors.setBehaviorId(component_id, id);
+        log.info("blueprint '{s}' registered as behavior id {d} (component script {d})", .{ name, id, component_id });
+        registered += 1;
+    }
+    return registered;
+}

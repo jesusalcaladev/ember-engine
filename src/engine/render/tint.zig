@@ -34,7 +34,7 @@ const std = @import("std");
 const testing = std.testing;
 
 /// The mix the post pass applies. The numbers are the WIRE codes: they are what
-/// `backend_dawn` writes into the uniform, so they are pinned here (0 off,
+/// the graphics backend writes into the uniform, so they are pinned here (0 off,
 /// 1 multiply, 2 add, 3 alpha) rather than left implicit in two files.
 pub const Mode = enum(u8) {
     off = 0,
@@ -122,7 +122,7 @@ test "clear disables and forgets the colour" {
 }
 
 test "the mode wire codes are the ones the uniform carries" {
-    // These numbers cross into `backend_dawn` as `@intFromEnum`, so a reorder
+    // These numbers cross into the graphics backend as `@intFromEnum`, so a reorder
     // here is a silent remap of every tinted scene. Pinned deliberately.
     try testing.expectEqual(@as(u8, 0), @intFromEnum(Mode.off));
     try testing.expectEqual(@as(u8, 1), @intFromEnum(Mode.multiply));

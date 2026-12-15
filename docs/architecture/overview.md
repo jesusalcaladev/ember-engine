@@ -1,7 +1,7 @@
 # Ember Engine — Architecture Overview
 
 Ember is a proprietary 2D game engine by **Daara Studios**, written in Zig with a
-Dawn (WebGPU) renderer, Box2D v3 physics and LuaJIT scripting. This document
+Sokol (OpenGL) renderer, Box2D v3 physics and LuaJIT scripting. This document
 describes the engine's hybrid Actor+ECS architecture, its design philosophy,
 and how the layers connect.
 
@@ -53,7 +53,7 @@ The engine is built on a few core principles:
 │  profiler, loop, log     │  Components, Queries, Hierarchy           │
 │                          │  Signals, .zson                           │
 ├──────────────────────────┴──────────────────────────────────────────┤
-│              platform (GLFW)  ·  render (Dawn / null)                │
+│              platform (GLFW)  ·  render (Sokol / null)               │
 └─────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -71,7 +71,7 @@ pub const render2d = @import("render/2d.zig");
 pub const script = @import("script");
 ```
 
-Dawn and GLFW stay hidden behind `platform`/`render` (spec §7). `core` and
+Sokol and GLFW stay hidden behind `platform`/`render` (spec §7). `core` and
 `ecs` are separate build modules so each can be compiled and tested on its own.
 
 ---
@@ -276,7 +276,7 @@ separate window is forbidden by design.
 | `core/` | Foundations: math, arena, tracker, profiler, loop, log, time |
 | `ecs/` | Archetypes, queries, hierarchy, signals, actor, `.zson` |
 | `platform/` | Window + input (GLFW bindings) |
-| `render/` | Renderer interface + Dawn/null backends + WebGPU bindings |
+| `render/` | Renderer interface + Sokol/null backends + GLSL shaders |
 | `script/` | LuaJIT scripting layer (behaviors, bindings, metadata) |
 | `runtime/` | The `ember` executable (the game target) |
 | `bench/` | Benchmark suite: the acceptance criteria, measured |

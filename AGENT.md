@@ -1,6 +1,6 @@
 # AGENT.md — how to work in this repository
 
-**Ember** is a 2D game engine written in Zig (Dawn/WebGPU, Box2D, LuaJIT). This file is the contract between the engine and whoever — human or agent — is changing it.
+**Ember** is a 2D game engine written in Zig (Sokol/OpenGL, Box2D, LuaJIT). This file is the contract between the engine and whoever — human or agent — is changing it.
 
 Read it before you touch anything. It is short on purpose.
 
@@ -44,7 +44,7 @@ What does **not** belong in `docs/`:
 ## 2. The engine's shape
 
 - **Zig 0.17**, no GC, no allocations in the frame loop (spec §3.1). Zig 0.17 removed `@cImport`, `a ** b` and `std.fmt.bufPrintZ`; the build uses `translate-c` and the comptime helpers in `src/engine/core/{type_info,fmt}_compat.zig`.
-- **Dawn** (WebGPU) for the renderer, **Box2D v3** for the physics, **LuaJIT** for the scripting.
+- **Sokol** (OpenGL 4.3 core via `sokol_gfx`, GLSL shaders) for the renderer, **Box2D v3** for the physics, **LuaJIT** for the scripting. RmlUI is the single UI surface for editor and game.
 - **The ECS is the document.** A component is plain data: no pointers, no slices, no unions; every field has a default; the registry is **append-only** because a dense component id *is* the `.zson` encoding.
 - **A component never holds a callback.** It holds a *name* (`Timer.done_signal`) or a *handle* (`StateMachine.machine`). The engine resolves it.
 - **The frame is fixed-step at 60 Hz** and the render is decoupled. The order inside a fixed step is a contract, not an accident.

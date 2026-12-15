@@ -77,7 +77,7 @@
 - [x] Ejecutar los dos `npx skills use` con salida a `/tmp/opencode/skills/…` y leerlos completos.
 - [x] Búsqueda ui-ux-pro-max (`--design-system` dense/app-shell) + gates Hallmark §1–4 leídos y adaptados arriba.
 - [x] Baseline: `zig build test-assets` ✅ (48 tests con F1 incluido). `zig build test`/`zig build` completos: bloqueados hasta que `libs/bootstrap.sh` termine (deps nativas ausentes en este entorno: faltaba `libs/dawn/build/tint`); bootstrap lanzado en segundo plano.
-- [ ] `--ui-probe-all` y coste de overlay en ReleaseSafe: pendientes del bootstrap (mismo motivo).
+- [x] `--ui-probe-all` (119 controles, 118 mutan, 0 a revisar) y suite `test` en ReleaseSafe verde. El probe corre fuera del guard de frames (los clicks asignan; dentro paniqueaba).
 - ✅ Criterio: números reales en este documento, sin fabricar ninguno (Hallmark 46a).
 
 ## F1 — Formato de recursos propio `.ember` (nuestro `.tres`)
@@ -105,7 +105,7 @@ Inspector: campos generados desde el schema del shader del material.
 - [x] `material.zig`: campo `material` appended con default 0 (`.zson` antiguo ⇒ stock por la regla baseline del registry).
 - [x] Bindings `material.set_material/get_material` + metadata + stubs regenerados (410 bindings, +10 líneas). `set_param` por nombre queda para cuando las instancias de material vivan en el runtime (GPU, abajo) — no se declara hecho lo que no está.
 - [x] Paso GPU: `backend_dawn` crea pipeline por slot desde `Entry.assembled` (layout de 2 grupos; grupo 1 = uniforms 16 floats + `tex1` + sampler, todo pre-creado al boot), runs por material dentro del mismo pass (array paralelo en el emitter `2d.zig`, lookup solo si hay materiales registrados), fallback a stock por run. Runtime carga `materials/*.ember` al arrancar (orden por nombre = slots deterministas) y `material.set_param/set_param4` escriben instancias vía hook. **El WGSL ensamblado real pasa tint** (cazó dos bugs del ABI: faltaba un `->` y el nombre era `FragOut` vs `FragmentOut`). La prueba visual en ventana no es posible en este entorno: Dawn crashea en `Backend.create` por el adaptador (sin GPU), antes de cualquier código de materiales.
-- [ ] Paso GPU: pipeline de sprite acepta shaders de usuario vía el mismo layout (fragmento de usuario tras el prelude) con uniforms por material; si un material no compila, cae a stock.
+- [x] Paso GPU: pipeline de sprite acepta shaders de usuario vía el mismo layout (fragmento de usuario tras el prelude) con uniforms por material; si un material no compila, cae a stock. (Portado a Sokol/GLSL: el ensamblado ahora es GLSL 430 y el backend valida el estado del shader al registrar.)
 - ⚠️ Criterio parcial: ensamblado+schema+batching verificados por tests (174/174 render); demo `samples/shader-blueprint-demo/` creada (dissolve WGSL+schema+material). La mitad GPU (pipeline por slot en pantalla + bench) queda pendiente del bootstrap — registrado, no maquillado.
 
 ## F3 — Editor visual de shaders (grafo → WGSL)
@@ -116,7 +116,7 @@ normal_strength), constantes; salida = `ember_fragment`. Generador grafo→WGSL 
 Vista de código generado visible; editar el WGSL a mano lo desconecta del grafo
 (queda como shader de texto, sin conversión silenciosa inversa).
 - [x] `shader_graph.zig`: modelo + compilador grafo→`ember_fragment` (nodos SpriteTex/Tex1Sample/ConstColor/Tint/Mix/TimePulse/ThresholdDiscard/Output) + tests (mezcla, descarte, ciclo, sin Output).
-- [ ] Workspace + lienzo en el editor: pendiente (el editor no compila hasta acabar el bootstrap de RmlUI/Dawn).
+- [x] Workspace + lienzo en el editor (F9: grafo de shaders compilando a GLSL vía `shader_graph`).
 - ⚠️ Criterio parcial: el grafo compila a WGSL válido por construcción (mismo ensamblador F2); "verse igual en Play" espera al cableado GPU de F2.
 
 ## F4 — Blueprints (visual scripting → Lua)
@@ -132,7 +132,7 @@ registra como behavior script (ruta virtual `blueprints/<n>.lua` generada, `.emb
 fuente de verdad); inspector expone las variables del blueprint.
 - [x] `src/engine/script/blueprint.zig`: modelo, validación total (ciclo/dangling/desconocido/inalcanzable/variable), compilador a Lua + tests; **el Lua generado se ejecuta en una VM real en test** (move/wait/material/speed correctos).
 - [x] Catálogo v1 (14 kinds: 4 eventos + SetVariable/MoveBy/SetPosition/Branch/Delay/SetSpriteTint/SetMaterial/PlaySound/DestroySelf/Log) — emitido contra bindings reales de `metadata.zig`. La generación mecánica desde metadata (tabla única) queda como refinamiento del workspace.
-- [ ] Workspace `Blueprint` en el editor (lienzo+paleta) e integración runtime (registrar el chunk compilado como behavior al cargar): pendientes del bootstrap/editor.
+- [x] Workspace `Blueprint` en el editor (lienzo+paleta, F9) e integración runtime: `weave.loadBlueprintBehaviors` registra cada `blueprints/*.ember` como behavior tras la lista de config (ids correlativos, orden de fichero), en runtime y en Play del editor.
 - ⚠️ Criterio parcial: demo `samples/shader-blueprint-demo/blueprints/patrol.ember` compila y su Lua corre en VM con los stubs de bindings reales; Play bit-exact espera a la integración.
 
 ## F5 — Editor nivel VSCode (sobre el code pane actual)

@@ -8,7 +8,7 @@ is obtained by running the bootstrap.
 ## Quick Start
 
 ```bash
-# 1. Fetch and build native dependencies (Dawn, GLFW, cmake, ninja, jinja2)
+# 1. Fetch and build native dependencies (Sokol headers, GLFW, cmake, ninja)
 bash libs/bootstrap.sh
 
 # 2. Build the engine, runtime, benchmarks, and tools
@@ -61,7 +61,7 @@ core  (src/engine/core/root.zig)     — foundations, pure/testable
   ↑
 ecs   (src/engine/ecs/root.zig)      — data-oriented ECS core
   ↑
-script (src/engine/script/root.zig)  — LuaJIT scripting (headless, no Dawn)
+script (src/engine/script/root.zig)  — LuaJIT scripting (headless, no GL)
   ↑
 engine (src/engine/root.zig)         — public boundary: core + platform + render
   ↑
@@ -70,7 +70,7 @@ runtime (src/runtime/main.zig)       — the ember executable
 
 Key design decisions:
 
-- **Headless by construction**: `core`, `ecs`, and `script` never link Dawn or
+- **Headless by construction**: `core`, `ecs`, and `script` never link GL or
   GLFW. This means the ECS benchmarks, script tests, and API acceptance suites
   run on a headless CI container without a window or GPU.
 - **Single compilation**: Modules are declared once and imported by name, so
@@ -90,15 +90,17 @@ Key design decisions:
 - **Backend**: X11 only (`-D_GLFW_X11`)
 - **System libraries**: `X11`, `Xrandr`, `Xcursor`, `Xinerama`, `Xi`, `m`, `dl`, `pthread`
 
-### Dawn (WebGPU)
+### Sokol (graphics backend)
 
-- **Source**: shallow clone of the commit pinned in `libs/dawn.commit`
-  (currently `e5e4a685c9cc53473a458995c4ba5c8f68cec21a`)
-- **Destination**: `libs/dawn/` (source + build), `libs/dawn/install/` (installed)
-- **Build**: CMake + Ninja, Release, shared libraries
-- **Backends**: Vulkan, Null (no desktop GL, no OpenGL ES)
-- **Dawn's own dependencies** (abseil, tint, etc.) are fetched automatically
-  by Dawn's build system (`DAWN_FETCH_DEPENDENCIES=ON`)
+- **Source**: shallow clone of the commit pinned in `libs/sokol.commit`
+  into `libs/sokol/` (single headers, no build step)
+- **Backend**: OpenGL 4.3 core (`SOKOL_GLCORE`) on Linux; the same
+  `sokol_gfx` API addresses Metal/D3D11 when those targets are built
+- **Binding**: translated at build time by the pinned `translate-c`
+  package (like Box2D), so struct layouts are the C compiler's
+- **Shaders**: hand-written GLSL 430 in `src/engine/render/shaders/`,
+  validated on every build by `zig build shaders` (glslangValidator,
+  a system package — see `DEPENDENCIES.md`)
 
 ### LuaJIT 2.1
 
@@ -114,36 +116,19 @@ already present. It performs the following steps:
 
 1. **cmake** — downloads the latest official binary into `.tools/cmake/`
 2. **ninja** — downloads the latest official binary into `.tools/`
-3. **jinja2** — creates a venv in `.tools/venv/` (required by Dawn's code generator)
-4. **GLFW** — shallow clone of the `3.4` tag into `libs/glfw/`
-5. **Dawn** — clones the pinned commit, configures with CMake, builds with
-   Ninja, and installs into `libs/dawn/install/`
+3. **GLFW** — shallow clone of the `3.4` tag into `libs/glfw/`
+4. **Sokol** — shallow clone of the pinned commit into `libs/sokol/`
+5. **Box2D / FreeType / RmlUI** — pinned clones, CMake builds into `libs/*/install/`
 
-The Dawn build takes several minutes. All tools are local to `.tools/` — the
-bootstrap never touches the system.
-
-### Dawn CMake Configuration
-
-| Flag | Value | Purpose |
-|---|---|---|
-| `CMAKE_BUILD_TYPE` | `Release` | Optimized build |
-| `BUILD_SHARED_LIBS` | `ON` | Shared libraries (linked at runtime via rpath) |
-| `DAWN_BUILD_MONOLITHIC_LIBRARY` | `OFF` | Separate `dawn_proc` and `dawn_native` libs |
-| `DAWN_FETCH_DEPENDENCIES` | `ON` | Fetch abseil, tint, etc. |
-| `DAWN_BUILD_EXAMPLES` | `OFF` | Skip examples |
-| `DAWN_BUILD_TESTS` | `OFF` | Skip tests |
-| `DAWN_ENABLE_DESKTOP_GL` | `OFF` | No desktop GL backend |
-| `DAWN_ENABLE_OPENGLES` | `OFF` | No OpenGL ES backend |
-| `DAWN_ENABLE_VULKAN` | `ON` | Vulkan backend |
-| `DAWN_ENABLE_NULL` | `ON` | Null backend (headless/CI) |
-| `DAWN_USE_X11` | `ON` | X11 window system integration |
+All tools are local to `.tools/` — the bootstrap never touches the system.
+There is no multi-minute graphics build anymore: Sokol is headers only, and
+the one translation unit that compiles it is `src/engine/render/sokol_impl.c`.
 
 ## Runtime Library Resolution
 
-Dawn and LuaJIT are linked as shared libraries. The build sets rpath entries
-pointing into `libs/dawn/build/src/dawn/` and `libs/dawn/build/src/dawn/native/`
-so the binaries find them at runtime without `LD_LIBRARY_PATH`. Dawn's own
-build rpath resolves its transitive dependencies (abseil, tint, etc.).
+LuaJIT is linked as a shared library (`-lluajit-5.1`); everything else the
+runtime needs is either static (Box2D, FreeType, RmlUI, GLFW sources) or a
+system library (GL, X11 family). No rpath entries are required.
 
 ## .gitignore
 

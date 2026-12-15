@@ -2,7 +2,7 @@
 //!
 //! Contract with the rest of the engine:
 //! - `poll()` once per frame; events fill `Input` (no allocations).
-//! - `nativeHandle()` exposes the minimum needed to create a WebGPU surface.
+//! - The window owns a GL context when `gl_context` is set (Sokol backend).
 //! - Nothing from this layer leaks into gameplay: only `Input` and sizes.
 
 const std = @import("std");
@@ -30,12 +30,6 @@ pub const WindowDesc = struct {
     /// monitor on the very first frame instead of opening at a fixed size.
     /// Default false keeps the runtime and ui_demo behaviour unchanged.
     maximized: bool = false,
-};
-
-/// Native handles to create a WebGPU surface (Dawn).
-pub const NativeHandle = union(enum) {
-    x11: struct { display: *anyopaque, window: u32 },
-    wayland: struct { display: *anyopaque, surface: *anyopaque },
 };
 
 /// The mouse, in a form that does not leak GLFW.
@@ -441,18 +435,6 @@ pub const Window = struct {
             1.0,
             4.0,
         );
-    }
-
-    pub fn nativeHandle(self: *const Window) NativeHandle {
-        // M0 builds GLFW with X11 only (see build.zig); the Wayland branch
-        // lands when the platform layer gains it (see ROADMAP).
-        return switch (glfw.glfwGetPlatform()) {
-            glfw.PLATFORM_X11 => .{ .x11 = .{
-                .display = glfw.glfwGetX11Display().?,
-                .window = glfw.glfwGetX11Window(self.handle),
-            } },
-            else => @panic("only the X11 platform is supported in M0"),
-        };
     }
 
     fn keyCallback(win: ?*glfw.GLFWwindow, key: c_int, scancode: c_int, action: c_int, mods: c_int) callconv(.c) void {

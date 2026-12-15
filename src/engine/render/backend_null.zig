@@ -9,7 +9,6 @@
 
 const std = @import("std");
 const render = @import("render.zig");
-const wgpu = @import("webgpu.zig");
 
 pub const Backend = struct {
     frames: u64 = 0,

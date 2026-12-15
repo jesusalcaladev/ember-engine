@@ -1,7 +1,7 @@
 # Ember Engine
 
 **Ember** is a proprietary 2D game engine by **Daara Studios**, written in Zig
-with a Dawn (WebGPU) renderer, Box2D v3 physics and LuaJIT scripting.
+with a Sokol (OpenGL) renderer, Box2D v3 physics and LuaJIT scripting. RmlUI is the single UI surface for the editor and games.
 Repository: `git@github.com:jesusalcaladev/ember-engine.git`.
 
 > Proprietary software — see [LICENSE](LICENSE). Copyright (c) 2026 Daara Studios.
@@ -51,7 +51,7 @@ Milestone **M1 — ECS Core + Actors**:
   frame can touch must be reserved at load time (spec §3.1).
 
 Milestone **M0 — Foundations**: fixed-timestep loop, window + input (GLFW
-3.4/X11), Dawn backend with an animated quad at 60 FPS (vsync), frame arena,
+3.4/X11), Sokol backend with an animated quad at 60 FPS (vsync), frame arena,
 zero-allocation frame loop, logging and a CPU profiler with percentiles.
 
 **Profiling & regression gate** (see [PROFILING.md](PROFILING.md)): the frame
@@ -62,7 +62,7 @@ without blocking, every run emits a verdict against `spec.md`, and
 ## Stack
 
 - **Zig 0.17** — engine, tools, zero GC. `@cImport` was removed in 0.17; the two C headers (Box2D, miniaudio) are translated at build time by the pinned `translate-c` package in `build.zig.zon`.
-- **Dawn (WebGPU)** — graphics backend (pinned commit, wrapped in `render/`).
+- **Sokol (OpenGL 4.3 core)** — graphics backend (pinned commit in `libs/sokol.commit`, wrapped in `render/`); GLSL shaders validated by `zig build shaders`.
 - **GLFW 3.4** — window/input (platform layer).
 - **Box2D v3** — physics solver, wired to `project.config [physics]` and
   `[layers]` (gravity, solver iterations and named collision filters are live,
@@ -77,7 +77,7 @@ without blocking, every run emits a verdict against `spec.md`, and
 zig build check
 
 ```bash
-# 1. Native deps (cmake/ninja/venv + GLFW + Dawn; idempotent, several minutes)
+# 1. Native deps (cmake/ninja + GLFW + Sokol headers; idempotent)
 bash libs/bootstrap.sh
 
 # 2. Tests (core + ECS + render: 89 tests)
@@ -109,12 +109,9 @@ zig build pak                  # just the archive tool: zig-out/bin/ember-pak
 ./scripts/verify-export.sh      # runs the bundle OUTSIDE the project tree
 ```
 
-**No GPU?** The Dawn backend falls back to a software adapter
-(SwiftShader, built by `libs/bootstrap.sh` via `DAWN_ENABLE_SWIFTSHADER`):
-hardware adapter first, software retry when none answers, or force it with
-`EMBER_GPU=software zig build run`. The chosen adapter is logged at boot
-(`gpu adapter: <name> ...`). On a machine with no Vulkan ICD at all the
-backend fails cleanly instead of crashing.
+**No GPU?** The Sokol/OpenGL backend needs a GL 4.3 context from GLFW (llvmpipe
+via Mesa works headless). If no context can be created the backend fails
+cleanly at boot instead of crashing; use `--headless` for GPU-less runs.
 
 The runtime mounts `game.pak` (or `--pak <path>`) and serves every asset from
 it: `./ember --headless --frames 2 --scene samples/scene.zson` works with no
@@ -140,9 +137,8 @@ executables.
 ### Build cache: warm it once, keep it
 
 A cold build compiles every native dependency from source — GLFW (24 C units),
-Dear ImGui + its Dawn/WebGPU backend (6 C++ units), stb_image, stb_truetype,
-miniaudio, the translate-c Box2D header and all WGSL shaders through Dawn's
-`tint`. With the ReleaseSafe default and a full install this exceeded **300 s**,
+RmlUI (6 C++ units), stb_image, stb_truetype,
+miniaudio and the translate-c Box2D/Sokol headers. With the ReleaseSafe default and a full install this exceeded **300 s**,
 well past a 120 s CI timeout. With the Debug default and trimmed install a cold
 `zig build` completes in **~63 s**, comfortably inside that budget. After the
 objects exist, `zig build` and `zig build test` finish in **~1 s** because the

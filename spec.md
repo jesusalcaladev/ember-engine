@@ -61,7 +61,7 @@ on gameplay: 0.015 % of the frame budget.
 1. **Zero allocations through the tracked Zig allocator in the engine frame loop** — per layer, because "the frame" has several heaps and only one of them is zero:
    - **Core Zig**: per-frame arena with O(1) reset; the tracked allocator panics on an in-frame allocation in debug builds and counts it in release (CI gate, §9). Structural ECS growth (slots, archetypes, rows) is locked during the frame: it must be reserved at load time, and a spike is not allowed to hide behind a reallocation.
    - **Lua**: never routed through the frame-locked tracker. Lua has its own tracked heap (`LuaHeap`, live/peak via `vm.heapStats()`) and is budgeted by the GC step, not by zero: incremental only, ≤ 0.4 ms/frame (§3.2). Lua allocations during gameplay (tables, strings, closures) are expected and accounted, never a spec violation by themselves.
-   - **C/C++ subsystems** (RmlUi editor/game shell, Box2D, Dawn internals): own heaps outside the Zig tracker. The editor shell is additionally budgeted by **time** (≤ 2.0 ms, §2), and C/C++ heap growth surfaces in process RSS and the memory report (§5). "0 allocations in frame" never describes these layers — claiming it would make the metric vacuous.
+   - **C/C++ subsystems** (RmlUi editor/game shell, Box2D, Sokol internals): own heaps outside the Zig tracker. The editor shell is additionally budgeted by **time** (≤ 2.0 ms, §2), and C/C++ heap growth surfaces in process RSS and the memory report (§5). "0 allocations in frame" never describes these layers — claiming it would make the metric vacuous.
 2. **LuaJIT GC**: incremental step only, ≤ 0.4 ms/frame; full GC forbidden during play.
 3. **Physics**: max 1 catch-up step per frame (no death spirals); mandatory physics→render interpolation.
 4. **Blocking I/O in the frame: forbidden** (preload or async VFS).
@@ -92,7 +92,7 @@ on gameplay: 0.015 % of the frame budget.
 | Web (total) | ≤ 200 MB |
 
 Rules:
-- **Heaps are layered and reported per layer** (§3.1): tracked Zig live/peak bytes, Lua heap live/peak (`vm.heapStats()`), and process RSS as the backstop that also catches C/C++ heaps (RmlUi, Box2D, Dawn) the Zig tracker cannot see. A layer with no exposed stats is still bounded by the RSS row.
+- **Heaps are layered and reported per layer** (§3.1): tracked Zig live/peak bytes, Lua heap live/peak (`vm.heapStats()`), and process RSS as the backstop that also catches C/C++ heaps (RmlUi, Box2D, Sokol) the Zig tracker cannot see. A layer with no exposed stats is still bounded by the RSS row.
 - **Every cache has a byte-budget + eviction** and shows up in the memory report.
 - 8 h soak test: memory drift ≤ 2%.
 - Compressed textures in export; atlas mandatory.
@@ -131,12 +131,12 @@ cosmetic one: it is the audio equivalent of a dropped frame.
 - Lua never touches GPU/window/filesystem directly: only the engine API.
 - The ECS is an internal detail; the public API is **Actor + Components + Signals** and can only grow with semver.
 - Every subsystem owns its (tagged) allocator; the editor uses its own allocators.
-- v1 targets: **Windows x86_64 (D3D12), Linux x86_64 (Vulkan), Web (WebGPU)**. Nothing else enters scope until post-1.0.
+- v1 targets: **Linux x86_64 (OpenGL via Sokol), Windows x86_64 (D3D11 via Sokol)**. Web is post-1.0 (the WebGPU backend was dropped with Dawn). Nothing else enters scope until post-1.0.
 
 ## 8. Web-specific rules
 - No threads by default (SharedArrayBuffer optional); physics ≤ 2 steps/frame.
 - Half-resolution GI; its own budgets: initial load < 10 s, RAM ≤ 200 MB.
-- Single graphics backend: WebGPU (Chrome/Edge). Fallbacks: post-1.0.
+- Single graphics backend: Sokol (native per platform). WebGPU fallback dropped with Dawn; web is post-1.0.
 
 ## 9. Enforcement (how this is guaranteed)
 - **Bench suite** in CI: 3 canonical scenes (static sprites; lights + GI; physics + behaviors) on the 3 targets.

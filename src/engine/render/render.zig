@@ -17,7 +17,7 @@ pub const light_mod = @import("light.zig");
 // import from `engine/root.zig` is the "file exists in two modules" error.
 pub const batcher = @import("batcher.zig");
 /// F2: user-shader registry (schema, assembly, material packing). CPU half;
-/// pipeline creation stays in `backend_dawn`.
+/// pipeline creation stays in the graphics backend.
 pub const shader_registry = @import("shader_registry.zig");
 /// F3: visual shader graph (`.ember`) compiler to `ember_fragment` WGSL.
 pub const shader_graph = @import("shader_graph.zig");
@@ -42,7 +42,6 @@ pub const light = @import("light.zig");
 /// Pure 3D shading for the instanced mesh path (ambient + directional).
 pub const lighting_driver = @import("lighting_driver.zig");
 pub const backend_null = @import("backend_null.zig");
-pub const backend_dawn = @import("backend_dawn.zig");
 pub const backend_sokol = @import("backend_sokol.zig");
 /// The atlas bridge (M3): the CPU-side packer a backend fills and then uploads
 /// as one texture. Public because the backends' VTable signatures are typed on
@@ -141,7 +140,7 @@ comptime {
     // The backend hardcodes the stride; this assert keeps the two in sync.
     if (@sizeOf(SpriteInstance) != 36) @compileError("SpriteInstance must stay 36 bytes");
 
-    // The vertex layout in `backend_dawn.zig` names the OFFSET of every
+    // The vertex layout in the graphics backend names the OFFSET of every
     // field, and those offsets are the struct's byte positions. They were off
     // by one for the shape and the layer — so the shape mask was the layer
     // (a sprite on layer 1 drew as a circle) and the light layer was the
@@ -769,34 +768,6 @@ pub fn makeCameraCustom(vp: [16]f32, vp_x: u32, vp_y: u32, vp_w: u32, vp_h: u32)
         .viewport_w = vp_w,
         .viewport_h = vp_h,
     };
-}
-
-// Layout guard for the hand-written Dawn bindings.
-//
-// Three separate validation failures came from struct layouts that LOOKED
-// right in Zig but did not match `webgpu.h` byte for byte: a missing
-// `hasDynamicOffset`, `format` declared after `sampleCount`, and an invented
-// `sampler_count` that shifted the array stride. These sizes are what the C
-// header produces; if a binding ever changes, this fails at compile time
-// instead of at 60 FPS on someone else's GPU.
-test "dawn binding layouts match the C header" {
-    const wgpu = @import("webgpu.zig");
-    // WGPUBindGroupLayoutEntry, flattened: 8+4(pad)+8+4(pad) = 32, then
-    // buffer (24) + sampler (16) + texture (24) + storageTexture (24) = 120.
-    try std.testing.expectEqual(@as(usize, 120), @sizeOf(wgpu.BindGroupLayoutEntry));
-    // WGPUBufferBindingLayout { ptr, u32, bool, pad, u64 }.
-    try std.testing.expectEqual(@as(usize, 24), @sizeOf(struct {
-        next: ?*anyopaque,
-        ty: c_uint,
-        dyn: wgpu.Bool,
-        min: u64,
-    }));
-    // WGPUBindGroupEntry { ptr, u32, pad, buffer ptr, u64, u64, sampler, view }.
-    try std.testing.expectEqual(@as(usize, 56), @sizeOf(wgpu.BindGroupEntry));
-    // WGPUTexelCopyBufferLayout has NO nextInChain: 8 + 4 + 4.
-    try std.testing.expectEqual(@as(usize, 16), @sizeOf(wgpu.TexelCopyBufferLayout));
-    // WGPUBlendState has NO nextInChain either: 2 x BlendComponent (12) = 24.
-    try std.testing.expectEqual(@as(usize, 24), @sizeOf(wgpu.BlendState));
 }
 
 test "quad has 4 vertices and valid indices" {

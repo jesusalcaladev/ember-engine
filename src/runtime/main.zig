@@ -1344,6 +1344,10 @@ fn loadBehaviorScripts(
             };
         }
     }
+    // Blueprints (Weave) compile to ordinary Lua behaviors and append after
+    // the config list: component ids continue at behavior.len + 1, in
+    // filename order. A project without a blueprints/ directory is normal.
+    _ = script.weave.loadBlueprintBehaviors(behaviors, alloc, "blueprints", @intCast(cfg.scripts.behavior.len + 1));
     if (behaviors.behaviorCount() != 0) {
         log.info("behaviors: {d} script(s) declared", .{behaviors.behaviorCount()});
     }
