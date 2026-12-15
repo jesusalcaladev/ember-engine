@@ -931,6 +931,30 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
         }
     }
 
+    // ── D3D11 smoke probe (Windows shader path, cross-compiled) ─────────────
+    //
+    // tools/d3d11_probe/probe.c renders the shdc-generated quad + sprite
+    // (MRT) pipelines through sokol's D3D11 backend to a real swapchain and
+    // reads the result back. Cross-compiled here; run it under Wine:
+    //   zig build probe-d3d11 && wine zig-out/probe-d3d11.exe
+    // Expected: "D3D11 PROBE OK" (nonzero=19200 for the 320x240 quad).
+    const probe_d3d11_step = b.step("probe-d3d11", "Cross-compile the D3D11/generated-shader smoke probe (run under Wine)");
+    {
+        const run = b.addSystemCommand(&.{
+            "zig",          "cc", "-target", "x86_64-windows-gnu",
+            "-I",           "libs/sokol",
+            "-I",           "src/engine/render",
+            "-I",           "tools/d3d11_probe",
+            "tools/d3d11_probe/probe.c",
+            "tools/d3d11_probe/quad_tu.c",
+            "tools/d3d11_probe/sprite_tu.c",
+            "-o",           "zig-out/probe-d3d11.exe",
+            "-ld3d11",      "-ldxgi", "-luser32", "-lgdi32",
+        });
+        run.expectExitCode(0);
+        probe_d3d11_step.dependOn(&run.step);
+    }
+
     const test_step = b.step("test", "Run the engine core and ECS tests");
     // Every shader is validated before the tests run: a GLSL file that does not
     // compile is a runtime validation failure, which is a blank screen with
