@@ -430,6 +430,9 @@ pub const Manager = struct {
         const list = self.cells.get(cell.key()) orelse return;
         for (list.items) |idx| {
             const e = &self.entries.items[idx];
+            // The camera came back before the budget did: cancel the pending
+            // unload rather than despawn something the player is looking at.
+            if (e.queued == .unload) e.queued = .none;
             if (e.residency == .streamed_out) self.queueLoad(idx) else if (e.residency == .dormant) {
                 // Stays dormant unless it is now near; the dormancy pass below
                 // decides with the fresh camera.
@@ -445,6 +448,8 @@ pub const Manager = struct {
         for (list.items) |idx| {
             const e = &self.entries.items[idx];
             if (e.pinned) continue;
+            // Left before the budget did: a queued load must not drag it back.
+            if (e.queued == .load) e.queued = .none;
             switch (e.class) {
                 .streamed => if (e.residency == .resident) self.queueUnload(idx),
                 // A persistent entity is not unloaded, it goes dormant: that is
@@ -471,6 +476,8 @@ pub const Manager = struct {
         self.resident_cells.clearRetainingCapacity();
         for (self.entries.items, 0..) |*e, i| {
             self.resident_cells.put(self.allocator, e.cell.key(), {}) catch {};
+            // A pending unload would undo the restore in the same update.
+            if (e.queued == .unload) e.queued = .none;
             switch (e.residency) {
                 .dormant => self.wake(world, @intCast(i), hooks),
                 .streamed_out => self.queueLoad(@intCast(i)),
@@ -950,6 +957,36 @@ test "a dormant body is not moved by the dormant tick: the solver owns its trans
     while (i < 20) : (i += 1) m.update(&world, .{ .x = 0, .y = 0 }, 1.0 / 60.0, .{});
     // The transform is the solver's to write; the dormant tick must not.
     try testing.expectEqual(@as(f32, 1000), world.get(e, components.Transform).?.position.x);
+}
+
+test "a pending unload is cancelled when the camera comes back first" {
+    var world = testWorld();
+    defer world.deinit();
+    var m = try Manager.init(testing.allocator, .{
+        .cell_size = 100,
+        .load_radius = 100,
+        .unload_radius = 200,
+        .dormant_radius = 0,
+        .max_unloads_per_frame = 1,
+    });
+    defer m.deinit();
+
+    const a = try spawnAt(&world, 0, 0);
+    const b = try spawnAt(&world, 10, 0);
+    try m.register(&world, a, .{});
+    try m.register(&world, b, .{});
+
+    m.update(&world, .{ .x = 10_000, .y = 0 }, 0.016, .{});
+    try testing.expectEqual(@as(u32, 1), m.stats.streamed_out);
+    try testing.expectEqual(@as(u32, 1), m.stats.pending_unloads);
+
+    // Back before the budget ran: the second entry must not be despawned
+    // under the player, and the first must be re-loaded.
+    m.update(&world, .{ .x = 0, .y = 0 }, 0.016, .{});
+    m.update(&world, .{ .x = 0, .y = 0 }, 0.016, .{});
+    try testing.expectEqual(@as(u32, 0), m.stats.streamed_out);
+    try testing.expect(world.isAlive(m.entries.items[0].entity));
+    try testing.expect(world.isAlive(m.entries.items[1].entity));
 }
 
 test "turning streaming off brings the world back, budgeted" {
