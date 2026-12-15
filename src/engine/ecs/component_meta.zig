@@ -6,7 +6,7 @@
 const std = @import("std");
 
 pub const Kind = enum { number, boolean, enumeration };
-pub const Owner = enum { transform, sprite, rigid_body, collider };
+pub const Owner = enum { transform, sprite, rigid_body, collider, streamable };
 
 pub const Field = struct {
     /// Container row id in editor.rml (used by the search filter).
@@ -23,6 +23,7 @@ pub const Field = struct {
 };
 
 const body_types = [_][]const u8{ "Static", "Dynamic", "Kinematic" };
+const stream_classes = [_][]const u8{ "Streamed", "Persistent" };
 
 /// Order here IS the order of the Details panel.
 pub const fields = [_]Field{
@@ -50,6 +51,12 @@ pub const fields = [_]Field{
     .{ .row = "row_insp_f12", .fi = 12,     .input = "insp_f12",    .label = "Sensor",           .kind = .boolean,    .owner = .collider,    .default = 0 },
     .{ .row = "row_insp_f13", .fi = 13,     .input = "insp_f13",    .label = "Friction",         .kind = .number,     .owner = .collider,    .default = 0.3 },
     .{ .row = "row_insp_f14", .fi = 14,     .input = "insp_f14",    .label = "Density",          .kind = .number,     .owner = .collider,    .default = 1 },
+    // Streaming. The row ids are deliberately not present in editor.rml: the
+    // rows are built at runtime inside `generated_streaming`, and the per-row
+    // visibility pass only hides the legacy rows it knows about.
+    .{ .row = "row_stream_class", .fi = 25, .input = null, .label = "Stream class", .kind = .enumeration, .owner = .streamable, .default = 0, .enum_labels = &stream_classes },
+    .{ .row = "row_stream_pinned", .fi = 26, .input = null, .label = "Pinned", .kind = .boolean, .owner = .streamable, .default = 0 },
+    .{ .row = "row_stream_hz", .fi = 27, .input = null, .label = "Dormant Hz", .kind = .number, .owner = .streamable, .default = 0 },
 };
 
 pub fn byFi(fi: usize) ?Field {
@@ -70,6 +77,7 @@ pub fn section(owner: Owner) u8 {
         .transform => 0,
         .sprite => 1,
         .rigid_body, .collider => 2,
+        .streamable => 3,
     };
 }
 

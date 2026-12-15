@@ -2093,6 +2093,10 @@
             <div id="row_insp_f14" class="prop-row"><span class="prop-name">Density</span><input type="text" id="insp_f14" value="1" /></div>
             <div id="generated_physics" class="generated-rows"></div>
           </div>
+          <div id="streaming_section" class="section streaming">
+            <div id="head_streaming" class="section-head"><img src="assets/icons/layers.png" class="ico-sm"/>Streaming</div>
+            <div id="generated_streaming" class="generated-rows"></div>
+          </div>
           <div id="sprite_section" class="section sprite">
             <div id="head_sprite" class="section-head"><span id="chev_sprite" class="chev">v</span><img src="assets/icons/camera.png" class="ico-sm"/>Sprite Renderer</div>
             <div id="row_sprite_size" class="prop-row vector">

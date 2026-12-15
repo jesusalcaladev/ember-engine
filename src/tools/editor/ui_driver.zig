@@ -1583,7 +1583,7 @@ pub const UiDriver = struct {
     collapsed: [4]bool = @as([4]bool, @splat(false)),
     sections: [4]SectionCtx = undefined,
     hints: [6]HintCtx = undefined,
-    gen_values: [25]f32 = @splat(0),
+    gen_values: [28]f32 = @splat(0),
     gen_ctx: [25]GenCtx = undefined,
     command_hints: [command_meta.commands.len]HintCtx = undefined,
     hint_texts: [command_meta.commands.len][64:0]u8 = @splat(@splat(0)),
@@ -3194,6 +3194,7 @@ pub const UiDriver = struct {
         self.buildRegistryRows("generated_physics", .rigid_body);
         self.buildRegistryRows("generated_physics", .collider);
         self.buildRegistryRows("generated_sprite", .sprite);
+        self.buildRegistryRows("generated_streaming", .streamable);
     }
 
     fn setGeneratedValue(self: *UiDriver, fi: usize, value: f32) void {
@@ -6442,7 +6443,7 @@ pub const UiDriver = struct {
             self.view.setVisible("light_section", false);
             self.view.setValue("pos_x", "0");
             self.view.setValue("pos_y", "0");
-            for (0..24) |fi| if (fieldId(fi, &self.field_buf)) |id| self.view.setValue(id, "0");
+            for (0..28) |fi| if (fieldId(fi, &self.field_buf)) |id| self.view.setValue(id, "0");
             return;
         }
         self.view.setVisible("inspector_actions", true);
@@ -6548,7 +6549,7 @@ pub const UiDriver = struct {
         const bi = @min(@as(usize, @intFromFloat(body_type)), body_field.enum_labels.len - 1);
         self.view.setText("enum_f8", body_field.enum_labels[bi]);
         self.view.setClass("enum_f8", "on", body_type >= 0.5);
-        self.syncInspectorRows(has_rb, has_col, sp != null);
+        self.syncInspectorRows(has_rb, has_col, sp != null, ed.world().has(ent, ecs.components.Streamable));
     }
 
     fn store(self: *UiDriver, value: f32, buf: *[32:0]u8) void {
@@ -6588,6 +6589,9 @@ pub const UiDriver = struct {
             21 => if (ed.world().get(e, ecs.components.Sprite)) |sp| @floatFromInt(sp.order) else 0,
             23 => if (ed.world().get(e, ecs.components.Sprite)) |sp| @floatFromInt(@intFromBool(sp.normal_strength > 0)) else 0,
             24 => if (ed.world().get(e, ecs.components.Sprite)) |sp| sp.normal_strength else 1,
+            25 => if (ed.world().get(e, ecs.components.Streamable)) |s| @floatFromInt(@intFromEnum(s.class)) else 0,
+            26 => if (ed.world().get(e, ecs.components.Streamable)) |s| @floatFromInt(@intFromBool(s.pinned)) else 0,
+            27 => if (ed.world().get(e, ecs.components.Streamable)) |s| s.dormant_hz else 0,
             else => 0,
         };
     }
@@ -6635,6 +6639,17 @@ pub const UiDriver = struct {
                     next.order = v;
                 }
                 ed.queueSet(e, ecs.components.Sprite, next);
+            },
+            25, 26, 27 => if (ed.world().get(e, ecs.components.Streamable)) |s| {
+                var next = s.*;
+                switch (fi) {
+                    25 => next.class = @enumFromInt(@as(u8, @intFromFloat(std.math.clamp(value, 0, 1)))),
+                    26 => next.pinned = value >= 0.5,
+                    27 => next.dormant_hz = std.math.clamp(value, 0, 240),
+                    else => unreachable,
+                }
+                if (next.class == s.class and next.pinned == s.pinned and next.dormant_hz == s.dormant_hz) return;
+                ed.queueSet(e, ecs.components.Streamable, next);
             },
             2 => if (ed.world().get(e, ecs.components.RigidBody2D)) |rb| {
                 if (rb.gravity_scale != value) {
@@ -6728,15 +6743,16 @@ pub const UiDriver = struct {
 
     /// Godot-style property filtering: only rows belonging to components that
     /// actually exist are shown, and the search box filters by label.
-    fn syncInspectorRows(self: *UiDriver, has_rb: bool, has_col: bool, has_sprite: bool) void {
+    fn syncInspectorRows(self: *UiDriver, has_rb: bool, has_col: bool, has_sprite: bool, has_stream: bool) void {
         const filter = self.view.getValue("inspector_search") orelse "";
-        var hits = [_]usize{ 0, 0, 0 };
+        var hits = [_]usize{ 0, 0, 0, 0 };
         for (ecs.meta.fields, 0..) |field, i| {
             const present = switch (field.owner) {
                 .transform => true,
                 .sprite => has_sprite,
                 .rigid_body => has_rb,
                 .collider => has_col,
+                .streamable => has_stream,
             };
             const matches = filter.len == 0 or std.mem.indexOf(u8, field.label, filter) != null;
             const section: usize = ecs.meta.section(field.owner);
@@ -6752,6 +6768,8 @@ pub const UiDriver = struct {
         self.view.setVisible("generated_physics", hits[2] != 0 and !self.collapsed[2]);
         self.view.setVisible("comp_rb", hits[2] != 0 and has_rb);
         self.view.setVisible("comp_col", hits[2] != 0 and has_col);
+        self.view.setVisible("streaming_section", has_stream and hits[3] != 0);
+        self.view.setVisible("generated_streaming", has_stream and hits[3] != 0);
     }
 
     /// Write the sprite tint from the inspector's hex field. A partial or
