@@ -35,6 +35,7 @@ const sound_emitter_mod = @import("sound_emitter.zig");
 const particle_mod = @import("particle.zig");
 const animation_mod = @import("animation.zig");
 const tilemap_mod = @import("tilemap.zig");
+const streamable_mod = @import("streamable.zig");
 
 pub const Name = name_mod.Name;
 pub const Transform = transform_mod.Transform;
@@ -57,6 +58,8 @@ pub const EmitShape = particle_mod.EmitShape;
 pub const ParticleBackend = particle_mod.Backend;
 pub const ParticleSpace = particle_mod.Space;
 pub const no_particle_slab = particle_mod.no_slab;
+pub const Streamable = streamable_mod.Streamable;
+pub const StreamClass = streamable_mod.StreamClass;
 pub const packParticleColor = particle_mod.packColor;
 pub const unpackParticleColor = particle_mod.unpackColor;
 /// M13: the animation player component (plain data).
@@ -172,6 +175,8 @@ const component_list = [_]struct { name: []const u8, type: type }{
     .{ .name = "TileMapLayer", .type = tilemap_mod.TileMapLayer },
     // -- 3D-ready (appended, never inserted): ids and .zson names are stable.
     .{ .name = "AnimationTree", .type = AnimationTree },
+    // -- streaming (appended, never inserted): per-entity residency policy.
+    .{ .name = "Streamable", .type = Streamable },
 };
 
 comptime {
@@ -345,7 +350,8 @@ test "the components were APPENDED, not inserted" {
     // load-bearing (every committed `.zson` file names them by number) ✓.
     try testing.expectEqual(@as(ComponentId, 22), componentId(tilemap_mod.TileMapLayer));
     try testing.expectEqual(@as(ComponentId, 23), componentId(AnimationTree));
-    try testing.expectEqual(@as(usize, 24), entries.len);
+    try testing.expectEqual(@as(ComponentId, 24), componentId(Streamable));
+    try testing.expectEqual(@as(usize, 25), entries.len);
 }
 
 test "default baseline bytes match a default value" {

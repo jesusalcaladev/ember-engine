@@ -51,6 +51,7 @@ pub const Config = struct {
     rendering: Rendering = .{},
     lighting: Lighting = .{},
     physics: Physics = .{},
+    streaming: Streaming = .{},
     layers: Layers = .{},
     audio: Audio = .{},
     /// The Lua script section: the global scripts, in start order.
@@ -223,6 +224,39 @@ pub const Physics = struct {
     /// `ecs.PhysicsTuning`, which validates the same numbers at load.
     sleep_threshold_linear: f64 = 8.0,
     sleep_threshold_angular: f64 = 8.0,
+};
+
+pub const StreamingMode = enum {
+    /// No streaming and no dormancy: every entity stays exactly as it was.
+    off,
+    /// Cell-based residency around the camera (the default).
+    cells,
+    /// Everything stays resident; only off-camera dormancy applies.
+    whole_map,
+};
+
+/// Entity streaming and off-camera dormancy. The defaults are conservative:
+/// cells are acquired well before they are needed and released with a
+/// hysteresis band, so a camera sitting on a boundary cannot thrash.
+pub const Streaming = struct {
+    enabled: bool = true,
+    mode: StreamingMode = .cells,
+    /// Side of one streaming cell, in world units.
+    cell_size: f32 = 512,
+    /// Cells within this distance of the camera are loaded.
+    load_radius: f32 = 1536,
+    /// Cells beyond this distance are released. Must exceed `load_radius`.
+    unload_radius: f32 = 2048,
+    /// Persistent entities beyond this distance go dormant. 0 disables it.
+    dormant_radius: f32 = 1024,
+    /// Dormant tick rate, Hz. Cheap updates, not full frames.
+    dormant_hz: f32 = 4,
+    /// Entity loads per frame: the hitch ceiling.
+    max_loads_per_frame: i32 = 32,
+    /// Entity unloads per frame.
+    max_unloads_per_frame: i32 = 32,
+    /// Dormant entities ticked per frame.
+    dormant_budget: i32 = 64,
 };
 
 pub const Layers = struct {

@@ -107,6 +107,7 @@ pub const registry: []const Entry = &.{
     .{ .name = "rendering", .T = config.Rendering },
     .{ .name = "lighting", .T = config.Lighting },
     .{ .name = "physics", .T = config.Physics },
+    .{ .name = "streaming", .T = config.Streaming },
     .{ .name = "layers", .T = config.Layers },
     .{ .name = "audio", .T = config.Audio },
     .{ .name = "scripts", .T = config.Scripts },
@@ -178,6 +179,22 @@ pub const sections: []const Section = &.{
             .{ .name = "max_physics_steps_per_frame", .type = .int, .default = "1", .min = 1, .max = 16, .tooltip = "Catch-up cap: a stalled frame cannot spiral into a death spiral." },
             .{ .name = "sleep_threshold_linear", .type = .float, .default = "8", .min = 0, .max = 1000, .tooltip = "Linear velocity under this counts as resting." },
             .{ .name = "sleep_threshold_angular", .type = .float, .default = "8", .min = 0, .max = 1000, .tooltip = "Angular velocity under this counts as resting." },
+        },
+    },
+    .{
+        .name = "streaming",
+        .tooltip = "Entity streaming and off-camera dormancy: what stays loaded, what keeps ticking.",
+        .fields = &.{
+            .{ .name = "enabled", .type = .bool, .default = "true", .tooltip = "Master switch. Off = no streaming and no dormancy." },
+            .{ .name = "mode", .type = .@"enum", .default = "cells", .options = &.{ "off", "cells", "whole_map" }, .tooltip = "cells streams around the camera; whole_map keeps everything resident and only sleeps off-camera entities." },
+            .{ .name = "cell_size", .type = .float, .default = "512", .min = 1, .max = 65536, .tooltip = "Side of one streaming cell in world units." },
+            .{ .name = "load_radius", .type = .float, .default = "1536", .min = 1, .max = 1_000_000, .tooltip = "Cells within this distance of the camera are loaded." },
+            .{ .name = "unload_radius", .type = .float, .default = "2048", .min = 1, .max = 1_000_000, .tooltip = "Cells beyond this are released. Must exceed load_radius: the band is the hysteresis." },
+            .{ .name = "dormant_radius", .type = .float, .default = "1024", .min = 0, .max = 1_000_000, .tooltip = "Persistent entities beyond this go dormant. 0 disables dormancy." },
+            .{ .name = "dormant_hz", .type = .float, .default = "4", .min = 0, .max = 240, .tooltip = "How often a dormant entity's cheap tick runs." },
+            .{ .name = "max_loads_per_frame", .type = .int, .default = "32", .min = 1, .max = 100_000, .tooltip = "Entity loads per frame: the hitch ceiling." },
+            .{ .name = "max_unloads_per_frame", .type = .int, .default = "32", .min = 1, .max = 100_000, .tooltip = "Entity unloads per frame." },
+            .{ .name = "dormant_budget", .type = .int, .default = "64", .min = 1, .max = 1_000_000, .tooltip = "Dormant entities ticked per frame." },
         },
     },
     .{
@@ -278,6 +295,9 @@ pub const ValidationError = error{
     TooManyItems,
     EmptyItem,
     DuplicateItem,
+    /// `streaming.unload_radius` must exceed `streaming.load_radius`: without
+    /// the band there is no hysteresis and a cell on the boundary thrashes.
+    StreamingRadiiOutOfOrder,
 };
 
 /// Validates a config: ranges, colors, layer rules, action names. The first
@@ -308,9 +328,14 @@ pub fn validateDiag(cfg: *const Config, diag: ?*parser.Diagnostics) !void {
     try validateSection(diag, "rendering", &cfg.rendering);
     try validateSection(diag, "lighting", &cfg.lighting);
     try validateSection(diag, "physics", &cfg.physics);
+    try validateSection(diag, "streaming", &cfg.streaming);
     try validateSection(diag, "layers", &cfg.layers);
     try validateSection(diag, "audio", &cfg.audio);
     try validateSection(diag, "scripts", &cfg.scripts);
+
+    // Streaming has one cross-field rule: the hysteresis band must exist.
+    if (!(cfg.streaming.unload_radius > cfg.streaming.load_radius))
+        return fail(diag, "streaming", "unload_radius", ValidationError.StreamingRadiiOutOfOrder, "unload_radius ({d}) must exceed load_radius ({d})", .{ cfg.streaming.unload_radius, cfg.streaming.load_radius });
 
     // The one cross-field rule: a default mask naming a layer that does not
     // exist is a body that collides with nothing, silently.
@@ -632,6 +657,7 @@ const validated_sections = [_][]const u8{
     "rendering",
     "lighting",
     "physics",
+    "streaming",
     "layers",
     "audio",
     "scripts",
