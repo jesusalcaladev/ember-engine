@@ -1093,6 +1093,21 @@ render_mod.addOptions("backend_opts", backend_options);
     const physics_tests = b.addTest(.{ .root_module = physics_mod });
     test_step.dependOn(&b.addRunArtifact(physics_tests).step);
 
+    // Streaming: pure ECS + the ZSON prefab path, no window and no solver, so
+    // it runs in milliseconds and gets its own step while the state machine is
+    // being iterated on.
+    const streaming_test_mod = b.createModule(.{
+        .root_source_file = b.path("src/engine/streaming/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    streaming_test_mod.addImport("core", core_mod);
+    streaming_test_mod.addImport("ecs", ecs_mod);
+    const streaming_tests = b.addTest(.{ .root_module = streaming_test_mod });
+    test_step.dependOn(&b.addRunArtifact(streaming_tests).step);
+    const streaming_step = b.step("test-streaming", "Run the entity streaming + dormancy suite");
+    streaming_step.dependOn(&b.addRunArtifact(streaming_tests).step);
+
     // M8 audio: the port, the mixer maths, the rate-limited rings, the bus
     // registry, the byte-budgeted bank and both backends. Headless — the null
     // backend opens no device — so this runs on CI with no sound card.

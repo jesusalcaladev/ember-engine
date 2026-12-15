@@ -35,6 +35,9 @@ pub const light = render.light;
 pub const lighting_driver = render.lighting_driver;
 /// M4: the physics — bodies, shapes, contacts, the activity tiers.
 pub const physics = @import("physics");
+/// M-streaming: entity residency, cell-based streaming and off-camera
+/// dormancy. The runtime owns one `streaming.Manager` per scene.
+pub const streaming = @import("streaming/root.zig");
 /// M3: the LuaJIT scripting layer (behaviors, bindings, metadata). Exposed
 /// through the engine boundary so gameplay/runtime can drive it without ever
 /// importing LuaJIT directly (spec §7: Lua never touches the platform).
