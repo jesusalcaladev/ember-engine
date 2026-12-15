@@ -890,6 +890,47 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
         shaders_step.dependOn(&spawn_run.step);
     }
 
+    // ── shdc-generated headers: compile-verify for GL + D3D11 ─────────────────
+    //
+    // `src/engine/render/shaders_shdc/` holds the annotated-GLSL sources and
+    // `shaders_gen/` the headers sokol-shdc generated from them (GLSL 430,
+    // HLSL5 and Metal variants in every header). This step compile-checks
+    // every generated header against sokol_gfx for the desktop GL backend
+    // and for D3D11 (cross-compiled with `zig cc -target x86_64-windows-gnu`),
+    // one translation unit per header (the generated sources use generic
+    // names and cannot be included together). It is deliberately NOT part
+    // of `test`: 40 sokol_gfx parses are minutes of work, and the GL path
+    // is already covered by the runtime smoke gate. Run it after touching
+    // anything shdc-related: `zig build check-shdc`.
+    const check_shdc_step = b.step("check-shdc", "Compile-verify every shdc-generated header for GL and D3D11");
+    {
+        const tu = b.addWriteFiles();
+        inline for (.{
+            "quad_shdc.h",      "sprite_textured.h", "sprite_solid.h", "light.h",
+            "post_bright.h",    "post_blur_h.h",     "post_blur_v.h",  "post_composite.h",
+            "post_copy.h",      "smaa_edge.h",       "smaa_weights.h", "smaa_blend.h",
+            "smaa_copy.h",      "lit_blur_h.h",      "lit_blur_v.h",   "lit_resolve.h",
+            "particle_draw.h",  "particle_spawn.h",  "particle_sim_main.h", "ui.h",
+        }) |hdr| {
+            const stem = hdr[0 .. hdr.len - 2];
+            const gl_c = tu.add(stem ++ "_gl.c",
+                "#define SOKOL_GLCORE\n#define SOKOL_IMPL\n#include \"sokol_gfx.h\"\n#include \"shaders_gen/" ++ hdr ++ "\"\n");
+            const gl_run = b.addSystemCommand(&.{ "zig", "cc", "-I", "libs/sokol", "-I", "src/engine/render" });
+            gl_run.addFileArg(gl_c);
+            gl_run.addArgs(&.{ "-c", "-o", "/dev/null" });
+            gl_run.expectExitCode(0);
+            check_shdc_step.dependOn(&gl_run.step);
+
+            const d3d_c = tu.add(stem ++ "_d3d.c",
+                "#define SOKOL_D3D11\n#define SOKOL_IMPL\n#include \"sokol_gfx.h\"\n#include \"shaders_gen/" ++ hdr ++ "\"\n");
+            const d3d_run = b.addSystemCommand(&.{ "zig", "cc", "-target", "x86_64-windows-gnu", "-I", "libs/sokol", "-I", "src/engine/render" });
+            d3d_run.addFileArg(d3d_c);
+            d3d_run.addArgs(&.{ "-c", "-o", "/dev/null" });
+            d3d_run.expectExitCode(0);
+            check_shdc_step.dependOn(&d3d_run.step);
+        }
+    }
+
     const test_step = b.step("test", "Run the engine core and ECS tests");
     // Every shader is validated before the tests run: a GLSL file that does not
     // compile is a runtime validation failure, which is a blank screen with

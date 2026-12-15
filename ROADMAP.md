@@ -2,7 +2,8 @@
 
 Stack: **Zig** + **Sokol (OpenGL)** + **Box2D v3** + **LuaJIT** + **miniaudio** + **RmlUI** (single UI surface, editor and game).
 Object model: **Actor+ECS hybrid** — Actor + Components + Signals on top, data-oriented ECS hidden underneath.
-Window/input stays on **GLFW** (not `sokol_app`): sokol_app's callback loop would force restructuring both monolithic main loops, and it has no gamepad — GLFW covers input completely today. Graphics are Sokol's; the window layer is a separable, later decision.
+Window/input stays on **GLFW** (not `sokol_app`) — explicit user decision 2026-12-14: sokol_app's callback loop would force restructuring both monolithic main loops, and it has no gamepad in the pinned version; GLFW covers input completely today. Graphics are Sokol's.
+Shader paths for every Sokol backend are generated and compile-verified: annotated sources in `src/engine/render/shaders_shdc/`, sokol-shdc headers (GLSL 430 + HLSL5 + Metal) in `shaders_gen/`, checked by `zig build check-shdc` (GL native + D3D11 cross). Remaining for a Windows/macOS runtime: backend variant selected at build time (generated descs + per-stage uniform repacking) and a Windows GLFW build — the GL backend stays the shipped path until then.
 Gameplay: **Lua-first** (LuaJIT on desktop; Lua 5.4 as the Web backend, see Risks).
 Quality rules: **spec.md is law** — no milestone closes by breaking a budget.
 
