@@ -121,6 +121,46 @@ void ember_d3d11_swapchain_present(void* handle)
     if (sw && sw->chain) sw->chain->lpVtbl->Present(sw->chain, 0, 0);
 }
 
+/* Frame capture readback: copy the current backbuffer (BEFORE Present —
+ * DISCARD swap effects drop it) into a staging texture and Map it out as
+ * tightly packed RGBA8, top-down rows. Returns 1 on success. */
+int ember_d3d11_capture(void* handle, void* device_, void* context_, unsigned char* out_rgba, int width, int height)
+{
+    EmberSwap* sw = (EmberSwap*)handle;
+    ID3D11Device* device = (ID3D11Device*)device_;
+    ID3D11DeviceContext* context = (ID3D11DeviceContext*)context_;
+    if (!sw || !sw->chain || !device || !context || !out_rgba || width <= 0 || height <= 0) return 0;
+
+    ID3D11Texture2D* back = NULL;
+    if (FAILED(sw->chain->lpVtbl->GetBuffer(sw->chain, 0, &IID_ID3D11Texture2D, (void**)&back))) return 0;
+    D3D11_TEXTURE2D_DESC desc;
+    back->lpVtbl->GetDesc(back, &desc);
+    if ((int)desc.Width != width || (int)desc.Height != height) { back->lpVtbl->Release(back); return 0; }
+
+    D3D11_TEXTURE2D_DESC sd = desc;
+    sd.Usage = D3D11_USAGE_STAGING;
+    sd.BindFlags = 0;
+    sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    sd.MiscFlags = 0;
+    ID3D11Texture2D* staging = NULL;
+    HRESULT hr = device->lpVtbl->CreateTexture2D(device, &sd, NULL, &staging);
+    if (FAILED(hr)) { back->lpVtbl->Release(back); return 0; }
+    context->lpVtbl->CopyResource(context, (ID3D11Resource*)staging, (ID3D11Resource*)back);
+    back->lpVtbl->Release(back);
+
+    D3D11_MAPPED_SUBRESOURCE map;
+    hr = context->lpVtbl->Map(context, (ID3D11Resource*)staging, 0, D3D11_MAP_READ, 0, &map);
+    if (FAILED(hr)) { staging->lpVtbl->Release(staging); return 0; }
+    const unsigned char* rows = (const unsigned char*)map.pData;
+    const size_t row_bytes = (size_t)width * 4;
+    for (int y = 0; y < height; y++) {
+        memcpy(out_rgba + (size_t)y * row_bytes, rows + (size_t)y * map.RowPitch, row_bytes);
+    }
+    context->lpVtbl->Unmap(context, (ID3D11Resource*)staging, 0);
+    staging->lpVtbl->Release(staging);
+    return 1;
+}
+
 void ember_d3d11_swapchain_destroy(void* handle)
 {
     EmberSwap* sw = (EmberSwap*)handle;
@@ -139,4 +179,5 @@ void ember_d3d11_swapchain_views(void* a, void** b, void** c) { (void)a; (void)b
 void ember_d3d11_swapchain_resize(void* a, int b, int c) { (void)a; (void)b; (void)c; }
 void ember_d3d11_swapchain_present(void* a) { (void)a; }
 void ember_d3d11_swapchain_destroy(void* a) { (void)a; }
+int ember_d3d11_capture(void* a, void* b, void* c, unsigned char* d, int e, int f) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; return 0; }
 #endif

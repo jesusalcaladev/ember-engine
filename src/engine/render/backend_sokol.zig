@@ -41,6 +41,7 @@ extern fn ember_d3d11_swapchain_views(handle: ?*anyopaque, rtv_out: *?*anyopaque
 extern fn ember_d3d11_swapchain_resize(handle: ?*anyopaque, width: c_int, height: c_int) void;
 extern fn ember_d3d11_swapchain_present(handle: ?*anyopaque) void;
 extern fn ember_d3d11_swapchain_destroy(handle: ?*anyopaque) void;
+extern fn ember_d3d11_capture(handle: ?*anyopaque, device: ?*anyopaque, context: ?*anyopaque, out_rgba: [*]u8, width: c_int, height: c_int) c_int;
 const DescFn = *const fn () callconv(.c) *const sg.sg_shader_desc;
 const PackFn = *const fn (u32, *anyopaque, *const f32) callconv(.c) u32;
 
@@ -1753,8 +1754,12 @@ pub const Backend = struct {
         // frame guard, where the tracked boot allocator must not allocate.
         const buf = std.heap.page_allocator.alloc(u8, bytes) catch return;
         defer std.heap.page_allocator.free(buf);
-        if (ember_sokol_read_framebuffer(@intCast(width), @intCast(height), buf.ptr) == 0) {
-            log.warn("frame capture: GL readback failed", .{});
+        const read_ok = if (BACKEND_D3D11)
+            ember_d3d11_capture(self.swap_handle, self.d3d11_device, self.d3d11_context, buf.ptr, @intCast(width), @intCast(height)) != 0
+        else
+            ember_sokol_read_framebuffer(@intCast(width), @intCast(height), buf.ptr) != 0;
+        if (!read_ok) {
+            log.warn("frame capture: readback failed", .{});
             return;
         }
         var file = std.Io.Dir.cwd().createFile(io, std.mem.span(path), .{}) catch |err| {
@@ -1765,12 +1770,13 @@ pub const Backend = struct {
         var header: [64]u8 = undefined;
         const head = std.fmt.bufPrint(&header, "P6\n{d} {d}\n255\n", .{ width, height }) catch return;
         std.Io.File.writeStreamingAll(file, io, head) catch return;
-        // GL rows are bottom-up; PPM is top-down. Flip while converting.
+        // GL rows are bottom-up; PPM is top-down. D3D11 Map rows are already
+        // top-down. Flip only on the GL path.
         var rowbuf: [3 * 8192]u8 = undefined;
         if (width * 3 > rowbuf.len) return;
         var y: u32 = 0;
         while (y < height) : (y += 1) {
-            const src_y = height - 1 - y;
+            const src_y = if (BACKEND_D3D11) y else height - 1 - y;
             const row = buf[@as(usize, src_y) * width * 4 ..][0 .. @as(usize, width) * 4];
             var x: usize = 0;
             while (x < width) : (x += 1) {
