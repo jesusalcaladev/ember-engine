@@ -35,6 +35,7 @@ This is the engine's own reference. If you are looking for how to *build* someth
 | 20 | [`SoundEmitter2D`](SoundEmitter2D.md) | A sound that belongs to a place | `sound_emitter.zig` |
 | 21 | [`ParticleEmitter2D`](ParticleEmitter2D.md) | The recipe for a particle effect | `particle.zig` |
 | 22 | [`AnimationPlayer`](AnimationPlayer.md) | Clip playback state | `animation.zig` |
+| 24 | [`Streamable`](Streamable.md) | Opts an entity into streaming / dormancy | `streamable.zig` |
 | 23 | [`UiCanvas`](UiCanvas.md) | The virtual resolution of the HUD | `ui.zig` |
 | 24 | [`Label`](Label.md) | A run of text | `ui.zig` |
 | 25 | [`UiButton`](UiButton.md) | A clickable box | `ui.zig` |

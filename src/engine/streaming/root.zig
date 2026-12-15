@@ -151,8 +151,13 @@ pub const Entry = struct {
     /// The sprite's authored visibility, saved when dormancy hides it.
     sprite_visible: bool = true,
     sprite_saved: bool = false,
-    /// Seconds accumulated toward the next dormant tick.
-    dormant_elapsed: f32 = 0,
+    /// Seconds accumulated toward the next dormant tick, as an absolute
+    /// manager clock: the budget bounds how many entries are EXAMINED per
+    /// frame, and a cadence that depended on how often an entry was visited
+    /// would run slower the bigger the dormant set is.
+    next_tick: f32 = 0,
+    /// Manager time of the last tick, for the integration delta.
+    last_tick: f32 = 0,
     /// Queue membership, so one entry is never queued twice.
     queued: enum { none, load, unload } = .none,
 };
@@ -208,7 +213,12 @@ pub const Manager = struct {
     /// Entry indices currently dormant, for the O(budget) tick slice.
     dormant_list: std.ArrayListUnmanaged(u32) = .empty,
     dormant_cursor: usize = 0,
-    scan_cursor: usize = 0,
+    /// Dormant-list entries known to be stale (the entity woke or died).
+    /// Counted incrementally so compaction is amortised instead of a scan
+    /// every frame.
+    dormant_stale: usize = 0,
+    /// Monotonic simulation clock, seconds. Only the dormant cadence reads it.
+    clock: f32 = 0,
 
     load_queue: std.ArrayListUnmanaged(u32) = .empty,
     load_head: usize = 0,
@@ -501,7 +511,9 @@ pub const Manager = struct {
             e.sprite_saved = true;
             s.visible = false;
         }
-        e.dormant_elapsed = 0;
+        e.last_tick = self.clock;
+        const hz = if (e.dormant_hz > 0) e.dormant_hz else self.config.dormant_hz;
+        e.next_tick = self.clock + (if (hz > 0) 1.0 / hz else 0);
         self.setResidency(e, .dormant);
         self.dormant_list.append(self.allocator, idx) catch {};
     }
@@ -509,6 +521,7 @@ pub const Manager = struct {
     fn wake(self: *Manager, world: *World, idx: u32, hooks: Hooks) void {
         const e = &self.entries.items[idx];
         if (e.residency != .dormant) return;
+        self.dormant_stale += 1;
         if (e.sprite_saved) {
             if (world.get(e.entity, components.Sprite)) |s| s.visible = e.sprite_visible;
             e.sprite_saved = false;
@@ -620,28 +633,27 @@ pub const Manager = struct {
     // ── Dormant tick ────────────────────────────────────────────────────────
 
     fn dormantPass(self: *Manager, world: *World, dt: f32, hooks: Hooks) void {
+        self.clock += dt;
         if (self.config.dormant_radius <= 0) return;
         const n = self.dormant_list.items.len;
         if (n == 0) return;
+        // The budget bounds how many entries are EXAMINED, not how many tick:
+        // a pass that skipped everything because nothing was due yet would
+        // still have to walk the whole list to learn that, which is exactly the
+        // per-frame world walk this system exists to avoid.
         const budget = @min(self.config.dormant_budget, @as(u32, @intCast(n)));
-        var ticked: u32 = 0;
         var visited: usize = 0;
-        while (ticked < budget and visited < n) : (visited += 1) {
+        while (visited < budget) : (visited += 1) {
             const pos = (self.dormant_cursor + visited) % n;
             const idx = self.dormant_list.items[pos];
             const e = &self.entries.items[idx];
             if (e.residency != .dormant) continue;
-            e.dormant_elapsed += dt;
             const hz = if (e.dormant_hz > 0) e.dormant_hz else self.config.dormant_hz;
-            if (hz <= 0) {
-                ticked += 1;
-                continue;
-            }
-            const period = 1.0 / hz;
-            if (e.dormant_elapsed < period) continue;
-            const step_dt = e.dormant_elapsed;
-            e.dormant_elapsed = 0;
-            ticked += 1;
+            if (hz <= 0) continue;
+            if (self.clock < e.next_tick) continue;
+            const step_dt = self.clock - e.last_tick;
+            e.last_tick = self.clock;
+            e.next_tick = self.clock + 1.0 / hz;
             self.stats.dormant_ticks += 1;
             self.stats.total_dormant_ticks += 1;
             // The cheapest thing that still looks alive: move by the velocity
@@ -667,12 +679,11 @@ pub const Manager = struct {
 
     fn compactDormant(self: *Manager) void {
         // Stale entries are skipped by the pass; compact once they dominate so
-        // the slice never degrades into a scan of dead indices.
-        var stale: usize = 0;
-        for (self.dormant_list.items) |idx| {
-            if (self.entries.items[idx].residency != .dormant) stale += 1;
-        }
-        if (stale * 2 < self.dormant_list.items.len) return;
+        // the slice never degrades into a scan of dead indices. The stale count
+        // is maintained incrementally, so this is amortised O(1) per wake
+        // rather than an O(dormant) scan every frame.
+        const len = self.dormant_list.items.len;
+        if (len == 0 or self.dormant_stale * 2 < len) return;
         var write: usize = 0;
         for (self.dormant_list.items) |idx| {
             if (self.entries.items[idx].residency != .dormant) continue;
@@ -680,6 +691,7 @@ pub const Manager = struct {
             write += 1;
         }
         self.dormant_list.shrinkRetainingCapacity(write);
+        self.dormant_stale = 0;
         if (self.dormant_cursor >= write) self.dormant_cursor = 0;
     }
 
@@ -701,6 +713,7 @@ pub const Manager = struct {
 
     fn removeAt(self: *Manager, idx: u32) void {
         const e = self.entries.items[idx];
+        if (e.residency == .dormant) self.dormant_stale += 1;
         if (e.snapshot) |s| self.allocator.free(s);
         if (e.entity.index != Entity.invalid.index) _ = self.by_entity.remove(e.entity.bits());
         if (self.cells.get(e.cell.key())) |list| {
