@@ -1,10 +1,38 @@
 #version 430 core
-//! The GPU particle simulation: spawn pass and integration pass in one file,
-//! selected by the PARTICLE_SPAWN define the backend prepends for the spawn
-//! program (sokol needs one entry point per shader object; Dawn's WGSL had
-//! two `@compute` entries in one module). Semantics are the CPU system's:
-//! same drag, gravity, colour interpolation and death rule (see the WGSL
-//! history in git; the free-list stack algorithm is unchanged).
+//! The GPU particle simulation: one compute pass that spawns, one that
+//! integrates.
+//!
+//! ## Why two passes and not one
+//!
+//! The spawn thread writes new particles; the integration advances the live
+//! ones. If both ran in the same dispatch, a particle spawned by one thread
+//! could be integrated by another in the same dispatch. Two dispatches in
+//! the same compute pass are ordered with a memory barrier between them, so
+//! the second pass sees the first one's writes.
+//!
+//! ## No atomics, by design (and why)
+//!
+//! The spawn pass runs ONE thread per emitter, serially — exactly like the
+//! CPU system. Everything it needs is therefore single-writer state: the
+//! scan cursor, the rate accumulator and the one-shot flag live in plain
+//! uint buffers only that thread touches. Free slots are found by scanning
+//! the emitter's slice for `alive == 0` from the cursor (wrapping), and the
+//! live count is the scan itself. The integration pass only sets
+//! `alive = 0` on death; the next spawn pass reclaims the slot.
+//!
+//! This matters beyond tidiness: atomics on SSBO struct members lower (via
+//! SPIRV-Cross) to RWByteAddressBuffer Interlocked* ops in HLSL, which
+//! Wine's HLSL compiler rejects outright (`E5005`). The atomic-free form
+//! lowers to plain structured-buffer accesses that every HLSL compiler
+//! accepts, and it is simpler: one writer per datum, no CAS retry loops.
+//! Determinism holds: the scan order is fixed, so the same deaths produce
+//! the same spawns on the same backend (spec §6).
+//!
+//! ## The semantics are the CPU's
+//!
+//! Every rule here is the CPU system's rule (see `render/particles.zig`):
+//! the same drag (`v *= exp(-drag*dt)`), the same gravity, the same colour
+//! interpolation, the same "the particle dies when its age reaches its life".
 
 layout(local_size_x=64, local_size_y=1, local_size_z=1) in;
 
@@ -32,14 +60,6 @@ struct Params {
     uint _pad;
 };
 
-struct State {
-    uint free_head;
-    uint free_count;
-    uint spawn_accum;
-    uint fired;
-    uint _pad;
-};
-
 struct Particle {
     vec2 pos;
     vec2 vel;
@@ -57,9 +77,15 @@ struct Particle {
     uint _pad;
 };
 
+struct U32 { uint v; };
+
 layout(std430, binding=0) buffer Particles { Particle particles[]; };
-layout(std430, binding=1) buffer States { State states[]; };
-layout(std430, binding=2) readonly buffer ParamsBuf { Params params[]; };
+// Spawn-thread-only state (see header): cursor into the slice, the rate
+// accumulator in 1/256ths of a particle, and the one-shot fired flag.
+layout(std430, binding=1) buffer Cursor { U32 cursor[]; };
+layout(std430, binding=2) buffer SpawnAccum { U32 spawn_accum[]; };
+layout(std430, binding=3) buffer Fired { U32 fired[]; };
+layout(std430, binding=4) readonly buffer ParamsBuf { Params params[]; };
 
 uniform float dt;
 uniform float time;
@@ -80,33 +106,6 @@ float rand01(uint seed, uint salt) {
     return float(hash32(seed ^ (salt * 0x9e3779b9u)) >> 8u) / 16777216.0;
 }
 
-uint popFree(uint emitter) {
-    uint head = atomicAdd(states[emitter].free_head, 0u);
-    while (head != NO_SLOT) {
-        uint next = particles[head].next;
-        uint prev = atomicCompSwap(states[emitter].free_head, head, next);
-        if (prev == head) {
-            atomicAdd(states[emitter].free_count, 0xffffffffu);
-            return head;
-        }
-        head = prev;
-    }
-    return NO_SLOT;
-}
-
-void pushFree(uint emitter, uint idx) {
-    uint head = atomicAdd(states[emitter].free_head, 0u);
-    while (true) {
-        particles[idx].next = head;
-        uint prev = atomicCompSwap(states[emitter].free_head, head, idx);
-        if (prev == head) {
-            atomicAdd(states[emitter].free_count, 1u);
-            return;
-        }
-        head = prev;
-    }
-}
-
 #ifdef PARTICLE_SPAWN_MAIN
 void main() {
     uint emitter = gl_GlobalInvocationID.x;
@@ -117,24 +116,42 @@ void main() {
 
     uint to_spawn = 0u;
     if ((prm.flags & 2u) != 0u) {
-        if (atomicExchange(states[emitter].fired, 1u) == 0u) {
+        // ONE SHOT: the whole capacity, once.
+        if (fired[emitter].v == 0u) {
+            fired[emitter].v = 1u;
             to_spawn = prm.capacity;
         }
     } else {
         if (prm.rate <= 0.0) return;
         uint scaled = uint(prm.rate * 256.0 * dt);
         if (scaled == 0u) return;
-        uint old = atomicAdd(states[emitter].spawn_accum, scaled);
-        uint total = old + scaled;
+        uint total = spawn_accum[emitter].v + scaled;
         to_spawn = total / 256u;
-        atomicExchange(states[emitter].spawn_accum, total % 256u);
+        spawn_accum[emitter].v = total % 256u;
+    }
+    if (to_spawn == 0u) return;
+
+    uint base = emitter * SLICE;
+    // Live count by scan (also the capacity gate): the slice is 256 wide,
+    // so this is a bounded, allocation-free count by construction.
+    uint live = 0u;
+    for (uint i = 0u; i < SLICE; i++) {
+        if (particles[base + i].alive != 0u) live += 1u;
     }
 
     for (uint k = 0u; k < to_spawn; k++) {
-        if (atomicAdd(states[emitter].free_count, 0u) == 0u) return;
-        if (SLICE - atomicAdd(states[emitter].free_count, 0u) >= prm.capacity) return;
-        uint idx = popFree(emitter);
-        if (idx == NO_SLOT) return;
+        if (live >= prm.capacity || live >= SLICE) return;
+        // Scan from the cursor (wrapping) for the next free slot.
+        uint start = cursor[emitter].v;
+        uint found = NO_SLOT;
+        for (uint step = 0u; step < SLICE; step++) {
+            uint cand = (start + step) % SLICE;
+            if (particles[base + cand].alive == 0u) { found = cand; break; }
+        }
+        if (found == NO_SLOT) return;
+        uint idx = base + found;
+        cursor[emitter].v = found + 1u;
+
         uint salt = hash32(idx * 2654435761u + emitter);
         float ex = 0.0;
         float ey = 0.0;
@@ -162,6 +179,7 @@ void main() {
         particles[idx].color1 = prm.color1;
         particles[idx].atlas = 0u;
         particles[idx].alive = 1u;
+        live += 1u;
     }
 }
 #else
@@ -186,8 +204,9 @@ void main() {
     particles[idx].age += dt;
     particles[idx].rot += particles[idx].rot_v * dt;
     if (particles[idx].age >= particles[idx].life) {
+        // Death is just a flag now: the spawn pass reclaims the slot by
+        // scanning (see the header for why there is no free list).
         particles[idx].alive = 0u;
-        pushFree(emitter, idx);
     }
 }
 #endif

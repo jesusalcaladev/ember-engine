@@ -211,6 +211,10 @@ const lit_blur_h_fs = @embedFile("shaders/lit_blur_h.frag");
 const lit_blur_v_fs = @embedFile("shaders/lit_blur_v.frag");
 const lit_resolve_fs = @embedFile("shaders/lit_resolve.frag");
 const particle_sim_src = @embedFile("shaders/particle_sim.comp");
+/// Hand-written HLSL compute for the D3D11 path (SPIRV-Cross byte-buffer
+/// output does not compile under Wine's HLSL compiler; see the files).
+const particle_spawn_hlsl = @embedFile("shaders_hlsl/particle_spawn.cs.hlsl");
+const particle_sim_hlsl = @embedFile("shaders_hlsl/particle_sim_main.cs.hlsl");
 const particle_draw_vs = @embedFile("shaders/particle_draw.vert");
 const particle_draw_fs = @embedFile("shaders/particle_draw.frag");
 const ui_vs = @embedFile("shaders/ui.vert");
@@ -394,10 +398,14 @@ pub const Backend = struct {
 
     // Particles (M9 GPU).
     particle_buf: sg.sg_buffer = .{ .id = 0 },
-    particle_state_buf: sg.sg_buffer = .{ .id = 0 },
+    particle_cursor_buf: sg.sg_buffer = .{ .id = 0 },
+    particle_accum_buf: sg.sg_buffer = .{ .id = 0 },
+    particle_fired_buf: sg.sg_buffer = .{ .id = 0 },
     particle_params_buf: sg.sg_buffer = .{ .id = 0 },
     particle_view: sg.sg_view = .{ .id = 0 },
-    particle_state_view: sg.sg_view = .{ .id = 0 },
+    particle_cursor_view: sg.sg_view = .{ .id = 0 },
+    particle_accum_view: sg.sg_view = .{ .id = 0 },
+    particle_fired_view: sg.sg_view = .{ .id = 0 },
     particle_params_view: sg.sg_view = .{ .id = 0 },
     particle_draw_view: sg.sg_view = .{ .id = 0 },
     particle_spawn_pipeline: sg.sg_pipeline = .{ .id = 0 },
@@ -767,35 +775,24 @@ pub const Backend = struct {
 
     fn initParticles(self: *Backend) !void {
         const a = self.allocator;
-        // Pool seed: slot i -> i+1, last of each slice -> sentinel.
+        // Pool seed: all-zero is the correct initial state now — the spawn
+        // pass scans for alive==0 slots (no free list to link up).
         const pool = try a.alloc(u8, ParticlePoolBytes);
         defer a.free(pool);
         @memset(pool, 0);
-        var e: u32 = 0;
-        while (e < ParticleEmitterCount) : (e += 1) {
-            const base = e * ParticleSliceSize;
-            var k: u32 = 0;
-            while (k < ParticleSliceSize) : (k += 1) {
-                const idx = base + k;
-                const next = if (k + 1 < ParticleSliceSize) idx + 1 else 0xffffffff;
-                std.mem.writeInt(u32, pool[idx * 64 + 44 ..][0..4], next, .little);
-            }
-        }
-        const states = try a.alloc(u8, ParticleStateBytes);
-        defer a.free(states);
-        @memset(states, 0);
-        e = 0;
-        while (e < ParticleEmitterCount) : (e += 1) {
-            const at = e * 20;
-            std.mem.writeInt(u32, states[at..][0..4], e * ParticleSliceSize, .little);
-            std.mem.writeInt(u32, states[at + 4 ..][0..4], ParticleSliceSize, .little);
-        }
+        const zeros = try a.alloc(u8, @as(usize, ParticleEmitterCount) * 4);
+        defer a.free(zeros);
+        @memset(zeros, 0);
 
         self.particle_buf = makeStorageBuffer(rangeOf(pool));
-        self.particle_state_buf = makeStorageBuffer(rangeOf(states));
+        self.particle_cursor_buf = makeStorageBuffer(rangeOf(zeros));
+        self.particle_accum_buf = makeStorageBuffer(rangeOf(zeros));
+        self.particle_fired_buf = makeStorageBuffer(rangeOf(zeros));
         self.particle_params_buf = makeTransientStorageBuffer(ParticleParamsCap);
         self.particle_view = makeStorageView(self.particle_buf);
-        self.particle_state_view = makeStorageView(self.particle_state_buf);
+        self.particle_cursor_view = makeStorageView(self.particle_cursor_buf);
+        self.particle_accum_view = makeStorageView(self.particle_accum_buf);
+        self.particle_fired_view = makeStorageView(self.particle_fired_buf);
         self.particle_params_view = makeStorageView(self.particle_params_buf);
         self.particle_draw_view = makeStorageView(self.particle_buf);
 
@@ -1808,8 +1805,10 @@ pub const Backend = struct {
         sg.sg_begin_pass(&pass);
         var b = std.mem.zeroes(sg.sg_bindings);
         b.views[0] = self.particle_view;
-        b.views[1] = self.particle_state_view;
-        b.views[2] = self.particle_params_view;
+        b.views[1] = self.particle_cursor_view;
+        b.views[2] = self.particle_accum_view;
+        b.views[3] = self.particle_fired_view;
+        b.views[4] = self.particle_params_view;
 
         sg.sg_apply_pipeline(self.particle_spawn_pipeline);
         self.applyProgUniforms(.particle_spawn, &self.particle_sim_uniform[0], 16);
@@ -2697,12 +2696,18 @@ fn makeComputePipeline(src: []const u8, spawn: bool) sg.sg_pipeline {
     });
     sd.views[0].storage_buffer = storageViewDesc(sg.SG_SHADERSTAGE_COMPUTE, false, 0);
     sd.views[1].storage_buffer = storageViewDesc(sg.SG_SHADERSTAGE_COMPUTE, false, 1);
-    sd.views[2].storage_buffer = storageViewDesc(sg.SG_SHADERSTAGE_COMPUTE, true, 2);
+    sd.views[2].storage_buffer = storageViewDesc(sg.SG_SHADERSTAGE_COMPUTE, false, 2);
+    sd.views[3].storage_buffer = storageViewDesc(sg.SG_SHADERSTAGE_COMPUTE, false, 3);
+    sd.views[4].storage_buffer = storageViewDesc(sg.SG_SHADERSTAGE_COMPUTE, true, 4);
     sd.label = "particles.sim";
-    const shd = if (BACKEND_D3D11)
-        sg.sg_make_shader(if (spawn) ember_desc_particle_spawn() else ember_desc_particle_sim_main())
-    else
-        sg.sg_make_shader(&sd);
+    const shd = if (BACKEND_D3D11) blk: {
+        // Generated desc, but with the hand-written structured-buffer HLSL
+        // swapped in for the SPIRV-Cross byte-buffer source (see the files).
+        var gd = if (spawn) ember_desc_particle_spawn().* else ember_desc_particle_sim_main().*;
+        gd.compute_func.source = zterm(if (spawn) particle_spawn_hlsl else particle_sim_hlsl);
+        gd.compute_func.bytecode = .{ .ptr = null, .size = 0 };
+        break :blk sg.sg_make_shader(&gd);
+    } else sg.sg_make_shader(&sd);
     if (!BACKEND_D3D11 and sg.sg_query_shader_state(shd) != sg.SG_RESOURCESTATE_VALID) {
         reportShaderFailure("particles.compute", "", source);
     }

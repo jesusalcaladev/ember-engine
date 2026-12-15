@@ -382,6 +382,19 @@ fn parseArgs(init: std.process.Init) Args {
             if (it.next()) |n| args.parallel_workers = std.fmt.parseInt(usize, n, 10) catch 4;
         }
     }
+    // Windows' Args.Iterator owns its buffers: slices stored above would
+    // dangle after deinit. Dupe them into the process GPA (process-lifetime
+    // strings); on Linux the slices point at argv and this is a cheap copy.
+    const dupe = struct {
+        fn f(a: std.mem.Allocator, v: []const u8) []const u8 {
+            return if (v.len == 0) v else a.dupe(u8, v) catch v;
+        }
+    }.f;
+    args.capture = dupe(init.gpa, args.capture);
+    args.report_json = dupe(init.gpa, args.report_json);
+    args.scene = dupe(init.gpa, args.scene);
+    args.pak = dupe(init.gpa, args.pak);
+    args.ui = dupe(init.gpa, args.ui);
     return args;
 }
 
@@ -2959,6 +2972,20 @@ pub fn main(init: std.process.Init) !void {
             .{ .x = v.cx, .y = v.cy }
         else
             .{ .x = 0, .y = 0 });
+        // Physics view culling is OPT-IN and OFF by default (`[physics]
+        // view_culling`). When it is on, the camera rectangle is the view and
+        // the margin comes from the activity config. With no camera it stays
+        // off rather than culling against a zero-sized rect, which would
+        // silently delete the world.
+        if (project_config.physics.view_culling) {
+            if (camera_view) |v| {
+                physics_sys.setView(
+                    .{ .x = v.cx, .y = v.cy },
+                    .{ .x = v.viewport_w / v.zoom * 0.5, .y = v.viewport_h / v.zoom * 0.5 },
+                    true,
+                );
+            } else physics_sys.setView(.{}, .{}, false);
+        }
         z_sim.end();
 
         // ── Streaming: the camera decides what is resident and what is dormant.

@@ -1968,6 +1968,15 @@ fn parseArgs(init: std.process.Init) Args {
             if (it.next()) |v| args.smaa = onOff(v, true) else args.smaa = true;
         }
     }
+    const dupe = struct {
+        fn f(a: std.mem.Allocator, v: []const u8) []const u8 {
+            return if (v.len == 0) v else a.dupe(u8, v) catch v;
+        }
+    }.f;
+    args.project_path = dupe(init.gpa, args.project_path);
+    args.scene_path = dupe(init.gpa, args.scene_path);
+    args.capture = dupe(init.gpa, args.capture);
+    args.capture_detached = dupe(init.gpa, args.capture_detached);
     return args;
 }
 
