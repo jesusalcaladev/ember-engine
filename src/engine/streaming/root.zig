@@ -286,7 +286,9 @@ pub const Manager = struct {
         // first camera refresh is what releases the far ones. Adding the cell
         // only when it is already near would leave a far entity resident
         // forever, because a cell that was never held is never released.
-        if (self.camera_seen and cellDistance(self.camera_pos, cell, self.config.cell_size) > self.config.unload_radius) {
+        if (self.camera_seen and self.config.enabled and self.config.mode == .cells and
+            cellDistance(self.camera_pos, cell, self.config.cell_size) > self.config.unload_radius)
+        {
             self.queueUnload(idx);
         } else {
             try self.resident_cells.put(self.allocator, cell.key(), {});
