@@ -614,10 +614,17 @@ pub const Manager = struct {
             self.stats.total_dormant_ticks += 1;
             // The cheapest thing that still looks alive: move by the velocity
             // the entity already had, with no solver and no broadphase.
-            if (world.get(e.entity, components.Transform)) |t| {
-                if (world.get(e.entity, components.Velocity)) |v| {
-                    t.position.x += v.linear.x * step_dt;
-                    t.position.y += v.linear.y * step_dt;
+            //
+            // Bodies are SKIPPED on purpose: a solver-owned Transform is
+            // authoritative, and writing it behind the solver's back would be
+            // overwritten on the next step (or, worse, fight it). A body's
+            // off-camera movement is the physics tiers' job, not this one.
+            if (world.get(e.entity, components.RigidBody2D) == null) {
+                if (world.get(e.entity, components.Transform)) |t| {
+                    if (world.get(e.entity, components.Velocity)) |v| {
+                        t.position.x += v.linear.x * step_dt;
+                        t.position.y += v.linear.y * step_dt;
+                    }
                 }
             }
             if (hooks.on_dormant_tick) |f| f(hooks.ctx, world, e.entity, step_dt);
