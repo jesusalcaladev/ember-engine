@@ -218,6 +218,9 @@ pub const Manager = struct {
     camera_cell: Cell = .{ .x = 0, .y = 0 },
     camera_pos: Vec2 = .{ .x = 0, .y = 0 },
     camera_seen: bool = false,
+    /// Whether the manager was making decisions on the previous update. Used to
+    /// run the one-shot restore exactly once when streaming is turned off.
+    was_active: bool = true,
 
     /// Scratch lists reused every refresh; never grow in the steady state.
     scratch_cells: std.ArrayListUnmanaged(u64) = .empty,
@@ -322,7 +325,20 @@ pub const Manager = struct {
         self.stats.loads = 0;
         self.stats.unloads = 0;
         self.stats.dormant_ticks = 0;
-        if (!self.config.enabled or self.config.mode == .off) return;
+        const active = self.config.enabled and self.config.mode != .off;
+        if (!active) {
+            // Turning streaming off is a request to get the world back, not a
+            // request to leave it half-despawned. The restore is one O(entries)
+            // walk on the transition; the loads themselves still go through
+            // the per-frame budget, so the return is spread over frames.
+            if (self.was_active) {
+                self.was_active = false;
+                self.restoreAll(world, hooks);
+            }
+            self.applyQueues(world, hooks);
+            return;
+        }
+        self.was_active = true;
 
         if (camera) |c| {
             self.camera_pos = c;
@@ -436,6 +452,22 @@ pub const Manager = struct {
         } else if (!far and e.residency == .dormant) {
             self.wake(world, idx, hooks);
         }
+    }
+
+    /// Brings every entry back to resident: dormant entities wake and
+    /// streamed-out ones queue a load. Called once when streaming is switched
+    /// off, so "off" means the whole world is back, not half of it.
+    fn restoreAll(self: *Manager, world: *World, hooks: Hooks) void {
+        self.resident_cells.clearRetainingCapacity();
+        for (self.entries.items, 0..) |*e, i| {
+            self.resident_cells.put(self.allocator, e.cell.key(), {}) catch {};
+            switch (e.residency) {
+                .dormant => self.wake(world, @intCast(i), hooks),
+                .streamed_out => self.queueLoad(@intCast(i)),
+                .resident => {},
+            }
+        }
+        self.camera_seen = false;
     }
 
     // ── Residency transitions ───────────────────────────────────────────────
@@ -905,6 +937,31 @@ test "a dormant body is not moved by the dormant tick: the solver owns its trans
     while (i < 20) : (i += 1) m.update(&world, .{ .x = 0, .y = 0 }, 1.0 / 60.0, .{});
     // The transform is the solver's to write; the dormant tick must not.
     try testing.expectEqual(@as(f32, 1000), world.get(e, components.Transform).?.position.x);
+}
+
+test "turning streaming off brings the world back, budgeted" {
+    var world = testWorld();
+    defer world.deinit();
+    var m = try Manager.init(testing.allocator, .{
+        .cell_size = 100,
+        .load_radius = 100,
+        .unload_radius = 200,
+        .dormant_radius = 0,
+        .max_loads_per_frame = 1,
+    });
+    defer m.deinit();
+
+    const e = try spawnAt(&world, 0, 0);
+    try m.register(&world, e, .{});
+    m.update(&world, .{ .x = 10_000, .y = 0 }, 0.016, .{});
+    try testing.expectEqual(Residency.streamed_out, m.entries.items[0].residency);
+
+    // Off means "give it back": the first update queues the load and the budget
+    // spreads it, so the entity returns on the same update if it fits.
+    m.config.enabled = false;
+    m.update(&world, .{ .x = 10_000, .y = 0 }, 0.016, .{});
+    try testing.expectEqual(Residency.resident, m.entries.items[0].residency);
+    try testing.expect(world.isAlive(m.entries.items[0].entity));
 }
 
 test "no camera means no streaming and no dormancy" {
