@@ -224,6 +224,13 @@ pub const Physics = struct {
     /// `ecs.PhysicsTuning`, which validates the same numbers at load.
     sleep_threshold_linear: f64 = 8.0,
     sleep_threshold_angular: f64 = 8.0,
+    /// Skip bodies outside the camera rectangle. **Off by default**, and that
+    /// default is a correctness decision, not a performance one: a body off
+    /// screen in 2D is usually unable to affect anything, but "usually" is not
+    /// "always" (a projectile leaving the view, an enemy chasing from behind),
+    /// so turning it on is the game's call. The distance tiers still apply
+    /// either way.
+    view_culling: bool = false,
 };
 
 pub const StreamingMode = enum {

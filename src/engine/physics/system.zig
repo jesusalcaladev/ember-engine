@@ -293,9 +293,16 @@ pub const System = struct {
     /// multiplayer simulation is authoritative over the whole world and must
     /// simulate the whole world.
     pub fn setView(self: *System, centre: physics.Vec2, half: physics.Vec2, enabled: bool) void {
-        self.activity.view_centre = centre;
-        self.activity.view_half = half;
-        self.activity.view_enabled = enabled;
+        const a = &self.activity;
+        // Idempotent on purpose: the runtime calls this every frame, and
+        // `list_dirty` forces a full retune. Marking it dirty for an unchanged
+        // view would turn a cheap per-frame setter into a per-frame retune.
+        if (a.view_enabled == enabled and
+            a.view_centre.x == centre.x and a.view_centre.y == centre.y and
+            a.view_half.x == half.x and a.view_half.y == half.y) return;
+        a.view_centre = centre;
+        a.view_half = half;
+        a.view_enabled = enabled;
         self.list_dirty = true;
     }
 

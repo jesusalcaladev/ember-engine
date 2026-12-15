@@ -179,6 +179,7 @@ pub const sections: []const Section = &.{
             .{ .name = "max_physics_steps_per_frame", .type = .int, .default = "1", .min = 1, .max = 16, .tooltip = "Catch-up cap: a stalled frame cannot spiral into a death spiral." },
             .{ .name = "sleep_threshold_linear", .type = .float, .default = "8", .min = 0, .max = 1000, .tooltip = "Linear velocity under this counts as resting." },
             .{ .name = "sleep_threshold_angular", .type = .float, .default = "8", .min = 0, .max = 1000, .tooltip = "Angular velocity under this counts as resting." },
+            .{ .name = "view_culling", .type = .bool, .default = "false", .tooltip = "Skip bodies outside the camera rectangle. Off by default: off-screen bodies can still matter in 2D (a projectile leaving the view, an enemy behind you)." },
         },
     },
     .{

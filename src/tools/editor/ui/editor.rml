@@ -1144,6 +1144,9 @@
         <button id="act_light_moon" class="dropdown-item">+ Moon (soft directional)</button>
         <div class="dropdown-sep"></div>
         <button id="act_remove_rb" class="dropdown-item">- RigidBody2D</button>
+        <div class="dropdown-sep"></div>
+        <button id="act_add_stream" class="dropdown-item">+ Streamable</button>
+        <button id="act_remove_stream" class="dropdown-item">- Streamable</button>
       </div>
       <div id="dropdown_view" class="dropdown" style="left: 400px;">
         <button id="act_toggle_hierarchy" class="dropdown-item">Toggle Outliner</button>
