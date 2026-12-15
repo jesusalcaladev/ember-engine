@@ -34,6 +34,9 @@ const ecs = engine.ecs;
 const script = engine.script;
 const project = engine.project;
 const session = engine.session;
+/// Entity streaming + off-camera dormancy. A `Manager` per scene; the camera
+/// feeds it and the renderer/physics see its decisions through hooks.
+const streaming = engine.streaming;
 /// M-project → M8: the one file that can see `project.config` AND `audio`.
 const project_hook = @import("project_hook.zig");
 const assets = engine.assets;
@@ -1111,10 +1114,36 @@ fn fileExists(path: []const u8) bool {
     return true;
 }
 
+/// `project.config [streaming]` → the manager's `Config`.
+///
+/// The integer budgets are clamped here: the loader validates ranges but a hand
+/// built config can still carry zero, and a zero budget would starve a queue
+/// forever rather than skip one frame.
+fn streamingConfigFrom(cfg: *const project.config.Config) streaming.Config {
+    const s = cfg.streaming;
+    return .{
+        .enabled = s.enabled,
+        .mode = switch (s.mode) {
+            .off => .off,
+            .cells => .cells,
+            .whole_map => .whole_map,
+        },
+        .cell_size = s.cell_size,
+        .load_radius = s.load_radius,
+        .unload_radius = s.unload_radius,
+        .dormant_radius = s.dormant_radius,
+        .dormant_hz = s.dormant_hz,
+        .max_loads_per_frame = @intCast(std.math.clamp(s.max_loads_per_frame, 1, 1_000_000)),
+        .max_unloads_per_frame = @intCast(std.math.clamp(s.max_unloads_per_frame, 1, 1_000_000)),
+        .dormant_budget = @intCast(std.math.clamp(s.dormant_budget, 1, 1_000_000)),
+    };
+}
+
 fn loadScene(
     behaviors: *script.Behaviors,
     world: *ecs.World,
     physics_sys: *physics.System,
+    stream: ?*streaming.Manager,
     vfs: ?*assets.VFS,
     scene_path: []const u8,
     alloc: std.mem.Allocator,
@@ -1169,6 +1198,38 @@ fn loadScene(
     // The behaviors' `start` runs here, after every actor is attached, so a
     // script can already see the whole scene.
     behaviors.startAll();
+
+    // 4. Streaming: every entity that opted in with a `Streamable` component.
+    //
+    // Two rules are enforced HERE, not left to the scene author:
+    // - a scripted entity is persistent: a Lua instance's table does not
+    //   survive a despawn/re-instantiate round trip;
+    // - a body-carrying entity is persistent: re-instantiation would create a
+    //   solver body the sector grid has never filed.
+    // Everything else may stream: it is stateless by construction.
+    if (stream) |mgr| {
+        var sq = world.query(.{components.Streamable});
+        while (sq.nextBatch()) |batch| {
+            const marks = batch.slice(components.Streamable);
+            const ents = batch.entitySlice();
+            for (marks, ents) |mark, e| {
+                var opts = streaming.Options{
+                    .class = switch (mark.class) {
+                        .streamed => .streamed,
+                        .persistent => .persistent,
+                    },
+                    .pinned = mark.pinned,
+                    .dormant_hz = mark.dormant_hz,
+                };
+                if (world.get(e, components.Script) != null or world.get(e, components.RigidBody2D) != null)
+                    opts.class = .persistent;
+                mgr.register(world, e, opts) catch |err| {
+                    log.warn("streaming: entity {d} not registered ({s})", .{ e.index, @errorName(err) });
+                };
+            }
+        }
+        log.info("streaming: {d} entities tracked", .{mgr.entryCount()});
+    }
 }
 
 /// The `scripts { behavior "..." }` section: the behaviors an actor can run.
@@ -1881,6 +1942,16 @@ pub fn main(init: std.process.Init) !void {
         project_config.deinit();
     }
 
+    // ── Streaming ────────────────────────────────────────────────────────
+    // One manager per scene. Its config is the project's `[streaming]` section;
+    // a hot-reload re-applies the radii below. The manager starts tracking
+    // nothing: `loadScene` registers the entities that carry `Streamable`.
+    var stream_mgr = streaming.Manager.init(boot_alloc, streamingConfigFrom(&project_config)) catch |err| {
+        log.warn("streaming init failed ({s}); entities will not stream this run", .{@errorName(err)});
+        return err;
+    };
+    defer stream_mgr.deinit();
+
     // ── M8: the mixer ────────────────────────────────────────────────────
     // Built AFTER the section is applied, because the section decides the
     // backend, the pool size, the PCM budget and the bus map. In headless mode
@@ -2009,7 +2080,7 @@ pub fn main(init: std.process.Init) !void {
     // remember to re-wire it?" left to get wrong.
 
     if (args.scene.len != 0) {
-        loadScene(&behaviors, &world, &physics_sys, if (asset_vfs) |*v| v else null, args.scene, boot_alloc);
+        loadScene(&behaviors, &world, &physics_sys, &stream_mgr, if (asset_vfs) |*v| v else null, args.scene, boot_alloc);
     }
 
     // OPT-IN real-thread Lua. Off unless asked: the host replaces the shared
@@ -2813,6 +2884,18 @@ pub fn main(init: std.process.Init) !void {
         else
             .{ .x = 0, .y = 0 });
         z_sim.end();
+
+        // ── Streaming: the camera decides what is resident and what is dormant.
+        // Frame level, after the camera moved and before the render collection.
+        // A despawn here is seen by the solver sweep just below, so a streamed
+        // entity never leaves its body behind. `dt` is the simulation time this
+        // frame actually ran, not wall-clock: a dormant tick must not run
+        // faster on a 144 Hz display than on 60.
+        {
+            var stream_camera: ?core.math.Vec2 = null;
+            if (camera_view) |v| stream_camera = .{ .x = v.cx, .y = v.cy };
+            stream_mgr.update(&world, stream_camera, @as(f32, @floatFromInt(steps)) * fixed_dt, .{});
+        }
 
         // The bodies of the actors that are gone. A body that outlives its
         // actor keeps simulating — the solver does not know the ECS despawned
