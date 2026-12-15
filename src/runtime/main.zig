@@ -329,9 +329,10 @@ const Args = struct {
     parallel_workers_explicit: bool = false,
 };
 
-fn parseArgs(init: std.process.Init.Minimal) Args {
+fn parseArgs(init: std.process.Init) Args {
     var args = Args{};
-    var it = std.process.Args.Iterator.init(init.args);
+    var it = std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa) catch return .{};
+    defer it.deinit();
     _ = it.next();
     while (it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--dbg-probe")) {
@@ -1479,7 +1480,7 @@ fn readAssetAlloc(allocator: std.mem.Allocator, path: []const u8, limit: usize) 
     return std.Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(limit));
 }
 
-pub fn main(init: std.process.Init.Minimal) !void {
+pub fn main(init: std.process.Init) !void {
     const args = parseArgs(init);
 
     // Allocators (boot-time): tracked over c_allocator. The frame uses ONLY
@@ -1538,7 +1539,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (!args.headless) {
         try platform.init();
         errdefer platform.deinit();
-        window = try platform.Window.create(.{ .gl_context = true });
+        window = try platform.Window.create(.{ .gl_context = !backend_sokol.BACKEND_D3D11 });
         has_window = true;
         platform.setUserPointer(window.handle, &window);
     }

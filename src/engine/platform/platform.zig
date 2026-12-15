@@ -389,6 +389,12 @@ pub const Window = struct {
         glfw.glfwDestroyWindow(self.handle);
     }
 
+    /// HWND for the D3D11 backend's own DXGI swapchain. Only valid when the
+    /// window was created without a GL context on Windows.
+    pub fn win32Handle(self: *const Window) *anyopaque {
+        return glfw.glfwGetWin32Window(self.handle) orelse @panic("no Win32 window handle");
+    }
+
     /// Present the GL back buffer. The Sokol backend calls this from its
     /// `present()` vtable entry; GLFW's swap interval (set via `setVsync`)
     /// is what blocks here when vsync is on.
@@ -619,17 +625,50 @@ pub fn deinit() void {
 // Minimal single-file watcher for hot-reload. Uses inotify directly
 // (no extra deps, no thread). Poll once per frame with `poll()`.
 
+const builtin = @import("builtin");
 const inotify = @import("inotify.zig");
 
-pub const FileWatcher = inotify.FileWatcher;
-pub const FileWatchError = inotify.FileWatchError;
+/// File watching is inotify-only today. On Windows the watchers are inert
+/// stubs (poll never reports a change): hot-reload is a Linux/editor
+/// convenience, and a stub that says "nothing changed" is the safe failure
+/// — the alternative (porting inotify semantics to ReadDirectoryChangesW)
+/// is a separate, deliberate piece of work.
+pub const FileWatchError = error{ InotifyInitFailed, WatchFailed, ReadFailed, InvalidPath, OutOfMemory };
+pub const FileWatcher = if (builtin.os.tag == .windows) struct {
+    pub fn init(_: std.mem.Allocator, _: []const u8) FileWatchError!FileWatcher {
+        return .{};
+    }
+    pub fn poll(self: *FileWatcher) !bool {
+        _ = self;
+        return false;
+    }
+    pub fn deinit(self: *FileWatcher) void {
+        _ = self;
+    }
+} else inotify.FileWatcher;
 /// A directory watch: the asset hot-reload shape. One watch covers every entry
 /// in the directory and reports WHICH one changed, which is what the audio
 /// bank's `reload` needs (M8).
-pub const DirectoryWatcher = inotify.DirectoryWatcher;
+pub const DirectoryWatcher = if (builtin.os.tag == .windows) struct {
+    pub fn init(_: std.mem.Allocator, _: []const u8) FileWatchError!DirectoryWatcher {
+        return .{};
+    }
+    pub fn deinit(self: *DirectoryWatcher, _: std.mem.Allocator) void {
+        _ = self;
+    }
+    pub fn path(self: *const DirectoryWatcher) []const u8 {
+        _ = self;
+        return "";
+    }
+    pub fn pollNames(self: *DirectoryWatcher, _: [][]const u8) usize {
+        _ = self;
+        return 0;
+    }
+} else inotify.DirectoryWatcher;
 
 /// Creates a watcher for `path`. Returns the watcher; call `poll()` each frame.
 pub fn watchFile(allocator: std.mem.Allocator, path: []const u8) !FileWatcher {
+    if (builtin.os.tag == .windows) return FileWatcher.init(allocator, path);
     return inotify.watchFile(allocator, path);
 }
 
@@ -637,6 +676,7 @@ pub fn watchFile(allocator: std.mem.Allocator, path: []const u8) !FileWatcher {
 /// caller-owned array with the entries that changed (borrowed slices, valid
 /// until the next call).
 pub fn watchDirectory(allocator: std.mem.Allocator, path: []const u8) !DirectoryWatcher {
+    if (builtin.os.tag == .windows) return DirectoryWatcher.init(allocator, path);
     return inotify.watchDirectory(allocator, path);
 }
 

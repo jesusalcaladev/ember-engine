@@ -1887,9 +1887,10 @@ fn onEngineLog(level: core.log.Level, line: []const u8) void {
     c.push(mapped, "{s}", .{line});
 }
 
-fn parseArgs(init: std.process.Init.Minimal) Args {
+fn parseArgs(init: std.process.Init) Args {
     var args = Args{};
-    var it = std.process.Args.Iterator.init(init.args);
+    var it = std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa) catch return .{};
+    defer it.deinit();
     _ = it.next();
     while (it.next()) |arg| {
         if (std.mem.eql(u8, arg, "--project")) {
@@ -2111,7 +2112,7 @@ fn spawnDemoScene(world: *ecs.World) !void {
 // ─── Main ────────────────────────────────────────────────────────────────────
 
 pub fn main(init: std.process.Init) !void {
-    const args = parseArgs(init.minimal);
+    const args = parseArgs(init);
 
     if (args.headless) return runHeadless(std.heap.c_allocator, args);
 
@@ -2131,7 +2132,7 @@ pub fn main(init: std.process.Init) !void {
     try platform.init();
     errdefer platform.deinit();
     window = try platform.Window.create(.{
-        .gl_context = true,
+        .gl_context = !engine.render.backend_sokol.BACKEND_D3D11,
         .title = "ember editor",
         .width = 1280,
         .height = 800,

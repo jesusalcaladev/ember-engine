@@ -29,7 +29,30 @@ pub const CLOCK_MONOTONIC: c_int = 1; // Linux
 
 /// Sleeps for `ns`, retrying on EINTR. Only for boot, tests and idle waits —
 /// NEVER inside the frame loop (spec §3.4).
+extern "c" fn QueryPerformanceFrequency(frequency: *i64) c_int;
+extern "c" fn Sleep(ms: c_uint) void;
+extern "c" fn QueryPerformanceCounter(count: *i64) c_int;
+
+var qpc_frequency: i64 = 0;
+
+fn qpcNowNs() u64 {
+    if (qpc_frequency == 0) {
+        _ = QueryPerformanceFrequency(&qpc_frequency);
+        if (qpc_frequency == 0) qpc_frequency = 10_000_000;
+    }
+    var counter: i64 = 0;
+    _ = QueryPerformanceCounter(&counter);
+    const freq: u64 = @intCast(qpc_frequency);
+    const ticks: u64 = @bitCast(counter);
+    return @intCast((@as(u128, ticks) * std.time.ns_per_s) / freq);
+}
+
 pub fn sleepNs(ns: u64) void {
+    if (comptime builtin.os.tag == .windows) {
+        const ms: u64 = if (ns == 0) 0 else @max(1, ns / std.time.ns_per_ms);
+        Sleep(@intCast(@min(ms, std.math.maxInt(c_uint))));
+        return;
+    }
     var req = Timespec{
         .sec = @intCast(ns / std.time.ns_per_s),
         .nsec = @intCast(ns % std.time.ns_per_s),
@@ -62,6 +85,7 @@ pub var last_calibration_ppm: i64 = 0;
 /// themselves with the SAME clock every other measurement in the repo uses —
 /// mixing clocks would make two reported numbers incomparable.
 pub fn clockGetTimeNs() u64 {
+    if (comptime builtin.os.tag == .windows) return qpcNowNs();
     var ts: Timespec = undefined;
     const rc = clock_gettime(CLOCK_MONOTONIC, &ts);
     if (rc != 0) @panic("clock_gettime failed");

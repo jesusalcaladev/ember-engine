@@ -289,6 +289,8 @@ pub extern fn glfwGetWindowAttrib(window: *GLFWwindow, attrib: c_int) c_int;
 pub extern fn glfwSetClipboardString(window: *GLFWwindow, text: [*:0]const u8) void;
 pub extern fn glfwGetClipboardString(window: *GLFWwindow) ?[*:0]const u8;
 pub extern fn glfwGetPlatform() c_int;
+/// Win32 native window (only linked/called on Windows builds).
+pub extern fn glfwGetWin32Window(window: *GLFWwindow) ?*anyopaque;
 
 // (Native X11 accessors were removed with the Dawn surface; the Sokol
 // backend draws into the GLFW GL context instead.)

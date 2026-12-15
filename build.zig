@@ -60,6 +60,19 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption(bool, "steering", steering);
 
+    // Graphics backend variant: `gl` (default, Linux-verified) or `d3d11`
+    // (Windows, generated-descriptor path under Wine smoke). The d3d11
+    // variant cross-builds with -Dtarget=x86_64-windows-gnu and links the
+    // libs/winbuild archives from `libs/bootstrap.sh --windows`.
+    const sokol_backend_name = b.option([]const u8, "sokol-backend", "Sokol backend: gl (default) or d3d11 (Windows)") orelse "gl";
+    const sokol_d3d11 = std.mem.eql(u8, sokol_backend_name, "d3d11");
+    if (!std.mem.eql(u8, sokol_backend_name, "gl") and !sokol_d3d11) {
+        @panic("sokol-backend must be 'gl' or 'd3d11'");
+    }
+    const is_windows = target.result.os.tag == .windows;
+    const backend_options = b.addOptions();
+    backend_options.addOption(bool, "d3d11", sokol_d3d11);
+
     // ── Core module (foundations, pure/testable) ─────────────────────────────
     const core_mod = b.createModule(.{
         .root_source_file = b.path("src/engine/core/root.zig"),
@@ -122,7 +135,11 @@ pub fn build(b: *std.Build) void {
     // canary fields included — is the C compiler's, never hand-copied. The
     // hand-written Dawn bindings this replaces are the cautionary tale in
     // `webgpu.zig`: three layout bugs that looked right in Zig.
-    const sokol_all_h = b.addWriteFiles().add("sokol_all.h",
+    const sokol_all_h = b.addWriteFiles().add("sokol_all.h", if (sokol_d3d11)
+        \\#define SOKOL_D3D11 1
+        \\#include "sokol_gfx.h"
+        \\
+    else
         \\#define SOKOL_GLCORE 1
         \\#include "sokol_gfx.h"
         \\
@@ -226,6 +243,10 @@ platform_mod.addImport("core", core_mod);
     // dl/pthread (both in libc on any glibc this targets) and the resampler uses
     // libm.
     audio_mod.linkSystemLibrary("m", .{});
+    if (is_windows) {
+        audio_mod.linkSystemLibrary("winmm", .{});
+        audio_mod.linkSystemLibrary("ole32", .{});
+    }
 
     // ── Render module (M7) ─────────────────────────────────────────────────────
     // A module rather than part of the engine boundary because `script` reaches
@@ -246,6 +267,7 @@ render_mod.addImport("platform", platform_mod);
 // as a module rather than a second copy of the file.
 render_mod.addImport("assets", assets_mod);
 render_mod.addImport("sokol_c", sokol_c_mod.mod);
+render_mod.addOptions("backend_opts", backend_options);
 
     // ── M3 scripting module (LuaJIT; depends on core + ecs, no Dawn) ─────────
     // Declared before the engine because the engine imports it by module name,
@@ -276,13 +298,35 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
     // changes, so a stale build can never disagree with what was asked for.
     script_mod.addOptions("options", options);
 
-    physics_mod.addLibraryPath(b.path("libs/box2d/install/lib"));
-    physics_mod.linkSystemLibrary("box2d", .{ .preferred_link_mode = .static });
+    if (is_windows) {
+        // Cross build: Box2D has no prebuilt archive for the Windows target
+        // in-tree; compile its sources directly (the bootstrap builds the
+        // Linux archive with CMake for the host target).
+        physics_mod.addCSourceFiles(.{
+            .root = b.path("libs/box2d/src"),
+            .files = &.{
+                "aabb.c",        "arena_allocator.c", "array.c",        "bitset.c",
+                "body.c",        "broad_phase.c",     "constraint_graph.c", "contact.c",
+                "contact_solver.c", "core.c",         "distance.c",     "distance_joint.c",
+                "dynamic_tree.c", "geometry.c",       "hull.c",         "id_pool.c",
+                "island.c",      "joint.c",           "manifold.c",     "math_functions.c",
+                "motor_joint.c", "mouse_joint.c",     "mover.c",        "prismatic_joint.c",
+                "revolute_joint.c", "sensor.c",       "shape.c",        "solver.c",
+                "solver_set.c",  "table.c",           "timer.c",        "types.c",
+                "weld_joint.c",  "wheel_joint.c",     "world.c",
+            },
+        });
+        physics_mod.addIncludePath(b.path("libs/box2d/include"));
+        physics_mod.addIncludePath(b.path("libs/box2d/src"));
+        physics_mod.addCSourceFile(.{ .file = b.path("src/engine/physics/aligned_alloc_shim.c") });
+    } else {
+        physics_mod.addLibraryPath(b.path("libs/box2d/install/lib"));
+        physics_mod.linkSystemLibrary("box2d", .{ .preferred_link_mode = .static });
+    }
     // LuaJIT 2.1 (Lua 5.1 API) from the system. The include path is where the
     // distro headers live; the linker resolves `-lluajit-5.1`. `cwd_relative`
     // because it is an absolute path outside the build root.
-    script_mod.addIncludePath(.{ .cwd_relative = "/usr/include/luajit-2.1" });
-    script_mod.linkSystemLibrary("luajit-5.1", .{});
+    addLuajit(b, script_mod, sokol_d3d11);
 
     // ── Project config module (M-project) ────────────────────────────────────
     // The `project.config` system: comptime registry, runtime Config, parser,
@@ -422,53 +466,84 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
     engine_mod.addImport("audio", audio_mod);
     engine_mod.addImport("assets", assets_mod);
 
-    engine_mod.linkSystemLibrary("X11", .{});
+    if (!is_windows) engine_mod.linkSystemLibrary("X11", .{});
     // Sokol implementation TU (see src/engine/render/sokol_impl.c). Declared
     // on engine_mod — the one module every windowed binary already imports —
     // so the C file compiles once per binary, like the Dawn libraries did.
-    addSokolImpl(b, engine_mod);
+    addSokolImpl(b, engine_mod, sokol_d3d11);
 
 
-    // GLFW 3.4 built statically (X11 backend only in M0).
-    const glfw_files = [_][]const u8{
-        "context.c",        "init.c",         "input.c",
-        "monitor.c",        "platform.c",     "vulkan.c",
-        "window.c",         "glx_context.c",  "egl_context.c",
-        "osmesa_context.c", "x11_init.c",     "x11_monitor.c",
-        "x11_window.c",     "xkb_unicode.c",  "posix_module.c",
-        "posix_poll.c",     "posix_thread.c", "posix_time.c",
-        "linux_joystick.c", "null_init.c",    "null_joystick.c",
-        "null_monitor.c",   "null_window.c",
-    };
-    const glfw_flags = [_][]const u8{"-D_GLFW_X11"};
-    runtime_mod.addCSourceFiles(.{
-        .root = b.path("libs/glfw/src"),
-        .files = &glfw_files,
-        .flags = &glfw_flags,
-    });
-    runtime_mod.addIncludePath(b.path("libs/glfw/include"));
-    runtime_mod.addIncludePath(b.path("libs/glfw/src"));
+    // GLFW 3.4 built statically: X11 on Linux, Win32/WGL on Windows.
+    if (is_windows) {
+        runtime_mod.addCSourceFiles(.{
+            .root = b.path("libs/glfw/src"),
+            .files = &.{
+                "context.c",        "egl_context.c",  "init.c",
+                "input.c",          "monitor.c",      "null_init.c",
+                "null_joystick.c",  "null_monitor.c", "null_window.c",
+                "osmesa_context.c", "platform.c",     "posix_poll.c",
+                "posix_thread.c",   "posix_time.c",   "vulkan.c",
+                "wgl_context.c",    "window.c",       "win32_init.c",
+                "win32_joystick.c", "win32_module.c", "win32_monitor.c",
+                "win32_thread.c",   "win32_time.c",   "win32_window.c",
+            },
+            .flags = &.{"-D_GLFW_WIN32"},
+        });
+        runtime_mod.addIncludePath(b.path("libs/glfw/include"));
+        runtime_mod.addIncludePath(b.path("libs/glfw/src"));
+        inline for (.{ "user32", "gdi32", "shell32", "ole32", "uuid" }) |lib| {
+            runtime_mod.linkSystemLibrary(lib, .{});
+        }
+    } else {
+        const glfw_files = [_][]const u8{
+            "context.c",        "init.c",         "input.c",
+            "monitor.c",        "platform.c",     "vulkan.c",
+            "window.c",         "glx_context.c",  "egl_context.c",
+            "osmesa_context.c", "x11_init.c",     "x11_monitor.c",
+            "x11_window.c",     "xkb_unicode.c",  "posix_module.c",
+            "posix_poll.c",     "posix_thread.c", "posix_time.c",
+            "linux_joystick.c", "null_init.c",    "null_joystick.c",
+            "null_monitor.c",   "null_window.c",
+        };
+        const glfw_flags = [_][]const u8{"-D_GLFW_X11"};
+        runtime_mod.addCSourceFiles(.{
+            .root = b.path("libs/glfw/src"),
+            .files = &glfw_files,
+            .flags = &glfw_flags,
+        });
+        runtime_mod.addIncludePath(b.path("libs/glfw/include"));
+        runtime_mod.addIncludePath(b.path("libs/glfw/src"));
 
-    // System deps of GLFW's X11 backend.
-    inline for (.{ "X11", "Xrandr", "Xcursor", "Xinerama", "Xi", "m", "dl", "pthread" }) |lib| {
-        runtime_mod.linkSystemLibrary(lib, .{});
+        // System deps of GLFW's X11 backend.
+        inline for (.{ "X11", "Xrandr", "Xcursor", "Xinerama", "Xi", "m", "dl", "pthread" }) |lib| {
+            runtime_mod.linkSystemLibrary(lib, .{});
+        }
     }
 
     // M3: the runtime drives the LuaJIT behavior system. Declared here (like
     // Dawn) because anything that links the engine whole needs the library, and
     // it is exported so the binary finds `libluajit-5.1.so` at runtime.
-    runtime_mod.addIncludePath(.{ .cwd_relative = "/usr/include/luajit-2.1" });
-    runtime_mod.linkSystemLibrary("luajit-5.1", .{});
+    addLuajit(b, runtime_mod, sokol_d3d11);
     runtime_mod.addIncludePath(b.path("src/engine/rmlui"));
     runtime_mod.addIncludePath(b.path("libs/rmlui/install/include"));
-    runtime_mod.addIncludePath(b.path("libs/freetype/install/include/freetype2"));
+    if (sokol_d3d11) {
+        runtime_mod.addIncludePath(b.path("libs/winbuild/freetype/build/include"));
+        runtime_mod.addIncludePath(b.path("libs/freetype/include"));
+    } else {
+        runtime_mod.addIncludePath(b.path("libs/freetype/install/include/freetype2"));
+    }
     runtime_mod.addCSourceFile(.{
         .file = b.path("src/engine/rmlui/ember_rmlui_shim.cpp"),
         .language = .cpp,
-        .flags = &.{"-std=c++17"},
+        .flags = if (sokol_d3d11) &.{ "-std=c++17", "-DRMLUI_STATIC_LIB" } else &.{"-std=c++17"},
     });
-    runtime_mod.addLibraryPath(b.path("libs/rmlui/install/lib"));
-    runtime_mod.addLibraryPath(b.path("libs/freetype/install/lib"));
+    if (sokol_d3d11) {
+        runtime_mod.addLibraryPath(b.path("libs/winbuild/rmlui/build"));
+        runtime_mod.addLibraryPath(b.path("libs/winbuild/freetype/build"));
+    } else {
+        runtime_mod.addLibraryPath(b.path("libs/rmlui/install/lib"));
+        runtime_mod.addLibraryPath(b.path("libs/freetype/install/lib"));
+    }
     runtime_mod.linkSystemLibrary("rmlui_lua", .{});
     runtime_mod.linkSystemLibrary("rmlui", .{});
     runtime_mod.linkSystemLibrary("freetype", .{});
@@ -492,7 +567,7 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
     rmlui_probe_mod.addIncludePath(b.path("src/engine/rmlui"));
     rmlui_probe_mod.addIncludePath(b.path("libs/rmlui/install/include"));
     rmlui_probe_mod.addIncludePath(b.path("libs/freetype/install/include/freetype2"));
-    rmlui_probe_mod.addIncludePath(.{ .cwd_relative = "/usr/include/luajit-2.1" });
+    addLuajit(b, rmlui_probe_mod, sokol_d3d11);
     rmlui_probe_mod.addCSourceFile(.{
         .file = b.path("src/engine/rmlui/ember_rmlui_shim.cpp"),
         .language = .cpp,
@@ -503,7 +578,6 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
     rmlui_probe_mod.linkSystemLibrary("rmlui_lua", .{});
     rmlui_probe_mod.linkSystemLibrary("rmlui", .{});
     rmlui_probe_mod.linkSystemLibrary("freetype", .{});
-    rmlui_probe_mod.linkSystemLibrary("luajit-5.1", .{});
     const rmlui_probe = b.addExecutable(.{
         .name = "ember-rmlui-probe",
         .root_module = rmlui_probe_mod,
@@ -523,7 +597,7 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
     rml_lua_test_mod.addIncludePath(b.path("src/engine/rmlui"));
     rml_lua_test_mod.addIncludePath(b.path("libs/rmlui/install/include"));
     rml_lua_test_mod.addIncludePath(b.path("libs/freetype/install/include/freetype2"));
-    rml_lua_test_mod.addIncludePath(.{ .cwd_relative = "/usr/include/luajit-2.1" });
+    addLuajit(b, rml_lua_test_mod, sokol_d3d11);
     rml_lua_test_mod.addCSourceFile(.{
         .file = b.path("src/engine/rmlui/ember_rmlui_shim.cpp"),
         .language = .cpp,
@@ -534,7 +608,6 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
     rml_lua_test_mod.linkSystemLibrary("rmlui_lua", .{});
     rml_lua_test_mod.linkSystemLibrary("rmlui", .{});
     rml_lua_test_mod.linkSystemLibrary("freetype", .{});
-    rml_lua_test_mod.linkSystemLibrary("luajit-5.1", .{});
     const rml_lua_test = b.addExecutable(.{
         .name = "ember-rmlui-lua-test",
         .root_module = rml_lua_test_mod,
@@ -554,7 +627,7 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
     rml_render_test_mod.addIncludePath(b.path("src/engine/rmlui"));
     rml_render_test_mod.addIncludePath(b.path("libs/rmlui/install/include"));
     rml_render_test_mod.addIncludePath(b.path("libs/freetype/install/include/freetype2"));
-    rml_render_test_mod.addIncludePath(.{ .cwd_relative = "/usr/include/luajit-2.1" });
+    addLuajit(b, rml_render_test_mod, sokol_d3d11);
     rml_render_test_mod.addCSourceFile(.{
         .file = b.path("src/engine/rmlui/ember_rmlui_shim.cpp"),
         .language = .cpp,
@@ -565,7 +638,6 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
     rml_render_test_mod.linkSystemLibrary("rmlui_lua", .{});
     rml_render_test_mod.linkSystemLibrary("rmlui", .{});
     rml_render_test_mod.linkSystemLibrary("freetype", .{});
-    rml_render_test_mod.linkSystemLibrary("luajit-5.1", .{});
     const rml_render_test = b.addExecutable(.{
         .name = "ember-rmlui-render-test",
         .root_module = rml_render_test_mod,
@@ -589,7 +661,7 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
     bench_mod.addImport("ecs", ecs_mod);
     bench_mod.addImport("script", script_mod);
     bench_mod.addImport("session", session_mod);
-    bench_mod.linkSystemLibrary("luajit-5.1", .{});
+    addLuajit(b, bench_mod, sokol_d3d11);
     const bench = b.addExecutable(.{ .name = "ember-bench", .root_module = bench_mod });
     const bench_cmd = b.addRunArtifact(bench);
     addUserArgs(b, bench_cmd);
@@ -676,7 +748,7 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
     light_bench_mod.addImport("project", project_mod);
     // The light bench links the render module without the engine boundary,
     // so it needs the Sokol TU on its own root (see addSokolImpl).
-    addSokolImpl(b, light_bench_mod);
+    addSokolImpl(b, light_bench_mod, sokol_d3d11);
     const light_bench = b.addExecutable(.{
         .name = "ember-bench-light",
         .root_module = light_bench_mod,
@@ -1168,8 +1240,7 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
     editor_ui_mod.addImport("session", session_mod);
     editor_ui_mod.addImport("project", project_mod);
     // LuaJIT
-    editor_ui_mod.addIncludePath(.{ .cwd_relative = "/usr/include/luajit-2.1" });
-    editor_ui_mod.linkSystemLibrary("luajit-5.1", .{});
+    addLuajit(b, editor_ui_mod, sokol_d3d11);
     // GLFW: the editor's root module imports `runtime`, and `runtime_mod` is
     // where GLFW's sources are compiled (see the block above). Compiling them
     // a second time here produced 375 duplicate-symbol link errors — one per
@@ -1177,9 +1248,15 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
     // main.zig's `@cImport("glfw3.h")` to resolve.
     editor_ui_mod.addIncludePath(b.path("libs/glfw/include"));
     editor_ui_mod.addIncludePath(b.path("libs/glfw/src"));
-    // System deps of GLFW's X11 backend.
-    inline for (.{ "X11", "Xrandr", "Xcursor", "Xinerama", "Xi", "m", "dl", "pthread" }) |lib| {
-        editor_ui_mod.linkSystemLibrary(lib, .{});
+    // System deps of GLFW's backend (X11 on Linux, Win32 on Windows).
+    if (is_windows) {
+        inline for (.{ "user32", "gdi32", "shell32", "ole32", "uuid", "m" }) |lib| {
+            editor_ui_mod.linkSystemLibrary(lib, .{});
+        }
+    } else {
+        inline for (.{ "X11", "Xrandr", "Xcursor", "Xinerama", "Xi", "m", "dl", "pthread" }) |lib| {
+            editor_ui_mod.linkSystemLibrary(lib, .{});
+        }
     }
     editor_ui_mod.addIncludePath(b.path("libs"));
     editor_ui_mod.linkSystemLibrary("m", .{});
@@ -1196,7 +1273,7 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
     ui_facade_test_mod.addIncludePath(b.path("src/engine/rmlui"));
     ui_facade_test_mod.addIncludePath(b.path("libs/rmlui/install/include"));
     ui_facade_test_mod.addIncludePath(b.path("libs/freetype/install/include/freetype2"));
-    ui_facade_test_mod.addIncludePath(.{ .cwd_relative = "/usr/include/luajit-2.1" });
+    addLuajit(b, ui_facade_test_mod, sokol_d3d11);
     ui_facade_test_mod.addCSourceFile(.{
         .file = b.path("src/engine/rmlui/ember_rmlui_shim.cpp"),
         .language = .cpp,
@@ -1207,7 +1284,6 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
     ui_facade_test_mod.linkSystemLibrary("rmlui_lua", .{});
     ui_facade_test_mod.linkSystemLibrary("rmlui", .{});
     ui_facade_test_mod.linkSystemLibrary("freetype", .{});
-    ui_facade_test_mod.linkSystemLibrary("luajit-5.1", .{});
     const ui_facade_test = b.addExecutable(.{
         .name = "ember-rmlui-ui-test",
         .root_module = ui_facade_test_mod,
@@ -1371,15 +1447,48 @@ render_mod.addImport("sokol_c", sokol_c_mod.mod);
 /// over the vendored header in `libs/sokol/`) — the same shape as the
 /// miniaudio and stb_image units. The GL backend wants libGL at link time;
 /// `dl`/`pthread` ride along for the loader sokol uses on some platforms.
-fn addSokolImpl(b: *std.Build, mod: *std.Build.Module) void {
+fn addSokolImpl(b: *std.Build, mod: *std.Build.Module, d3d11: bool) void {
     mod.addCSourceFile(.{
         .file = b.path("src/engine/render/sokol_impl.c"),
-        .flags = &.{ "-I", "libs/sokol" },
+        .flags = if (d3d11) &.{"-I", "libs/sokol", "-DEMBER_SOKOL_D3D11"} else &.{ "-I", "libs/sokol" },
     });
-    mod.linkSystemLibrary("GL", .{});
-    mod.linkSystemLibrary("dl", .{});
-    mod.linkSystemLibrary("pthread", .{});
+    if (d3d11) {
+        // Generated-descriptor wrappers (one TU per program; the headers
+        // cannot be co-included). See shaders_gen_tu/ and backend_sokol.zig.
+        mod.addCSourceFiles(.{
+            .root = b.path("src/engine/render/shaders_gen_tu"),
+            .files = &.{
+                "quad_shdc.c",      "sprite_textured.c", "sprite_solid.c", "light.c",
+                "post_bright.c",    "post_blur_h.c",     "post_blur_v.c",  "post_composite.c",
+                "post_copy.c",      "smaa_edge.c",       "smaa_weights.c", "smaa_blend.c",
+                "smaa_copy.c",      "lit_blur_h.c",      "lit_blur_v.c",   "lit_resolve.c",
+                "particle_draw.c",  "particle_spawn.c",  "particle_sim_main.c", "ui.c",
+            },
+            .flags = &.{ "-I", "libs/sokol", "-I", "src/engine/render", "-DSOKOL_D3D11" },
+        });
+        mod.addCSourceFile(.{ .file = b.path("src/engine/render/d3d11_swapchain.c") });
+        mod.linkSystemLibrary("d3d11", .{});
+        mod.linkSystemLibrary("dxgi", .{});
+        mod.linkSystemLibrary("user32", .{});
+        mod.linkSystemLibrary("gdi32", .{});
+    } else {
+        mod.linkSystemLibrary("GL", .{});
+        mod.linkSystemLibrary("dl", .{});
+        mod.linkSystemLibrary("pthread", .{});
+    }
     mod.linkSystemLibrary("m", .{});
+}
+
+/// LuaJIT headers+library for a module: the distro package on Linux, the
+/// `libs/winbuild` cross build (libs/bootstrap.sh --windows) for Windows.
+fn addLuajit(b: *std.Build, mod: *std.Build.Module, d3d11: bool) void {
+    if (d3d11) {
+        mod.addIncludePath(b.path("libs/winbuild/luajit/LuaJIT/src"));
+        mod.addLibraryPath(b.path("libs/winbuild/luajit/LuaJIT/src"));
+    } else {
+        mod.addIncludePath(.{ .cwd_relative = "/usr/include/luajit-2.1" });
+    }
+    mod.linkSystemLibrary("luajit-5.1", .{});
 }
 
 /// The GLFW + miniaudio + stb wiring every windowed binary needs.

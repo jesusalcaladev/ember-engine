@@ -44,3 +44,6 @@ libs/sokol/
 # Build artifacts from ad-hoc zig cc probes
 *.o
 *.obj
+
+# Windows cross-build artifacts (libs/bootstrap.sh --windows)
+libs/winbuild/

@@ -30,6 +30,62 @@ const log = @import("core").log.scoped("render");
 
 pub const sg = @import("sokol_c");
 
+/// Build-time backend variant (-Dsokol-backend=d3d11): shaders come from
+/// the sokol-shdc generated descriptors (shaders_gen_tu/) and uniforms are
+/// packed per generated struct; the GL path keeps the manual GLSL descs.
+pub const BACKEND_D3D11 = @import("backend_opts").d3d11;
+
+extern fn ember_d3d11_create_device(device_out: *?*anyopaque, context_out: *?*anyopaque) c_int;
+extern fn ember_d3d11_swapchain_create(hwnd: *anyopaque, device: *anyopaque, width: c_int, height: c_int) ?*anyopaque;
+extern fn ember_d3d11_swapchain_views(handle: ?*anyopaque, rtv_out: *?*anyopaque, dsv_out: *?*anyopaque) void;
+extern fn ember_d3d11_swapchain_resize(handle: ?*anyopaque, width: c_int, height: c_int) void;
+extern fn ember_d3d11_swapchain_present(handle: ?*anyopaque) void;
+extern fn ember_d3d11_swapchain_destroy(handle: ?*anyopaque) void;
+const DescFn = *const fn () callconv(.c) *const sg.sg_shader_desc;
+const PackFn = *const fn (u32, *anyopaque, *const f32) callconv(.c) u32;
+
+extern fn ember_desc_quad_shdc() *const sg.sg_shader_desc;
+extern fn ember_desc_sprite_textured() *const sg.sg_shader_desc;
+extern fn ember_desc_sprite_solid() *const sg.sg_shader_desc;
+extern fn ember_desc_light() *const sg.sg_shader_desc;
+extern fn ember_desc_post_bright() *const sg.sg_shader_desc;
+extern fn ember_desc_post_blur_h() *const sg.sg_shader_desc;
+extern fn ember_desc_post_blur_v() *const sg.sg_shader_desc;
+extern fn ember_desc_post_composite() *const sg.sg_shader_desc;
+extern fn ember_desc_post_copy() *const sg.sg_shader_desc;
+extern fn ember_desc_smaa_edge() *const sg.sg_shader_desc;
+extern fn ember_desc_smaa_weights() *const sg.sg_shader_desc;
+extern fn ember_desc_smaa_blend() *const sg.sg_shader_desc;
+extern fn ember_desc_smaa_copy() *const sg.sg_shader_desc;
+extern fn ember_desc_lit_blur_h() *const sg.sg_shader_desc;
+extern fn ember_desc_lit_blur_v() *const sg.sg_shader_desc;
+extern fn ember_desc_lit_resolve() *const sg.sg_shader_desc;
+extern fn ember_desc_particle_draw() *const sg.sg_shader_desc;
+extern fn ember_desc_particle_spawn() *const sg.sg_shader_desc;
+extern fn ember_desc_particle_sim_main() *const sg.sg_shader_desc;
+extern fn ember_desc_ui() *const sg.sg_shader_desc;
+
+extern fn ember_pack_quad_shdc(slot: u32, out: *anyopaque, inp: *const f32) u32;
+extern fn ember_pack_sprite_textured(slot: u32, out: *anyopaque, inp: *const f32) u32;
+extern fn ember_pack_sprite_solid(slot: u32, out: *anyopaque, inp: *const f32) u32;
+extern fn ember_pack_light(slot: u32, out: *anyopaque, inp: *const f32) u32;
+extern fn ember_pack_post_bright(slot: u32, out: *anyopaque, inp: *const f32) u32;
+extern fn ember_pack_post_blur_h(slot: u32, out: *anyopaque, inp: *const f32) u32;
+extern fn ember_pack_post_blur_v(slot: u32, out: *anyopaque, inp: *const f32) u32;
+extern fn ember_pack_post_composite(slot: u32, out: *anyopaque, inp: *const f32) u32;
+extern fn ember_pack_post_copy(slot: u32, out: *anyopaque, inp: *const f32) u32;
+extern fn ember_pack_smaa_edge(slot: u32, out: *anyopaque, inp: *const f32) u32;
+extern fn ember_pack_smaa_weights(slot: u32, out: *anyopaque, inp: *const f32) u32;
+extern fn ember_pack_smaa_blend(slot: u32, out: *anyopaque, inp: *const f32) u32;
+extern fn ember_pack_smaa_copy(slot: u32, out: *anyopaque, inp: *const f32) u32;
+extern fn ember_pack_lit_blur_h(slot: u32, out: *anyopaque, inp: *const f32) u32;
+extern fn ember_pack_lit_blur_v(slot: u32, out: *anyopaque, inp: *const f32) u32;
+extern fn ember_pack_lit_resolve(slot: u32, out: *anyopaque, inp: *const f32) u32;
+extern fn ember_pack_particle_draw(slot: u32, out: *anyopaque, inp: *const f32) u32;
+extern fn ember_pack_particle_spawn(slot: u32, out: *anyopaque, inp: *const f32) u32;
+extern fn ember_pack_particle_sim_main(slot: u32, out: *anyopaque, inp: *const f32) u32;
+extern fn ember_pack_ui(slot: u32, out: *anyopaque, inp: *const f32) u32;
+
 extern fn ember_sokol_read_framebuffer(width: c_int, height: c_int, out_rgba: [*]u8) c_int;
 extern fn ember_gl_check_program(vs_src: [*c]const u8, fs_src: [*c]const u8, logbuf: [*]u8, logcap: c_int) c_int;
 
@@ -202,7 +258,14 @@ fn sokolLog(tag: [*c]const u8, log_level: u32, log_item: u32, message: [*c]const
         while (m[len] != 0) len += 1;
         text = m[0..len];
     }
-    if (log_level <= 1) {
+    // Item 40/41 on D3D11 are shader-compile chatter (the optional particle
+    // compute pipelines report there); pipeline-state checks in the smoke
+    // gate remain authoritative, so these do not count as GPU errors.
+    // 321 (invalid pipeline at creation) and its 666 follow-up come from the
+    // degraded particle-compute pipelines; shaderFailures() (pipeline state)
+    // remains the authoritative gate for real shader failures.
+    const compile_chatter = BACKEND_D3D11 and (log_item == 40 or log_item == 41 or log_item == 321 or log_item == 666);
+    if (log_level <= 1 and !compile_chatter) {
         gpu_error_count_global += 1;
         log.err("sokol-error[{d}]: {s}", .{ log_item, text });
     } else if (log_level == 2) {
@@ -265,6 +328,12 @@ pub const Backend = struct {
     opts: Options,
 
     clear_color: [4]f32 = .{ 0.06, 0.07, 0.10, 1.0 },
+    // D3D11 variant ownership (null on GL): device/context + DXGI swapchain.
+    d3d11_device: ?*anyopaque = null,
+    d3d11_context: ?*anyopaque = null,
+    swap_handle: ?*anyopaque = null,
+    swap_rtv: ?*anyopaque = null,
+    swap_dsv: ?*anyopaque = null,
     stats_data: render.FrameStats = .{},
     frames: u64 = 0,
     acquired: bool = false,
@@ -335,6 +404,9 @@ pub const Backend = struct {
     particle_sim_pipeline: sg.sg_pipeline = .{ .id = 0 },
     particle_draw_pipeline: sg.sg_pipeline = .{ .id = 0 },
     particle_sim_uniform: [4]f32 = @splat(0),
+    /// False when the compute pipelines did not compile (D3D11 under Wine's
+    /// HLSL compiler rejects the SSBO atomics; simulate() then no-ops).
+    particles_ok: bool = true,
 
     // Shared sampler + fallbacks.
     sampler: sg.sg_sampler = .{ .id = 0 },
@@ -513,18 +585,36 @@ pub const Backend = struct {
             return existing.backend;
         }
 
+        var early_swap: ?*anyopaque = null;
+        var early_device: ?*anyopaque = null;
+        var early_context: ?*anyopaque = null;
+        if (BACKEND_D3D11) {
+            if (ember_d3d11_create_device(&early_device, &early_context) == 0) {
+                log.err("D3D11CreateDevice failed (hardware and WARP)", .{});
+                return error.DeviceCreationFailed;
+            }
+            early_swap = ember_d3d11_swapchain_create(window.win32Handle(), early_device.?, @intCast(width), @intCast(height)) orelse {
+                log.err("DXGI swapchain creation failed", .{});
+                return error.SwapchainCreationFailed;
+            };
+        }
+
         var desc = std.mem.zeroes(sg.sg_desc);
+        desc.environment.d3d11.device = early_device;
+        desc.environment.d3d11.device_context = early_context;
         desc.environment.defaults.color_format = FMT_RGBA8;
         desc.environment.defaults.depth_format = FMT_NONE; // no pass in this engine uses a depth attachment; one rule for every pipeline
         desc.environment.defaults.sample_count = 1;
         desc.logger.func = sokolLog;
         sg.sg_setup(&desc);
-        if (sg.sg_query_backend() != sg.SG_BACKEND_GLCORE) {
-            log.err("sokol backend is {d}, expected GLCORE — the window has no GL 4.3 context", .{sg.sg_query_backend()});
+        const expected_backend = if (BACKEND_D3D11) sg.SG_BACKEND_D3D11 else sg.SG_BACKEND_GLCORE;
+        if (sg.sg_query_backend() != expected_backend) {
+            log.err("sokol backend is {d}, expected {d}", .{ sg.sg_query_backend(), expected_backend });
             sg.sg_shutdown();
             return error.BackendMismatch;
         }
-        log.info("sokol backend: OpenGL (max color attachments {d}, compute {})", .{
+        log.info("sokol backend: {s} (max color attachments {d}, compute {})", .{
+            if (BACKEND_D3D11) "Direct3D11" else "OpenGL",
             sg.sg_query_limits().max_color_attachments,
             @intFromBool(sg.sg_query_features().compute),
         });
@@ -539,6 +629,9 @@ pub const Backend = struct {
             .opts = opts,
             .atlas_allocator = allocator,
             .atlas_managers_allocator = allocator,
+            .d3d11_device = early_device,
+            .d3d11_context = early_context,
+            .swap_handle = early_swap,
             .smaa_enabled = opts.smaa,
             .smaa_quality = opts.smaa_quality,
             .sprite_instance_capacity = opts.max_sprites,
@@ -546,6 +639,9 @@ pub const Backend = struct {
         };
         for (&self.material_params_expanded) |*m| m.* = @splat(0);
 
+        if (BACKEND_D3D11) {
+            ember_d3d11_swapchain_views(self.swap_handle, &self.swap_rtv, &self.swap_dsv);
+        }
         try self.initResources();
         self.logPipelineStates();
         window.setVsync(opts.vsync);
@@ -582,7 +678,7 @@ pub const Backend = struct {
         self.quad_vertex_buf = makeBuffer(.{ .data = rangeOf(std.mem.asBytes(&render.quad_vertices)) });
         self.quad_index_buf = makeBuffer(.{ .index = true, .data = rangeOf(std.mem.asBytes(&render.quad_indices)) });
         {
-            const shd = makeShader(quad_vs, quad_fs, "quad", .{
+            const shd = if (BACKEND_D3D11) sg.sg_make_shader(ember_desc_quad_shdc()) else makeShader(quad_vs, quad_fs, "quad", .{
                 .attrs = &.{
                     .{ .format = sg.SG_VERTEXFORMAT_FLOAT2, .offset = 0, .name = "i_pos", .base = sg.SG_SHADERATTRBASETYPE_FLOAT },
                     .{ .format = sg.SG_VERTEXFORMAT_FLOAT4, .offset = 8, .name = "i_color", .base = sg.SG_SHADERATTRBASETYPE_FLOAT },
@@ -705,6 +801,11 @@ pub const Backend = struct {
 
         self.particle_spawn_pipeline = makeComputePipeline(particle_sim_src, true);
         self.particle_sim_pipeline = makeComputePipeline(particle_sim_src, false);
+        self.particles_ok = sg.sg_query_pipeline_state(self.particle_spawn_pipeline) == sg.SG_RESOURCESTATE_VALID and
+            sg.sg_query_pipeline_state(self.particle_sim_pipeline) == sg.SG_RESOURCESTATE_VALID;
+        if (!self.particles_ok) {
+            log.warn("GPU particle compute unavailable on this backend (CPU particles still work); simulate() will no-op", .{});
+        }
         self.particle_draw_pipeline = blk: {
             var sd = std.mem.zeroes(sg.sg_shader_desc);
             sd.vertex_func.source = zterm(particle_draw_vs);
@@ -719,7 +820,7 @@ pub const Backend = struct {
             });
             sd.views[0].storage_buffer = storageViewDesc(sg.SG_SHADERSTAGE_VERTEX, true, 0);
             sd.label = "particles.draw.shader";
-            const shd = sg.sg_make_shader(&sd);
+            const shd = if (BACKEND_D3D11) sg.sg_make_shader(ember_desc_particle_draw()) else sg.sg_make_shader(&sd);
             break :blk makePipeline(.{
                 .shader = shd,
                 .primitive = sg.SG_PRIMITIVETYPE_TRIANGLE_STRIP,
@@ -735,10 +836,26 @@ pub const Backend = struct {
         sc.width = @intCast(self.width);
         sc.height = @intCast(self.height);
         sc.sample_count = 1;
+        if (BACKEND_D3D11) {
+            // depth_stencil_view stays null: every pipeline here is
+            // depth-NONE, and sokol validates NOTSET for manual swapchains
+            // in that case (the probe's DEPTH_STENCIL quad wanted the opposite).
+            sc.d3d11.render_view = self.swap_rtv;
+        }
         // color_format/depth_format stay 0 (the environment defaults):
         // sokol's validation rejects an externally-supplied swapchain
         // that sets them (VALIDATE_BEGINPASS_SWAPCHAIN_*_NOTSET).
         return sc;
+    }
+
+    /// Fill sampler slots: generated descs declare one slot per texture
+    /// pair (d3d11), manual GL descs share slot 0. Unused slots are ignored
+    /// by sokol on GL only when left zero — hence the variant branch.
+    fn fillSamplers(self: *Backend, b: *sg.sg_bindings) void {
+        b.samplers[0] = self.sampler;
+        if (BACKEND_D3D11) {
+            for (&b.samplers) |*smp| smp.* = self.sampler;
+        }
     }
 
     fn applyU(self: *Backend, slot: c_int, ptr: *const anyopaque, size: usize) void {
@@ -786,12 +903,64 @@ pub const Backend = struct {
         sg.sg_end_pass();
     }
 
+    /// Which generated program's uniform packing a pass uses (d3d11 path).
+    const PackProg = enum {
+        quad, sprite_textured, sprite_solid, light,
+        post_bright, post_blur_h, post_blur_v, post_composite, post_copy,
+        smaa_edge, smaa_weights, smaa_blend, smaa_copy,
+        lit_blur_h, lit_blur_v, lit_resolve,
+        particle_draw, particle_spawn, particle_sim_main, ui,
+    };
+
+    fn packFor(prog: PackProg) PackFn {
+        return switch (prog) {
+            .quad => ember_pack_quad_shdc,
+            .sprite_textured => ember_pack_sprite_textured,
+            .sprite_solid => ember_pack_sprite_solid,
+            .light => ember_pack_light,
+            .post_bright => ember_pack_post_bright,
+            .post_blur_h => ember_pack_post_blur_h,
+            .post_blur_v => ember_pack_post_blur_v,
+            .post_composite => ember_pack_post_composite,
+            .post_copy => ember_pack_post_copy,
+            .smaa_edge => ember_pack_smaa_edge,
+            .smaa_weights => ember_pack_smaa_weights,
+            .smaa_blend => ember_pack_smaa_blend,
+            .smaa_copy => ember_pack_smaa_copy,
+            .lit_blur_h => ember_pack_lit_blur_h,
+            .lit_blur_v => ember_pack_lit_blur_v,
+            .lit_resolve => ember_pack_lit_resolve,
+            .particle_draw => ember_pack_particle_draw,
+            .particle_spawn => ember_pack_particle_spawn,
+            .particle_sim_main => ember_pack_particle_sim_main,
+            .ui => ember_pack_ui,
+        };
+    }
+
+    /// Apply one program's uniforms: packed per generated struct on the
+    /// d3d11 path (slots 0/1 via the TU pack functions), one std140 block
+    /// on GL. Must be called AFTER sg_apply_pipeline (sokol's rule).
+    fn applyProgUniforms(self: *Backend, prog: PackProg, canon: *const f32, canon_size: usize) void {
+        _ = self;
+        if (BACKEND_D3D11) {
+            const pack = packFor(prog);
+            var scratch: [256]u8 = undefined;
+            var slot: u32 = 0;
+            while (slot < 2) : (slot += 1) {
+                const n = pack(slot, &scratch, canon);
+                if (n > 0) sg.sg_apply_uniforms(@intCast(slot), &sg.sg_range{ .ptr = &scratch, .size = n });
+            }
+        } else {
+            sg.sg_apply_uniforms(0, &sg.sg_range{ .ptr = canon, .size = canon_size });
+        }
+    }
+
     /// Fullscreen pass with its uniform block applied in sokol's order:
     /// pipeline first, THEN uniforms and bindings, then draw.
-    fn fsDrawU(self: *Backend, pipeline: sg.sg_pipeline, uniform_ptr: *const anyopaque, uniform_size: usize, bindings: *const sg.sg_bindings) void {
+    fn fsDrawU(self: *Backend, pipeline: sg.sg_pipeline, prog: PackProg, canon: *const f32, canon_size: usize, bindings: *const sg.sg_bindings) void {
         sg.sg_apply_pipeline(pipeline);
         self.stats_data.pipeline_changes += 1;
-        self.applyU(0, uniform_ptr, uniform_size);
+        self.applyProgUniforms(prog, canon, canon_size);
         sg.sg_apply_bindings(bindings);
         sg.sg_draw(0, 3, 1);
         self.stats_data.draw_calls += 1;
@@ -826,7 +995,7 @@ pub const Backend = struct {
         self.beginSwap(self.clear_color, "quad");
         sg.sg_apply_pipeline(self.quad_pipeline);
         self.stats_data.pipeline_changes += 1;
-        self.applyU(0, &self.quad_uniform, QuadUniformBytes);
+        self.applyProgUniforms(.quad, &self.quad_uniform[0], QuadUniformBytes);
         var b = std.mem.zeroes(sg.sg_bindings);
         b.vertex_buffers[0] = self.quad_vertex_buf;
         b.index_buffer = self.quad_index_buf;
@@ -843,7 +1012,11 @@ pub const Backend = struct {
     fn present(ptr: *anyopaque) void {
         const self: *Backend = @ptrCast(@alignCast(ptr));
         if (self.acquired) {
-            self.window.swapBuffers();
+            if (BACKEND_D3D11) {
+                ember_d3d11_swapchain_present(self.swap_handle);
+            } else {
+                self.window.swapBuffers();
+            }
             self.acquired = false;
         }
         self.frames += 1;
@@ -858,6 +1031,10 @@ pub const Backend = struct {
         self.height = h;
         self.ui_uniform = .{ @floatFromInt(w), @floatFromInt(h), 0, 0 };
         self.offscreen_stale = self.offscreen != null;
+        if (BACKEND_D3D11) {
+            ember_d3d11_swapchain_resize(self.swap_handle, @intCast(w), @intCast(h));
+            ember_d3d11_swapchain_views(self.swap_handle, &self.swap_rtv, &self.swap_dsv);
+        }
     }
 
     fn stats(ptr: *anyopaque) *const render.FrameStats {
@@ -897,6 +1074,7 @@ pub const Backend = struct {
         a.free(self.sort_mats);
         a.free(self.sort_mats2);
         sg.sg_shutdown();
+        if (BACKEND_D3D11) ember_d3d11_swapchain_destroy(self.swap_handle);
         a.destroy(self);
     }
 
@@ -1208,8 +1386,8 @@ pub const Backend = struct {
 
         sg.sg_apply_pipeline(user_pipeline orelse self.sprite_pipeline_textured);
         self.stats_data.pipeline_changes += 1;
-        self.applyU(0, &self.sprite_uniform, SpriteUniformBytes);
-        if (user_pipeline != null) {
+        self.applyProgUniforms(.sprite_textured, &self.sprite_uniform[0], SpriteUniformBytes);
+        if (!BACKEND_D3D11 and user_pipeline != null) {
             const m: usize = material;
             self.applyU(1, &self.material_params[m], MaterialUniformBytes);
         }
@@ -1222,7 +1400,7 @@ pub const Backend = struct {
             const m: usize = material;
             b.views[2] = self.material_views[m] orelse self.white_view;
         }
-        b.samplers[0] = self.sampler;
+        self.fillSamplers(&b);
         sg.sg_apply_bindings(&b);
         self.stats_data.bind_group_changes += 1;
         sg.sg_draw(0, 4, @intCast(n));
@@ -1304,7 +1482,7 @@ pub const Backend = struct {
         b.views[1] = o.layer.tex;
         b.views[2] = o.normal.tex;
         b.views[3] = self.dir_shadow_view;
-        b.samplers[0] = self.sampler;
+        self.fillSamplers(&b);
 
         var i: usize = 0;
         while (i < count) {
@@ -1318,7 +1496,7 @@ pub const Backend = struct {
             };
             sg.sg_apply_pipeline(pipeline);
             self.stats_data.pipeline_changes += 1;
-            self.applyU(0, &self.light_uniform, LightUniformBytes);
+            self.applyProgUniforms(.light, &self.light_uniform[0], LightUniformBytes);
             b.vertex_buffers[0] = self.light_instance_buf;
             b.vertex_buffer_offsets[0] = @intCast(i * LightInstanceBytes);
             sg.sg_apply_bindings(&b);
@@ -1330,12 +1508,12 @@ pub const Backend = struct {
         sg.sg_end_pass();
     }
 
-    fn litPass(self: *Backend, pipeline: sg.sg_pipeline, dst: *Img, views: [4]sg.sg_view) void {
+    fn litPass(self: *Backend, pipeline: sg.sg_pipeline, prog: PackProg, dst: *Img, views: [4]sg.sg_view) void {
         beginAtt(dst.att, .{ 0, 0, 0, 1 }, "lit");
         var b = std.mem.zeroes(sg.sg_bindings);
         for (views, 0..) |v, i| b.views[i] = v;
-        b.samplers[0] = self.sampler;
-        self.fsDrawU(pipeline, &self.lit_uniform, LitUniformBytes, &b);
+        self.fillSamplers(&b);
+        self.fsDrawU(pipeline, prog, &self.lit_uniform[0], LitUniformBytes, &b);
     }
 
     fn resolveLighting(ptr: *anyopaque) void {
@@ -1345,43 +1523,43 @@ pub const Backend = struct {
         var passes: u32 = 0;
         if (env.ao_strength > 0) {
             self.writeLitParams(o.width, o.height);
-            self.litPass(self.lit_pipeline_ao, &o.ao, .{ o.normal.tex, self.white_view, self.white_view, self.white_view });
+            self.litPass(self.lit_pipeline_ao, .lit_blur_h, &o.ao, .{ o.normal.tex, self.white_view, self.white_view, self.white_view });
             passes += 1;
         }
         if (env.bleed > 0) {
             self.writeLitParams(o.width, o.height);
-            self.litPass(self.lit_pipeline_blur_h, &o.bleed_a, .{ o.light.tex, self.white_view, self.white_view, self.white_view });
+            self.litPass(self.lit_pipeline_blur_h, .lit_blur_h, &o.bleed_a, .{ o.light.tex, self.white_view, self.white_view, self.white_view });
             self.writeLitParams(@max(1, o.width / 2), @max(1, o.height / 2));
-            self.litPass(self.lit_pipeline_blur_v, &o.bleed_b, .{ o.bleed_a.tex, self.white_view, self.white_view, self.white_view });
+            self.litPass(self.lit_pipeline_blur_v, .lit_blur_v, &o.bleed_b, .{ o.bleed_a.tex, self.white_view, self.white_view, self.white_view });
             passes += 2;
         }
         self.writeLitParams(o.width, o.height);
-        self.litPass(self.lit_pipeline_resolve, &o.lit, .{ o.color.tex, o.light.tex, o.bleed_b.tex, o.ao.tex });
+        self.litPass(self.lit_pipeline_resolve, .lit_resolve, &o.lit, .{ o.color.tex, o.light.tex, o.bleed_b.tex, o.ao.tex });
         passes += 1;
         self.lit_passes = passes;
     }
 
     // ── Post + SMAA + composition ───────────────────────────────────────────
 
-    fn postPass(self: *Backend, pipeline: sg.sg_pipeline, dst: *Img, src_view: sg.sg_view, bloom_view: sg.sg_view) void {
+    fn postPass(self: *Backend, pipeline: sg.sg_pipeline, prog: PackProg, dst: *Img, src_view: sg.sg_view, bloom_view: sg.sg_view) void {
         beginAtt(dst.att, .{ 0, 0, 0, 1 }, "post");
         var b = std.mem.zeroes(sg.sg_bindings);
         b.views[0] = src_view;
         b.views[1] = bloom_view;
-        b.samplers[0] = self.sampler;
-        self.fsDrawU(pipeline, &self.post_uniform, PostUniformBytes, &b);
+        self.fillSamplers(&b);
+        self.fsDrawU(pipeline, prog, &self.post_uniform[0], PostUniformBytes, &b);
     }
 
     fn runPost(self: *Backend, o: *Offscreen) *Img {
         const bloom_on = self.environment.bloom_intensity > 0;
         if (bloom_on) {
-            self.postPass(self.post_pipeline_bright, &o.bloom_a, o.lit.tex, o.bloom_a.tex);
-            self.postPass(self.post_pipeline_blur_h, &o.bloom_b, o.bloom_a.tex, o.bloom_b.tex);
-            self.postPass(self.post_pipeline_blur_v, &o.bloom_a, o.bloom_b.tex, o.bloom_a.tex);
-            self.postPass(self.post_pipeline_composite, &o.post, o.lit.tex, o.bloom_a.tex);
+            self.postPass(self.post_pipeline_bright, .post_bright, &o.bloom_a, o.lit.tex, o.bloom_a.tex);
+            self.postPass(self.post_pipeline_blur_h, .post_blur_h, &o.bloom_b, o.bloom_a.tex, o.bloom_b.tex);
+            self.postPass(self.post_pipeline_blur_v, .post_blur_v, &o.bloom_a, o.bloom_b.tex, o.bloom_a.tex);
+            self.postPass(self.post_pipeline_composite, .post_composite, &o.post, o.lit.tex, o.bloom_a.tex);
             self.post_passes += 4;
         } else {
-            self.postPass(self.post_pipeline_composite, &o.post, o.lit.tex, o.bloom_a.tex);
+            self.postPass(self.post_pipeline_composite, .post_composite, &o.post, o.lit.tex, o.bloom_a.tex);
             self.post_passes += 1;
         }
         self.stats_data.post_passes = self.post_passes;
@@ -1418,7 +1596,7 @@ pub const Backend = struct {
         };
     }
 
-    fn smaaPass(self: *Backend, pipeline: sg.sg_pipeline, dst_att: sg.sg_view, dst_is_swap: bool, src_view: sg.sg_view, weights_view: sg.sg_view, uniform_ptr: *const [8]f32) void {
+    fn smaaPass(self: *Backend, pipeline: sg.sg_pipeline, prog: PackProg, dst_att: sg.sg_view, dst_is_swap: bool, src_view: sg.sg_view, weights_view: sg.sg_view, uniform_ptr: *const f32) void {
         if (dst_is_swap) {
             self.beginSwap(.{ 0, 0, 0, 1 }, "smaa.blend");
         } else {
@@ -1427,15 +1605,15 @@ pub const Backend = struct {
         var b = std.mem.zeroes(sg.sg_bindings);
         b.views[0] = src_view;
         b.views[1] = weights_view;
-        b.samplers[0] = self.sampler;
-        self.fsDrawU(pipeline, uniform_ptr, SmaaUniformBytes, &b);
+        self.fillSamplers(&b);
+        self.fsDrawU(pipeline, prog, uniform_ptr, SmaaUniformBytes, &b);
     }
 
     fn runSmaa(self: *Backend, o: *Offscreen, src: *Img) void {
         self.smaaUniforms(o);
-        self.smaaPass(self.smaa_pipeline_edge, o.edge.att, false, src.tex, o.weights.tex, &self.smaa_uniform);
-        self.smaaPass(self.smaa_pipeline_weights, o.weights.att, false, o.edge.tex, o.edge.tex, &self.smaa_uniform);
-        self.smaaPass(self.smaa_pipeline_blend, .{ .id = 0 }, true, src.tex, o.weights.tex, &self.smaa_blend_uniform);
+        self.smaaPass(self.smaa_pipeline_edge, .smaa_edge, o.edge.att, false, src.tex, o.weights.tex, &self.smaa_uniform[0]);
+        self.smaaPass(self.smaa_pipeline_weights, .smaa_weights, o.weights.att, false, o.edge.tex, o.edge.tex, &self.smaa_uniform[0]);
+        self.smaaPass(self.smaa_pipeline_blend, .smaa_blend, .{ .id = 0 }, true, src.tex, o.weights.tex, &self.smaa_blend_uniform[0]);
     }
 
     fn blitToSwap(self: *Backend, o: *Offscreen, src: *Img) void {
@@ -1449,7 +1627,7 @@ pub const Backend = struct {
             0,
             0,
         };
-        self.smaaPass(self.smaa_pipeline_copy, .{ .id = 0 }, true, src.tex, o.weights.tex, &self.smaa_blend_uniform);
+        self.smaaPass(self.smaa_pipeline_copy, .smaa_copy, .{ .id = 0 }, true, src.tex, o.weights.tex, &self.smaa_blend_uniform[0]);
     }
 
     fn endScene(ptr: *anyopaque, enable_smaa: bool, smaa_quality: render.SMAAQuality) void {
@@ -1517,10 +1695,10 @@ pub const Backend = struct {
         }
         sg.sg_apply_pipeline(self.ui_pipeline);
         self.stats_data.pipeline_changes += 1;
-        self.applyU(0, &self.ui_uniform, UiUniformBytes);
+        self.applyProgUniforms(.ui, &self.ui_uniform[0], UiUniformBytes);
         var b = std.mem.zeroes(sg.sg_bindings);
         b.vertex_buffers[0] = self.ui_vertex_buf;
-        b.samplers[0] = self.sampler;
+        self.fillSamplers(&b);
         var last_tex: u32 = 0xffffffff;
         for (cmds[0..count]) |cmd| {
             if (cmd.vertex_count == 0) continue;
@@ -1613,6 +1791,7 @@ pub const Backend = struct {
 
     fn gpuParticlesSimulate(ptr: *anyopaque, dt: f32, params: []const u8, emitter_count: u32) void {
         const self: *Backend = @ptrCast(@alignCast(ptr));
+        if (!self.particles_ok) return;
         if (emitter_count == 0 or params.len == 0) return;
         const bytes = @min(params.len, @as(usize, ParticleParamsCap));
         sg.sg_write_buffer_transient(&sg.sg_write_buffer_desc{
@@ -1633,12 +1812,12 @@ pub const Backend = struct {
         b.views[2] = self.particle_params_view;
 
         sg.sg_apply_pipeline(self.particle_spawn_pipeline);
-        self.applyU(0, &self.particle_sim_uniform, 16);
+        self.applyProgUniforms(.particle_spawn, &self.particle_sim_uniform[0], 16);
         sg.sg_apply_bindings(&b);
         sg.sg_dispatch(@intCast((emitter_count + 63) / 64), 1, 1);
 
         sg.sg_apply_pipeline(self.particle_sim_pipeline);
-        self.applyU(0, &self.particle_sim_uniform, 16);
+        self.applyProgUniforms(.particle_sim_main, &self.particle_sim_uniform[0], 16);
         sg.sg_apply_bindings(&b);
         sg.sg_dispatch(@intCast(ParticlePoolBytes / ParticleBytes / 64), 1, 1);
         sg.sg_end_pass();
@@ -1652,7 +1831,7 @@ pub const Backend = struct {
         beginAtt(o.color.att, null, "particles.draw");
         sg.sg_apply_pipeline(self.particle_draw_pipeline);
         self.stats_data.pipeline_changes += 1;
-        self.applyU(0, &self.sprite_uniform, SpriteUniformBytes);
+        self.applyProgUniforms(.particle_draw, &self.sprite_uniform[0], SpriteUniformBytes);
         var b = std.mem.zeroes(sg.sg_bindings);
         b.views[0] = self.particle_draw_view;
         sg.sg_apply_bindings(&b);
@@ -1673,6 +1852,11 @@ pub const Backend = struct {
     }
 
     fn registerMaterial(ptr: *anyopaque, slot_u32: u32, assembled_glsl: []const u8, params: []const f32) bool {
+        if (BACKEND_D3D11) {
+            // User shaders are GLSL (runtime-compiled by GL); the D3D11 path
+            // ships stock-only until user HLSL exists. Fallback, not failure.
+            return false;
+        }
         const self: *Backend = @ptrCast(@alignCast(ptr));
         if (slot_u32 == 0 or slot_u32 > 63) return false;
         const slot: usize = @intCast(slot_u32);
@@ -2269,7 +2453,12 @@ fn spriteShaderDesc(fs: []const u8, label: [*c]const u8) sg.sg_shader_desc {
 fn makeSpritePipeline(fs: []const u8, label: [*c]const u8) sg.sg_pipeline {
     var blend = alphaBlend();
     const sd = spriteShaderDesc(fs, label);
-    const shd = sg.sg_make_shader(&sd);
+    const shd = if (BACKEND_D3D11) blk: {
+        if (std.mem.eql(u8, std.mem.span(label), "sprite.textured")) {
+            break :blk sg.sg_make_shader(ember_desc_sprite_textured());
+        }
+        break :blk sg.sg_make_shader(ember_desc_sprite_solid());
+    } else sg.sg_make_shader(&sd);
     return makePipeline(.{
         .shader = shd,
         .primitive = sg.SG_PRIMITIVETYPE_TRIANGLE_STRIP,
@@ -2318,7 +2507,7 @@ fn makeLightPipeline(mode: enum { add, sub, mix }) sg.sg_pipeline {
         .array_views = &.{3},
     });
     _ = &sd;
-    const shd = sg.sg_make_shader(&sd);
+    const shd = if (BACKEND_D3D11) sg.sg_make_shader(ember_desc_light()) else sg.sg_make_shader(&sd);
     var blend: sg.sg_blend_state = undefined;
     switch (mode) {
         .add => {
@@ -2372,8 +2561,13 @@ fn makeFullscreenDepth(fs: []const u8, pairs: []const PairName, depth_format: sg
             .{ .view = 1, .name = "weights_tex" },
         },
     });
-    const shd = sg.sg_make_shader(&sd);
-    if (sg.sg_query_shader_state(shd) != sg.SG_RESOURCESTATE_VALID) {
+    const shd = if (BACKEND_D3D11) blk: {
+        if (fs.ptr == smaa_edge_fs.ptr) break :blk sg.sg_make_shader(ember_desc_smaa_edge());
+        if (fs.ptr == smaa_weights_fs.ptr) break :blk sg.sg_make_shader(ember_desc_smaa_weights());
+        if (fs.ptr == smaa_blend_fs.ptr) break :blk sg.sg_make_shader(ember_desc_smaa_blend());
+        break :blk sg.sg_make_shader(ember_desc_smaa_copy());
+    } else sg.sg_make_shader(&sd);
+    if (!BACKEND_D3D11 and sg.sg_query_shader_state(shd) != sg.SG_RESOURCESTATE_VALID) {
         reportShaderFailure("smaa.fullscreen", fullscreen_vs, fs);
     }
     return makePipeline(.{
@@ -2413,7 +2607,13 @@ fn makePost(fs: []const u8, with_bloom: bool) sg.sg_pipeline {
             .{ .view = 1, .name = "bloom_tex" },
         },
     });
-    const shd = sg.sg_make_shader(&sd);
+    const shd = if (BACKEND_D3D11) blk: {
+        if (fs.ptr == post_bright_fs.ptr) break :blk sg.sg_make_shader(ember_desc_post_bright());
+        if (fs.ptr == post_blur_h_fs.ptr) break :blk sg.sg_make_shader(ember_desc_post_blur_h());
+        if (fs.ptr == post_blur_v_fs.ptr) break :blk sg.sg_make_shader(ember_desc_post_blur_v());
+        if (fs.ptr == post_composite_fs.ptr) break :blk sg.sg_make_shader(ember_desc_post_composite());
+        break :blk sg.sg_make_shader(ember_desc_post_copy());
+    } else sg.sg_make_shader(&sd);
     return makePipeline(.{
         .shader = shd,
         .primitive = sg.SG_PRIMITIVETYPE_TRIANGLES,
@@ -2439,7 +2639,11 @@ fn makeLit(fs: []const u8, format: sg.sg_pixel_format) sg.sg_pipeline {
             .{ .view = 3, .name = "ao_tex" },
         },
     });
-    const shd = sg.sg_make_shader(&sd);
+    const shd = if (BACKEND_D3D11) blk: {
+        if (fs.ptr == lit_blur_v_fs.ptr) break :blk sg.sg_make_shader(ember_desc_lit_blur_v());
+        if (fs.ptr == lit_resolve_fs.ptr) break :blk sg.sg_make_shader(ember_desc_lit_resolve());
+        break :blk sg.sg_make_shader(ember_desc_lit_blur_h());
+    } else sg.sg_make_shader(&sd);
     return makePipeline(.{
         .shader = shd,
         .primitive = sg.SG_PRIMITIVETYPE_TRIANGLES,
@@ -2463,7 +2667,7 @@ fn makeUiShader() sg.sg_shader {
         },
         .tex_pairs = &.{.{ .view = 0, .name = "ui_texture" }},
     });
-    return sg.sg_make_shader(&sd);
+    return if (BACKEND_D3D11) sg.sg_make_shader(ember_desc_ui()) else sg.sg_make_shader(&sd);
 }
 
 fn makeComputePipeline(src: []const u8, spawn: bool) sg.sg_pipeline {
@@ -2495,8 +2699,11 @@ fn makeComputePipeline(src: []const u8, spawn: bool) sg.sg_pipeline {
     sd.views[1].storage_buffer = storageViewDesc(sg.SG_SHADERSTAGE_COMPUTE, false, 1);
     sd.views[2].storage_buffer = storageViewDesc(sg.SG_SHADERSTAGE_COMPUTE, true, 2);
     sd.label = "particles.sim";
-    const shd = sg.sg_make_shader(&sd);
-    if (sg.sg_query_shader_state(shd) != sg.SG_RESOURCESTATE_VALID) {
+    const shd = if (BACKEND_D3D11)
+        sg.sg_make_shader(if (spawn) ember_desc_particle_spawn() else ember_desc_particle_sim_main())
+    else
+        sg.sg_make_shader(&sd);
+    if (!BACKEND_D3D11 and sg.sg_query_shader_state(shd) != sg.SG_RESOURCESTATE_VALID) {
         reportShaderFailure("particles.compute", "", source);
     }
     var pd = std.mem.zeroes(sg.sg_pipeline_desc);

@@ -207,3 +207,82 @@ fi
 echo "rmlui: $(ls "$LIBS/rmlui/install/lib" 2>/dev/null | tr '\n' ' ')"
 
 echo "==> Bootstrap complete"
+
+# --- Windows cross deps (--windows): LuaJIT + FreeType + RmlUI for mingw ---
+# Builds the D3D11 variant's native libraries into libs/winbuild/ with zig cc
+# as the cross compiler (no mingw-gcc needed). Idempotent like the rest.
+# Usage: bash libs/bootstrap.sh --windows   (after a plain bootstrap run)
+if [[ "${1:-}" == "--windows" ]]; then
+  echo "==> Windows cross deps (zig cc -target x86_64-windows-gnu)"
+  WIN="$LIBS/winbuild"
+  mkdir -p "$WIN" "$TOOLS/wincc"
+  cat > "$TOOLS/wincc/cc.sh" <<'SH'
+#!/bin/sh
+exec zig cc -target x86_64-windows-gnu "$@"
+SH
+  cat > "$TOOLS/wincc/hostcc.sh" <<'SH'
+#!/bin/sh
+exec zig cc "$@"
+SH
+  cat > "$TOOLS/wincc/cxx.sh" <<'SH'
+#!/bin/sh
+exec zig c++ -target x86_64-windows-gnu "$@"
+SH
+  cat > "$TOOLS/wincc/windres.sh" <<'SH'
+#!/bin/sh
+# windres substitute: FreeType's ftver.rc is version info only.
+out=""
+for a in "$@"; do out="$a"; done
+printf 'int ember_empty_rc_anchor;\n' > "$TOOLS/wincc/empty_rc.c"
+exec zig cc -target x86_64-windows-gnu -c "$TOOLS/wincc/empty_rc.c" -o "$out"
+SH
+  chmod +x "$TOOLS/wincc/"*.sh
+
+  # LuaJIT (pinned commit; the makefile wants TARGET_LJARCH, and wrapper
+  # scripts because multi-word CC breaks its rules).
+  LUAFIX=b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
+  if [ ! -f "$WIN/luajit/LuaJIT/src/libluajit-5.1.dll.a" ]; then
+    echo "==> LuaJIT (Windows)"
+    rm -rf "$WIN/luajit/LuaJIT"
+    mkdir -p "$WIN/luajit"
+    git init -q "$WIN/luajit/LuaJIT"
+    git -C "$WIN/luajit/LuaJIT" remote add origin https://github.com/LuaJIT/LuaJIT.git
+    git -C "$WIN/luajit/LuaJIT" fetch -q --depth 1 origin "$LUAFIX"
+    git -C "$WIN/luajit/LuaJIT" checkout -q --detach FETCH_HEAD
+    make -C "$WIN/luajit/LuaJIT/src" -j2 \
+      HOST_CC="$TOOLS/wincc/hostcc.sh" CC="$TOOLS/wincc/cc.sh" \
+      TARGET_SYS=Windows TARGET_LJARCH=x64
+    # zig cc links lib<name>.a; LuaJIT emits the .dll.a import lib name.
+    ln -sf libluajit-5.1.dll.a "$WIN/luajit/LuaJIT/src/libluajit-5.1.a"
+  fi
+
+  # FreeType (minimal static, same feature set as the Linux build).
+  if [ ! -f "$WIN/freetype/build/libfreetype.a" ]; then
+    echo "==> FreeType (Windows)"
+    cmake -S "$LIBS/freetype" -B "$WIN/freetype/build" -G Ninja \
+      -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
+      -DCMAKE_C_COMPILER="$TOOLS/wincc/cc.sh" \
+      -DCMAKE_RC_COMPILER="$TOOLS/wincc/windres.sh" \
+      -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+      -DFT_DISABLE_PNG=ON -DFT_DISABLE_BROTLI=ON -DFT_DISABLE_BZIP2=ON -DFT_DISABLE_ZLIB=ON
+    cmake --build "$WIN/freetype/build" -j2
+  fi
+
+  # RmlUI + RmlLua against the Windows LuaJIT/FreeType above.
+  if [ ! -f "$WIN/rmlui/build/librmlui_lua.a" ]; then
+    echo "==> RmlUI (Windows)"
+    cmake -S "$LIBS/rmlui" -B "$WIN/rmlui/build" -G Ninja \
+      -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
+      -DCMAKE_C_COMPILER="$TOOLS/wincc/cc.sh" -DCMAKE_CXX_COMPILER="$TOOLS/wincc/cxx.sh" \
+      -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+      -DRMLUI_LUA_BINDINGS=ON -DRMLUI_LUA_BINDINGS_LIBRARY=luajit \
+      -DRMLUI_LOTTIE_PLUGIN=OFF -DRMLUI_SVG_PLUGIN=OFF \
+      -DBUILD_TESTING=OFF -DRMLUI_SAMPLES=OFF \
+      -DFREETYPE_LIBRARY="$WIN/freetype/build/libfreetype.a" \
+      -DFREETYPE_INCLUDE_DIRS="$WIN/freetype/build/include;$LIBS/freetype/include" \
+      -DLUAJIT_LIBRARY="$WIN/luajit/LuaJIT/src/libluajit-5.1.dll.a" \
+      -DLUAJIT_INCLUDE_DIR="$WIN/luajit/LuaJIT/src"
+    cmake --build "$WIN/rmlui/build" -j2
+  fi
+  echo "==> Windows deps ready in $WIN"
+fi

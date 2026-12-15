@@ -9,7 +9,11 @@
  * targets are built — the backend's shader sources are selected per
  * backend macro in backend_sokol.zig.
  */
+#if defined(EMBER_SOKOL_D3D11)
+#define SOKOL_D3D11
+#else
 #define SOKOL_GLCORE
+#endif
 #define SOKOL_IMPL
 #include "sokol_gfx.h"
 
