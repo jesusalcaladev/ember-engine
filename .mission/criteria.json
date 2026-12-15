@@ -1,0 +1,45 @@
+{
+  "version": 2,
+  "checks": [
+    {
+      "id": "unit",
+      "cmd": "zig build test",
+      "expect": "exit0",
+      "timeout_ms": 120000,
+      "kind": "unit"
+    },
+    {
+      "id": "build",
+      "cmd": "zig build",
+      "expect": "exit0",
+      "timeout_ms": 120000,
+      "kind": "build"
+    }
+  ],
+  "requirements": [
+    {
+      "id": "req-unit",
+      "text": "zig build test passes",
+      "checks": [
+        "unit"
+      ]
+    },
+    {
+      "id": "req-build",
+      "text": "zig build passes",
+      "checks": [
+        "build"
+      ]
+    }
+  ],
+  "milestones": [
+    {
+      "id": "m1",
+      "title": "Verify the project"
+    }
+  ],
+  "definition_of_done": [
+    "unit: zig build test exits 0",
+    "build: zig build exits 0"
+  ]
+}

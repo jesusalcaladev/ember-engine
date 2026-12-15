@@ -1,0 +1,165 @@
+[check] unit
+[cmd] zig build test
+[exit] 0
+[ms] 1647
+[attempts] 1
+[expect] exit0
+[ok] true
+
+--- stdout ---
+
+--- stderr ---
+  ok    rand.seed replays the sequence
+  ok    different seeds diverge
+  ok    rand.float / rand.range respect bounds
+  ok    rand.int is inclusive and tolerates swapped bounds
+  ok    rand.chance / rand.gauss behave
+  ok    rand.shuffle permutes the caller's table in place
+  ok    rand.choice is nil when empty
+  ok    noise is reproducible, varies, and stays in range
+  ok    noise.seed changes the field; a per-call seed overrides it
+  ok    an absurd octave count is clamped
+  ok    an unknown basis falls back instead of failing
+  ok    math.pi and math.tau exist in the engine's shadowing table
+  ok    angles take the short way round instead of spinning
+  ok    the new scalar helpers are total and round-trip
+  ok    the inverse trig functions never produce NaN
+  ok    vec2 movement helpers keep directions and distances
+  ok    the extended noise fields are deterministic and in range
+  ok    noise.fbm_tuned accepts explicit lacunarity and gain
+  ok    rand.stream is independent of the global sequence
+
+state machines (M4.5):
+  ok    enter runs once, update runs every tick
+  ok    a transition runs exit(old) then enter(new)
+  ok    an event with no transition changes nothing
+  ok    set_state jumps immediately, hooks included
+  ok    a transition chain returns to the first state
+
+physics (M4):
+  ok    physics: cast_ray finds a wall and reports where
+  ok    physics: cast_ray reports clear when nothing is in the way
+  ok    physics: line_of_sight is the same question, cheaper
+  ok    physics: per-actor physics options round-trip through one read
+  ok    physics: apply_impulse is queued, then takes effect on the next step
+  ok    physics: set_linear_velocity survives a step instead of being overwritten
+  ok    physics: physics.stats reports a broadphase that is actually rejecting pairs
+  ok    physics: physics.set_view culls without deleting the world
+  ok    physics: the editor can place, resize and retune a shape
+  ok    physics: the editor can toggle collision without losing the shape
+  ok    physics: overlap_rect finds a shape the editor can select
+  ok    physics: contains_point picks what a click lands on
+  ok    physics: overlap_circle is exact for a small pickup radius
+  ok    physics: cast_ray_all reports every hit with its geometry
+  ok    physics: apply_force and torque reach the solver on the next step
+  ok    physics: angular velocity and gravity scale round-trip
+  ok    physics: a prototype can be drawn with no texture at all
+  ok    physics: render reports culled separately from hidden
+  ok    physics: the editor can add, inspect and remove a component
+  ok    physics: sprite pivot is set, clamped and read back
+  ok    physics: a light and an occluder can be configured and read back
+  ok    physics: the inspector surface: kind_of, describe and the GI/bloom fields
+  ok    physics: lighting.quality reports -1 with no system and never lies
+  ok    physics: a body at rest reads as not awake, an impulse wakes it
+
+audio (M8):
+  ok    emitters: positional play, live control, describe, stop
+  ok    play/stop/bus/stats through a real system
+
+time (global scale + clock):
+  ok    the clock reports the frame; the scale slows it, pauses it and resumes it
+
+tween (M4.5 follow-up):
+  ok    a tween moves the real transform, eases, delays, chains, kills and calls back
+
+animation (M13):
+  ok    anim.load registers + hot-reloads a clip; anim.set_param round-trips;
+        preloadDir keys clips by GUID; a call_lua keyframe runs the named script's method
+
+steering + spatial queries (M4.5):
+  ok    steer.at returns an accumulator and seek aims at the target
+  ok    apply clamps the SUM, not each term
+  ok    each term is normalized, so distance does not change its weight
+  ok    arrive brakes inside the slow radius
+  ok    flee points away from the threat
+  ok    the neighbour terms run over a populated world
+  ok    a behaviour of no terms yields no velocity
+
+all 19 checks + 5 FSM + 7 steering scenarios passed
+== M3 API acceptance (actor + math + vec2 + spatial) ==
+-- chase: actor.* + vec2 + math driving the ECS --
+  [PASS] chase moved the ball well past its start (x > 20)
+  [PASS] chase never passed the paddle (x <= 100)
+  [PASS] no behavior errors
+-- math: the scalar set from Lua --
+  [PASS] clamp kept hp inside [0, 100]
+  [PASS] remap(0..100 -> 0..200) kept the bar inside [0, 200]
+  [PASS] pingpong stayed inside [0,1] (degenerate guard)
+  [PASS] no behavior errors
+-- vec2: every helper, from Lua --
+  [PASS] dist(table, table) == 5
+  [PASS] dist(4 numbers) == 5
+  [PASS] dist_sq == 25
+  [PASS] length == 5
+  [PASS] length_sq == 25
+  [PASS] dot((3,4),(1,1)) == 7
+  [PASS] cross((3,4),(1,1)) == -1
+  [PASS] normalized returns a TABLE with x == 0.6
+  [PASS] normalized returns a TABLE with y == 0.8
+  [PASS] clamp_length caps the length at 2
+  [PASS] clamped (the Godot spelling) does the same
+  [PASS] perpendicular returns a TABLE
+  [PASS] no behavior errors
+-- spatial: actor-to-actor queries vs a hand-computed 3-4-5 --
+  [PASS] distance_to == 50
+  [PASS] distance_squared_to == 2500
+  [PASS] distance_to_point == 50
+  [PASS] is_within_radius(other, 50) is true (edge inclusive)
+  [PASS] is_within_radius(other, 49) is false
+  [PASS] no behavior errors
+-- ui: the M14 widget surface, from Lua --
+  [PASS] ui.set_anchor(center) reached the layout
+  [PASS] ui.set_offset(10, 20) reached the layout
+  [PASS] ui.set_size(200, 60) reached the layout
+  [PASS] ui.set_pivot(0.5, 0.5) reached the layout
+  [PASS] ui.set_order(3) reached the layout
+  [PASS] ui.set_interactive(false) reached the layout
+  [PASS] ui.set_text("Play") reached the button
+  [PASS] ui.set_font(2) reached the button
+  [PASS] ui.set_enabled(true) reached the button
+  [PASS] ui.set_color on a button writes text_color
+  [PASS] ui.set_colors wrote color_normal
+  [PASS] ui.set_colors wrote color_hover
+  [PASS] ui.set_colors wrote color_pressed
+  [PASS] ui.font_load reaches the hook and returns its id
+  [PASS] ui.measure returns (width, height) from the hook
+  [PASS] ui.rect is (0,0) before the system has laid the widget out
+  [PASS] ui.hovered is false with no UI system
+  [PASS] ui.pressed is false with no UI system
+  [PASS] input.pointer_over_ui is false by default
+  [PASS] actor.has_component("Label") is false on a button
+  [PASS] actor.add_component("UiCanvas") landed
+  [PASS] ui.set_text on a label
+  [PASS] ui.set_align("right") reached the label
+  [PASS] ui.set_font(3) reached the label
+  [PASS] ui.set_color on a label writes color
+  [PASS] ui.set_anchor("full_rect") reached the panel
+  [PASS] ui.set_margin(4,4,4,4) reached the panel
+  [PASS] ui.set_color on a panel writes color
+  [PASS] ui.set_border wrote the colour and width
+  [PASS] ui.set_value(0.5) reached the bar
+  [PASS] ui.set_show_text(true) reached the bar
+  [PASS] ui.set_visible(false) reached the bar
+  [PASS] actor.remove_component("UiProgressBar") removes it
+  [PASS] the bar component is gone
+  [PASS] no behavior errors
+-- scene.tint: the M14 CanvasModulate surface, from Lua --
+  [PASS] scene.tint wrote the colour
+  [PASS] scene.tint enabled multiply by default
+  [PASS] scene.tint_amount returns the hook's strength
+  [PASS] scene.tint_mode("add") switched the mix
+  [PASS] scene.tint_clear disabled it
+  [PASS] scene.tint_amount is 0 after clear
+  [PASS] no behavior errors
+== M3 API acceptance: all green ==
+

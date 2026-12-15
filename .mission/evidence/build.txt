@@ -1,0 +1,12 @@
+[check] build
+[cmd] zig build
+[exit] 0
+[ms] 1267
+[attempts] 1
+[expect] exit0
+[ok] true
+
+--- stdout ---
+
+--- stderr ---
+

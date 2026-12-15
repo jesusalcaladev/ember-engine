@@ -40,3 +40,7 @@ libs/sokol/
 *.overrides
 *.autosave
 *.autosave.tmp
+
+# Build artifacts from ad-hoc zig cc probes
+*.o
+*.obj
